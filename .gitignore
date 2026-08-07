@@ -1,0 +1,39 @@
+# ===== Secrets (NEVER commit) =====
+.env
+.env.*
+!.env.example
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# ===== Generated data & reports =====
+data/akshare_csv/
+data/qo_cache/
+reports/
+
+# ===== test caches =====
+.pytest_cache/
+
+# ===== qlib binary data =====
+.qlib/
+
+# ===== IDE & OS =====
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+.DS_Store
+
+# ===== Workbuddy / session logs =====
+.workbuddy/
+
+# ===== Misc =====
+*.log
+*.tmp

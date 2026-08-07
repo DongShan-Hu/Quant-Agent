@@ -1,0 +1,19 @@
+# Integration-layer extras. Install the three upstream repos separately
+# (pip install -e ./TradingAgents  ; pip install pyqlib ; see FinRobot/README).
+
+akshare>=1.14           # A-share data (行情/盘口/资金流/财报/新闻)
+streamlit>=1.30         # dashboard
+plotly>=5.18            # interactive charts (K-line, equity curve, IC)
+pandas>=2.0
+numpy>=1.24
+stockstats>=0.6         # technical indicators (MACD/RSI/BOLL etc.)
+python-dotenv>=1.0      # .env loading
+tqdm>=4.60              # progress bar (refresh_qlib_data script)
+pytest>=7.0             # unit tests: py -3.12 -m pytest tests -q
+
+# qlib (backtest/factor). Heavy; install explicitly and download CN data:
+#   pip install pyqlib
+#   python -m qlib.run.get_data qlib_data --target_dir ~/.qlib/qlib_data/cn_data --region cn
+
+# TradingAgents brings its own deps (langgraph, llm SDKs) via its pyproject.
+# FinRobot brings autogen + reportlab; install only if you want PDF research.
