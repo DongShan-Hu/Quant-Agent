@@ -15,7 +15,39 @@ build/
 # ===== Generated data & reports =====
 data/akshare_csv/
 data/qo_cache/
+# 每日选股结果 CSV（gitignore 不支持行尾注释，注释必须单独一行）
+data/screener/
 reports/
+# 但要保留测试夹具（几百行真实日线，golden 用例依赖它）
+!tests/fixtures/
+
+# ===== 本地运行状态 / 大批量行情与训练产物（绝不提交） =====
+# 网页填写的推送 webhook 会写进 ai_watch.json；配置和数据库都留在本地
+data/ai_watch.db
+data/ai_watch.json
+data/ai_watch_calib.json
+data/ai_watch_minutes/
+data/minute/
+data/qlib_csv_market/
+data/qlib_csv_update/
+data/qlib_csv_v*/
+data/alpha_model/
+data/alpha_model_legacy/
+data/fundamental/
+data/announcements/
+data/sector_map.json
+data/paper_trading_before_*.db
+data/paper_trading_pre_*.db
+data/paper_trading_rule_backup.db
+data/*_backup*.db
+data/*.csv
+data/*.json
+data/*.log
+data/*.qo.log
+data/*.db-journal
+mlruns/
+_diag_backfill.py
+_run_backfill.py
 
 # ===== test caches =====
 .pytest_cache/

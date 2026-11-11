@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from . import charts
@@ -309,9 +310,25 @@ def render_analysis_results(packet: dict, symbol: str) -> None:
 # ------------------------------------------------------------------ #
 # Realtime intraday panel (实时盘面 + 做T引擎，嵌入看板自动刷新)
 # ------------------------------------------------------------------ #
+def _live_symbols(watchlist: list[str]) -> list[str]:
+    """实时盘面该显示哪些票 = **实际持仓 ∪ 未平T腿**，和做T引擎完全一致。
+
+    以前直接用 `QO_WATCHLIST`，于是换过仓之后看板还在显示早就清掉的自选股
+    （茅台/平安/宁德那批），而引擎盯的是持仓 —— 两边数据源不一致，
+    看板显示的东西根本不是引擎在交易的东西。
+    只有在空仓时才退回自选股，否则页面会是空的。
+    """
+    from quant_orchestrator.paper import store
+
+    syms = set(store.get_positions()) | {t["symbol"] for t in store.open_t_trades()}
+    return sorted(syms) if syms else list(watchlist)
+
+
 def render_realtime_panel(watchlist: list[str]) -> None:
     """盘中实时盘面：5秒自动刷新 + 做T引擎一键启停 + VWAP偏离可视化。"""
     from datetime import datetime
+
+    watchlist = _live_symbols(watchlist)
 
     st.subheader("实时盘面 + 做T引擎")
 
@@ -652,3 +669,385 @@ def render_paper_trading(watchlist: list[str]) -> None:
             store.reset_db()
             st.warning("模拟盘已清空")
             st.rerun()
+
+
+# ------------------------------------------------------------------ #
+# 全市场选股（漏斗最前端）
+# ------------------------------------------------------------------ #
+@st.cache_data(ttl=600, show_spinner=False)
+def _strategy_perf_lookup() -> dict[str, dict]:
+    """策略类名 → {win_rate, excess_return}。没有回测结果就返回空字典。"""
+    from quant_orchestrator.screener import backtest
+
+    res = backtest.load_results()
+    if not res or res.get("table") is None or res["table"].empty:
+        return {}
+    # 样本不足的不往选股页的标签上贴 —— 贴了就是拿噪声当推荐
+    return {r["strategy"]: {"win_rate": r["win_rate"], "excess_return": r["excess_return"]}
+            for _, r in res["table"].iterrows()
+            if pd.notna(r.get("win_rate")) and pd.notna(r.get("excess_return"))
+            and r.get("n_trades", 0) >= MIN_TRADES}
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_sector_heat() -> list[tuple[str, float]]:
+    """各板块近 20 日涨幅，按强弱排序。全部读本地 CSV，不打网络。"""
+    from quant_orchestrator.screener.score import _sector_returns
+
+    return sorted(_sector_returns().items(), key=lambda kv: kv[1], reverse=True)
+
+
+def _render_screener_context() -> None:
+    """扫描前必须先摆明的三件事：数据多新、大盘什么状态、哪些板块在涨。
+
+    尤其是**数据新鲜度** —— screener 全程读本地 CSV，数据过期不会报任何错，
+    只会拿上周的行情一本正经地输出"今日信号"。这个必须放在最显眼的位置。
+    """
+    from quant_orchestrator.screener import adapter
+
+    fresh = adapter.data_freshness()
+    regime = cached_regime()
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        behind = fresh["days_behind"]
+        st.metric("本地行情最新交易日", fresh["latest"] or "无数据",
+                  delta=None if behind is None else f"落后 {behind} 天",
+                  delta_color="inverse" if fresh["stale"] else "off")
+    with c2:
+        st.metric("覆盖股票数", f"{fresh['n_symbols']:,}")
+    with c3:
+        code = str(regime.get("regime", "")).upper()
+        badge = {"BULL": "🟢", "BEAR": "🔴", "RANGE": "🟡", "HIGH_VOL": "🟠"}.get(code, "⚪")
+        st.metric("大盘状态", f"{badge} {REGIME_CN.get(code, code or '—')}",
+                  help=regime.get("rationale", "")[:200])
+
+    if fresh["stale"]:
+        st.error(
+            f"⚠️ 本地行情停在 {fresh['latest']}，已落后 {fresh['days_behind']} 天。"
+            "**扫描不会因此报错**，只会用过期数据输出「今日信号」。先刷新数据：\n\n"
+            "`py -3.12 -m quant_orchestrator.scripts.refresh_qlib_data --universe market --mode update`"
+        )
+    elif fresh["days_behind"]:
+        st.caption(f"（{fresh['days_behind']} 天含周末/节假日；跨过一个完整周末仍未更新时会转为红色告警）")
+
+    heat = _cached_sector_heat()
+    if heat:
+        with st.expander(f"板块热度（近20日，共 {len(heat)} 个板块）"):
+            hot, cold = heat[:8], heat[-8:]
+            h1, h2 = st.columns(2)
+            with h1:
+                st.caption("🔥 最强")
+                st.dataframe(
+                    [{"板块": s, "近20日": f"{r:+.1%}"} for s, r in hot],
+                    use_container_width=True, hide_index=True)
+            with h2:
+                st.caption("🧊 最弱")
+                st.dataframe(
+                    [{"板块": s, "近20日": f"{r:+.1%}"} for s, r in reversed(cold)],
+                    use_container_width=True, hide_index=True)
+    st.divider()
+
+
+def _render_candidate_kline(code: str, name: str) -> None:
+    """候选的 K 线图。直接读本地 CSV —— 数据已经在盘上，没必要再打 akshare。"""
+    from quant_orchestrator.screener import adapter
+
+    df = adapter.load_bars(code)
+    if df is None:
+        st.caption("本地无行情数据")
+        return
+    # build_kline_fig 要正序；load_bars 给的是降序
+    bars = df.head(180).sort_values("date").reset_index(drop=True)
+    try:
+        fig, ind = charts.build_kline_fig(bars)
+    except Exception as exc:
+        st.caption(f"K线渲染失败: {_zh_error(exc)}")
+        return
+    fig.update_layout(height=520, title=f"{name}（{code}）")
+    st.plotly_chart(fig, use_container_width=True, key=f"kline_{code}")
+    if ind:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("RSI(14)", f"{ind.get('rsi', float('nan')):.1f}")
+        m2.metric("MACD", f"{ind.get('macd', float('nan')):.3f}")
+        m3.metric("最新价", f"{bars.iloc[-1]['close']:.2f}")
+
+
+def render_screener() -> None:
+    """选股：16 个形态策略扫全市场 → 流动性闸门 → 共振度排序 → 候选表。
+
+    扫描是长任务（3~6 分钟），走后台线程 + 轮询，和深度分析同一套机制。
+    候选表只是**给人看的入口**，点进去才跑辩论 —— 不会因为筛出 50 只就烧 50 次 token。
+    """
+    import time
+
+    from quant_orchestrator.screener import adapter, registry
+    from . import runner
+
+    st.subheader("全市场选股")
+    st.caption("16 个 K 线形态策略扫 5000 只 A 股，按共振度（几个策略同时命中）排序。"
+               "策略来自 KHunter（MIT），逻辑未改。")
+
+    _render_screener_context()
+
+    meta = registry.describe()
+    perf = _strategy_perf_lookup()          # 有回测结果就把胜率/超额贴到选项上
+
+    def _label(k: str) -> str:
+        base = f"{meta[k]['icon']} {meta[k]['display_name']}"
+        p = perf.get(k)
+        # 光给 16 个名字、不说哪个能赚钱，等于让人瞎勾
+        return base if not p else f"{base}（胜率{p['win_rate']*100:.0f}% 超额{p['excess_return']*100:+.0f}%）"
+
+    col_a, col_b, col_c = st.columns([3, 1, 1])
+    with col_a:
+        picked = st.multiselect(
+            "策略（不选＝全部 16 个）",
+            options=sorted(meta, key=lambda k: -perf.get(k, {}).get("excess_return", -9)),
+            format_func=_label,
+        )
+        if not perf:
+            st.caption("ℹ️ 还没有回测结果，无法按历史表现排序。见「策略表现」标签页。")
+    with col_b:
+        min_res = st.number_input("最少共振策略数", min_value=1, max_value=5, value=1,
+                                  help="要求几个互相独立的形态同时命中。调到 2 会大幅收紧。")
+    with col_c:
+        min_amt = st.number_input("20日均额下限(亿)", min_value=0.0, value=0.3, step=0.1,
+                                  help="低于此值的票，几万块单子就能打出价格，深挖了也没法执行。")
+
+    col_s, col_t, col_go = st.columns([1, 1, 2])
+    with col_s:
+        want_score = st.checkbox("五维评分", value=True,
+                                 help="技术/资金/基本面/板块/事件加权。要打外网取资金流、"
+                                      "财务和新闻，慢一些；缺的维度会按剩余权重归一，"
+                                      "覆盖率低于 0.6 的分数不要拿来排序。")
+    with col_t:
+        want_timing = st.checkbox("择时判断", value=True,
+                                  help="布林带/RSI/支撑位/海龟 4 个策略投票，本地算，免费。"
+                                       "和形态打架时最有信息量。")
+    with col_go:
+        st.caption("")
+        go = st.button("开始扫描全市场", type="primary")
+
+    if go:
+        st.session_state["qo_scan_id"] = runner.start_scan(
+            top_n=30,
+            strategies=picked or None,
+            min_strategies=int(min_res),
+            min_turnover=float(min_amt) * 1e8,
+            with_score=want_score,
+            with_timing=want_timing,
+        )
+
+    run = runner.get_run(st.session_state.get("qo_scan_id"))
+
+    if run is not None and run["status"] == "running":
+        secs = runner.elapsed(run)
+        done, total, n_hits = run.get("progress", (0, 0, 0))
+        if total:
+            # 真进度：来自进程池已完成的分片数，不是按时间瞎猜的
+            pct = done / total
+            eta = (secs / pct - secs) if pct > 0.02 else None
+            eta_txt = f"，预计还需 {eta:.0f} 秒" if eta else ""
+            st.info(f"🔄 已扫 {done:,}/{total:,} 只，命中 {n_hits} 条，"
+                    f"用时 {secs:.0f} 秒{eta_txt}")
+            st.progress(min(pct, 1.0))
+        else:
+            st.info(f"🔄 {run.get('stage', '扫描中')}… 已用时 {secs:.0f} 秒")
+            st.progress(0.02)
+        time.sleep(2)
+        st.rerun()
+
+    elif run is not None and run["status"] == "error":
+        st.error(f"扫描失败：{_zh_error(run['error'])}")
+        st.session_state.pop("qo_scan_id", None)
+
+    elif run is not None and run["status"] == "done":
+        df = run["packet"]
+        if df is None or df.empty:
+            st.warning("没有候选通过漏斗。可以把「最少共振策略数」或「均额下限」调低试试。")
+            return
+
+        st.success(f"✅ 扫描完成（用时 {runner.elapsed(run):.0f} 秒），候选 {len(df)} 只")
+
+        cols = ["code", "name", "strategies", "n_strategies", "close",
+                "turnover", "slippage"]
+        rename = {"code": "代码", "name": "名称", "strategies": "命中策略",
+                  "n_strategies": "共振数", "close": "最新价",
+                  "turnover": "20日均额(亿)", "slippage": "预估滑点(%)"}
+        if "score" in df.columns:
+            cols += ["score", "level", "coverage"]
+            rename |= {"score": "五维评分", "level": "档位", "coverage": "覆盖率"}
+        if "timing" in df.columns:
+            cols += ["timing"]
+            rename |= {"timing": "择时"}
+
+        show = df[cols].copy()
+        show["turnover"] = (show["turnover"] / 1e8).round(2)
+        show["slippage"] = (show["slippage"] * 100).round(2)
+        if "timing" in show.columns:
+            show["timing"] = show["timing"].map(
+                {"long": "🟢 买点", "short": "🔴 卖点", "hold": "⚪ 无"}).fillna("—")
+        st.dataframe(show.rename(columns=rename),
+                     use_container_width=True, hide_index=True)
+
+        # 形态说买、择时说卖 —— 这种分歧比任何单边信号都值得先看一眼
+        if "timing" in df.columns:
+            clash = df[df["timing"] == "short"]
+            if not clash.empty:
+                st.warning(
+                    f"⚠️ {len(clash)} 只被形态选中、但择时判为卖点（多半是已经冲高）："
+                    + "、".join(f"{r['name']}({r['code']})" for _, r in clash.iterrows())
+                )
+
+        if "coverage" in df.columns:
+            weak = df[df["coverage"] < 0.6]
+            if not weak.empty:
+                st.info(f"ℹ️ {len(weak)} 只的评分覆盖率 < 0.6（数据源缺太多），"
+                        f"这几只的分数不要拿来排序：" +
+                        "、".join(f"{r['name']}({r['code']})" for _, r in weak.iterrows()))
+
+        # 逐只展开：理由 + 明细 + K线。默认收起，避免一次渲染 30 张图。
+        st.caption("展开单只查看理由和 K 线")
+        for _, row in df.iterrows():
+            head = f"{row['name']}（{row['code']}）· {row['strategies']}"
+            if "score" in df.columns and pd.notna(row.get("score")):
+                head += f" · {row['score']:.0f}分 {row['level']}"
+            with st.expander(head):
+                st.caption(f"命中理由: {row['reasons']}")
+                if row.get("score_detail"):
+                    st.caption(f"五维: {row['score_detail']}")
+                if row.get("timing_reason"):
+                    st.caption(f"择时: {row['timing_reason']}")
+                _render_candidate_kline(row["code"], row["name"])
+
+        # 交给辩论层：一只一只来，每次都是一笔明确的 token 开销
+        st.divider()
+        st.caption("挑一只进多空辩论。每只 1~3 分钟，消耗 DeepSeek token。")
+        from quant_orchestrator.screener.funnel import to_analysis_symbols
+
+        syms = to_analysis_symbols(df)
+        labels = [f"{r['name']}（{s}）· {r['strategies']}"
+                  for s, (_, r) in zip(syms, df.iterrows())]
+        choice = st.selectbox("候选", options=range(len(syms)),
+                              format_func=lambda i: labels[i])
+        if st.button("对这只跑完整多智能体分析"):
+            st.session_state["qo_run_id"] = runner.start_run(syms[choice])
+            st.info(f"已在「决策驾驶舱」标签页启动 {syms[choice]} 的分析。")
+
+    else:
+        st.caption("点击按钮开始。首轮扫描会读全部 5000 只本地日线，请耐心等待。")
+
+
+# ------------------------------------------------------------------ #
+# 策略历史表现（回测）
+# ------------------------------------------------------------------ #
+# 少于这个交易数，胜率/盈亏比没有统计意义
+MIN_TRADES = 30
+
+
+def _fmt_pct(v) -> str:
+    return "—" if v is None or pd.isna(v) else f"{v*100:+.1f}%"
+
+
+def render_strategy_performance() -> None:
+    """每个策略到底能不能赚钱：指标表 + 净值曲线 + 假设。
+
+    单看"总收益率"没有意义 —— 所以这里把**基准和超额收益**摆在同样显眼的位置。
+    牛市里跑输指数的策略，收益率再好看也是负 alpha。
+    """
+    import plotly.graph_objects as go
+
+    from quant_orchestrator.screener import backtest
+
+    st.subheader("策略历史表现")
+
+    res = backtest.load_results()
+    if res is None:
+        st.info(
+            "还没有回测结果。跑一次（约 1.5 小时，信号面板会缓存，之后换假设只要几秒）：\n\n"
+            "`py -3.12 -m quant_orchestrator.screener.backtest --start 2024-08-01 --end 2026-08-10`"
+        )
+        return
+
+    table, curves, cfg = res["table"], res.get("curves", {}), res.get("config", {})
+    if table is None or table.empty:
+        st.warning("回测结果为空。")
+        return
+
+    st.caption(f"回测区间 {table.iloc[0]['start']} ~ {table.iloc[0]['end']}"
+               f" · 生成于 {res.get('saved_at', '?')}")
+
+    # 假设必须和结果一起显示 —— 换个持有期结论就变
+    with st.expander("回测假设（改任何一条结果都会变）", expanded=False):
+        st.json(cfg)
+        st.caption("成本口径与模拟盘一致：佣金 0.025% 双边（最低 5 元）+ 印花税 0.05%（仅卖出）"
+                   "+ 滑点 0.1% 单边。执行：D 日收盘出信号 → D+1 开盘成交，含 T+1 与涨跌停约束。")
+
+    bench = table["benchmark_return"].dropna()
+    if not bench.empty:
+        beat = int((table["excess_return"] > 0).sum())
+        c1, c2 = st.columns(2)
+        c1.metric("同期基准（上证综指）", _fmt_pct(bench.iloc[0]))
+        c2.metric("跑赢基准的策略", f"{beat} / {len(table)}")
+
+    show = table.copy()
+    for c in ("total_return", "annual_return", "excess_return", "win_rate", "max_drawdown"):
+        show[c] = (show[c] * 100).round(1)
+    show["pl_ratio"] = show["pl_ratio"].round(2)
+    show["sharpe"] = show["sharpe"].round(2)
+    # 样本太少的行，胜率/盈亏比是噪声不是结论 —— "1 笔交易、胜率 100%、盈亏比 inf"
+    # 摆在表里会被当成最强策略。标出来而不是悄悄排进去。
+    show["策略"] = [f"{s} ⚠️" if n < MIN_TRADES else s
+                    for s, n in zip(show["strategy"], show["n_trades"])]
+    st.dataframe(
+        show[["策略", "total_return", "annual_return", "excess_return",
+              "win_rate", "pl_ratio", "max_drawdown", "sharpe", "n_trades"]].rename(columns={
+            "total_return": "总收益%", "annual_return": "年化%",
+            "excess_return": "超额%", "win_rate": "胜率%", "pl_ratio": "盈亏比",
+            "max_drawdown": "最大回撤%", "sharpe": "夏普", "n_trades": "交易数"}),
+        use_container_width=True, hide_index=True)
+
+    thin = table[table["n_trades"] < MIN_TRADES]
+    if not thin.empty:
+        st.caption("⚠️ = 交易数不足 30 笔，胜率/盈亏比是噪声不是结论：" +
+                   "、".join(f"{r['strategy']}({int(r['n_trades'])}笔)"
+                             for _, r in thin.iterrows()))
+
+    if not curves:
+        return
+
+    st.caption("净值曲线（选一个或多个策略对比）")
+    default = table.head(3)["strategy"].tolist()
+    picked = st.multiselect("策略", options=list(curves), default=default,
+                            key="bt_curve_pick")
+    if not picked:
+        return
+
+    fig = go.Figure()
+    for name in picked:
+        eq = curves.get(name)
+        if eq is None or len(eq) == 0:
+            continue
+        fig.add_trace(go.Scatter(x=eq.index, y=eq / eq.iloc[0] - 1,
+                                 mode="lines", name=name))
+    # 基准画成灰色虚线，一眼看出策略是不是只是跟着大盘涨
+    idx = _benchmark_curve(table.iloc[0]["start"], table.iloc[0]["end"])
+    if idx is not None:
+        fig.add_trace(go.Scatter(x=idx.index, y=idx, mode="lines", name="上证综指",
+                                 line=dict(color="gray", dash="dash")))
+    fig.update_layout(height=420, yaxis_tickformat=".0%",
+                      yaxis_title="累计收益", margin=dict(t=20, b=20))
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def _benchmark_curve(start: str, end: str):
+    """上证综指同期累计收益，画在净值图里做参照。"""
+    from quant_orchestrator.screener import adapter
+
+    idx = adapter.load_bars("sh000001")
+    if idx is None:
+        return None
+    s = idx.sort_values("date").set_index("date")["close"]
+    s = s[(s.index >= pd.Timestamp(start)) & (s.index <= pd.Timestamp(end))]
+    return None if s.empty else s / s.iloc[0] - 1

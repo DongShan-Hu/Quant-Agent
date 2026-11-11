@@ -1,0 +1,20 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dashboard",
+      "runtimeExecutable": "py",
+      "runtimeArgs": [
+        "-3.12", "-m", "streamlit", "run", "quant_orchestrator/app.py",
+        "--server.port", "8501", "--server.headless", "true"
+      ],
+      "port": 8501
+    },
+    {
+      "name": "t0-cockpit",
+      "runtimeExecutable": "py",
+      "runtimeArgs": ["-3.12", "-m", "quant_orchestrator.watch", "serve"],
+      "port": 8765
+    }
+  ]
+}

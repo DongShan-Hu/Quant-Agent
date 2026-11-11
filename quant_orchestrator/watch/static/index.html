@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 做T驾驶舱</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">AI 做T驾驶舱</div>
+  <nav class="tabs" id="tabs"></nav>
+  <div class="status">
+    <span>交易时段 <b id="phase">-</b></span>
+    <span>状态机 <b id="topState">-</b></span>
+    <span>推送 <b id="topPush">-</b></span>
+    <span class="muted">更新 <span id="updated">-</span></span>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="panel chart-panel" id="chartPanel">
+    <div class="panel-head">
+      <div class="quote">
+        <span id="stName" class="name">-</span>
+        <span id="stPrice" class="big">-</span>
+        <span id="stChg" class="chg">-</span>
+        <span id="stDev" class="muted"></span>
+      </div>
+      <div class="legend">
+        <span><i class="lg price"></i>股价</span>
+        <span><i class="lg vwap"></i>分时均价线</span>
+        <span><i class="lg leader"></i><span id="lgLeader">对标龙头</span>（按涨幅对齐）</span>
+        <span><i class="lg band"></i>85% 偏离带</span>
+      </div>
+    </div>
+    <div id="chart" class="chart"></div>
+    <div id="alarm" class="alarm hidden"></div>
+  </section>
+
+  <section class="panel gauge-panel">
+    <div class="panel-title">预估成功率 · 三维共振</div>
+    <div class="gauge-row">
+      <div class="gauge-wrap">
+        <svg viewBox="0 0 200 112" class="gauge">
+          <path d="M 12 100 A 88 88 0 0 1 188 100" class="gauge-bg"/>
+          <path d="M 12 100 A 88 88 0 0 1 188 100" class="gauge-arc" id="gaugeArc"/>
+        </svg>
+        <div class="gauge-text"><div id="gaugeVal" class="gauge-val">--</div><div class="muted small">历史同形态胜率</div></div>
+      </div>
+      <div class="gauge-side">
+        <div id="gaugeOp" class="gauge-op">-</div>
+        <div id="gaugeNote" class="muted small"></div>
+      </div>
+    </div>
+    <div class="bars" id="bars"></div>
+    <div class="ops" id="ops"></div>
+  </section>
+
+  <section class="panel ai-panel">
+    <div class="panel-title">AI 实时风控裁判 · 日内状态机</div>
+    <div class="states" id="states"></div>
+    <div id="verdict" class="verdict"></div>
+    <div id="action" class="action"></div>
+    <div class="row-btns"><button id="askBtn" class="btn ghost">让 AI 现在看一眼</button><span id="askMsg" class="muted small"></span></div>
+    <ul id="timeline" class="timeline"></ul>
+  </section>
+
+  <section class="panel anchors-panel">
+    <div class="panel-title">锚定物比价矩阵</div>
+    <table id="anchors" class="tbl"></table>
+    <div class="panel-title mt">今日 AI 审核记录</div>
+    <table id="signals" class="tbl"></table>
+  </section>
+
+  <section class="panel push-panel">
+    <div class="panel-title">推送中心</div>
+    <div class="form">
+      <label>飞书 Webhook<input id="pfFeishu" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"></label>
+      <label>企业微信 Webhook<input id="pfWecom" autocomplete="off" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"></label>
+      <label>Server酱 SendKey（推到微信）<input id="pfSct" autocomplete="off" placeholder="SCT…"></label>
+      <div class="row-btns">
+        <button id="saveBtn" class="btn">保存</button>
+        <button id="testBtn" class="btn ghost">📨 测试发送当前做T卡片</button>
+        <span id="pushMsg" class="muted small"></span>
+      </div>
+    </div>
+    <ul id="pushLog" class="log"></ul>
+  </section>
+</main>
+<footer class="foot muted small">提醒信号，不是投资建议；下不下单由你决定。系统不下单。</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

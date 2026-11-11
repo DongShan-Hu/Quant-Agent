@@ -1,5 +1,7 @@
 # One-click launcher. Run from the project root:
 #   .\start.ps1 analyze 600519     Run a full analysis (default: Kweichow Moutai)
+#   .\start.ps1 screen             Market-wide pattern screen (KHunter strategies)
+#   .\start.ps1 screen 2026-06-30  Same, as of a past date (no lookahead)
 #   .\start.ps1 dashboard          Open the web dashboard (http://localhost:8501)
 #   .\start.ps1 watch              Realtime watcher (dry-run, prints only)
 #   .\start.ps1 ttrade             Intraday T-trading engine (paper account, market hours)
@@ -22,6 +24,20 @@ switch ($mode) {
     "analyze" {
         Write-Host "=== Full multi-agent analysis: $code ===" -ForegroundColor Cyan
         py -3.12 -m quant_orchestrator.pipeline $code
+    }
+    "screen" {
+        # $code doubles as an optional as-of date here; its default is a stock code,
+        # which is not a date -- treat anything non-date as "use latest data".
+        if ($code -match '^\d{4}-\d{2}-\d{2}$') {
+            Write-Host "=== Market-wide screen as of $code ===" -ForegroundColor Cyan
+            py -3.12 -m quant_orchestrator.screener.scan --as-of $code
+        } else {
+            Write-Host "=== Market-wide screen (latest data) ===" -ForegroundColor Cyan
+            py -3.12 -m quant_orchestrator.screener.scan
+        }
+    }
+    "strategies" {
+        py -3.12 -m quant_orchestrator.screener.scan --list
     }
     "dashboard" {
         Write-Host "=== Dashboard at http://localhost:8501  (Ctrl+C to stop) ===" -ForegroundColor Cyan
@@ -47,6 +63,9 @@ switch ($mode) {
         Write-Host ""
         Write-Host "Usage:" -ForegroundColor Yellow
         Write-Host "  .\start.ps1 analyze 600519    # run one full analysis (any 6-digit code)"
+        Write-Host "  .\start.ps1 screen            # market-wide pattern screen (5000 stocks)"
+        Write-Host "  .\start.ps1 screen 2026-06-30 # same, as of a past date"
+        Write-Host "  .\start.ps1 strategies        # list the 16 screening strategies"
         Write-Host "  .\start.ps1 dashboard         # web dashboard"
         Write-Host "  .\start.ps1 watch             # realtime watcher"
         Write-Host "  .\start.ps1 ttrade            # intraday T engine (paper, market hours)"

@@ -39,11 +39,15 @@ def _ensure_qlib() -> None:
 
 
 def _to_qlib_symbol(symbol: str) -> str:
-    """'600519' / '600519.SS' -> 'SH600519' (qlib CN instrument format)."""
-    s = symbol.upper().replace(".SS", "").replace(".SH", "").replace(".SZ", "")
-    code = "".join(ch for ch in s if ch.isdigit())[:6]
-    prefix = "SH" if code.startswith("6") else "SZ"
-    return f"{prefix}{code}"
+    """'600519' / '600519.SS' -> 'SH600519' (qlib CN instrument format).
+
+    走 `_split_symbol` 而不是自己判首位数字：ETF/LOF（沪 5xx、深 1xx）和 B股
+    用首位判断会落错市场（510200 曾被判成深市）。
+    """
+    from .akshare_vendor import _split_symbol
+
+    code, market = _split_symbol(symbol)
+    return f"{market.upper()}{code}"
 
 
 def _clamp_dates(start: str, end: str) -> tuple[str, str, str]:

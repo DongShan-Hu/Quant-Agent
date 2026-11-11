@@ -27,6 +27,7 @@ from .account import PaperAccount
 from . import store
 
 DEFAULT_MAX_POSITIONS = int(os.getenv("QO_PAPER_MAX_POS", "5"))
+INDEX_ETF = os.getenv("QO_INDEX_ETF", "510050")   # 指数择时底仓：上证50 ETF
 
 
 class PaperEngine:
@@ -39,6 +40,7 @@ class PaperEngine:
         self.account = PaperAccount(initial_capital=initial_capital)
         self.watchlist = watchlist or WATCHLIST
         self.max_positions = max_positions
+        self.etf_symbol = INDEX_ETF
         self._data: dict[str, pd.DataFrame] = {}   # symbol -> full history
         self._index: pd.DataFrame | None = None    # benchmark history
 
@@ -49,6 +51,8 @@ class PaperEngine:
         """Fetch daily bars for all watchlist symbols + benchmark index once."""
         warm_start = (datetime.strptime(start, "%Y-%m-%d") - timedelta(days=90)).strftime("%Y-%m-%d")
         for sym in self.watchlist:
+            if sym == self.etf_symbol:
+                continue          # ETF 走 _load_etf，不在这里用个股接口拉
             code, market = _split_symbol(sym)
             df = _daily_normalized(code, market, warm_start, end)
             if df is not None and not df.empty:
@@ -69,6 +73,28 @@ class PaperEngine:
                 self._index = idx.sort_values("date").reset_index(drop=True)
         except Exception:
             self._index = None
+
+        # 指数 ETF（index_timing 模式底仓）。个股接口不覆盖 ETF，走新浪 fund_etf。
+        self._load_etf(warm_start, end)
+
+    def _load_etf(self, start: str, end: str) -> None:
+        """加载指数 ETF 日线到 self._data（新浪 fund_etf_hist_sina，东财被墙）。"""
+        import akshare as ak
+
+        code = self.etf_symbol
+        market = "sh" if code.startswith("5") else "sz"
+        try:
+            df = ak.fund_etf_hist_sina(symbol=f"{market}{code}")
+            if df is None or df.empty:
+                return
+            df = df.copy()
+            df["date"] = pd.to_datetime(df["date"])
+            df = df[(df["date"] >= start) & (df["date"] <= end)]
+            df = df.sort_values("date").reset_index(drop=True)
+            # 统一列名（个股 _daily_normalized 用小写 close；ETF 已有 open/high/low/close/volume）
+            self._data[code] = df
+        except Exception as exc:
+            logger.warning("加载 ETF %s 失败: %s", code, exc)
 
     def trading_days(self, start: str, end: str) -> list[str]:
         if self._index is not None:
@@ -126,6 +152,56 @@ class PaperEngine:
             return "short", f"死叉: 收盘{c0:.2f}下穿MA20({m0:.2f})"
         return "hold", f"无交叉 (close={c0:.2f}, MA20={m0:.2f})"
 
+    def timing_signal(self, symbol: str, date: str) -> tuple[str, str]:
+        """KHunter 的 4 个择时策略（布林带/RSI/支撑位/海龟）投票，卖出优先。
+
+        和 `rule_signal` 同一个口径：只用 `date` 当天及以前的数据，信号在 D+1
+        开盘成交。择时层内部靠 `live=True` 保证用的是 T 日指标而不是 T-1 ——
+        细节见 screener/timing.py 的模块说明。
+        """
+        from ..screener import timing
+
+        df = self._data.get(symbol)
+        if df is None:
+            return "hold", "no data"
+        hist = df[df["date"] <= pd.Timestamp(date)]
+        if len(hist) < 30:
+            return "hold", "insufficient history"
+
+        position = self.account.positions.get(symbol)
+        signals = timing.evaluate(hist, position=position, cash=self.account.cash,
+                                  live=True)
+        return timing.combine(signals)
+
+    def index_timing_signal(self, date: str) -> tuple[str, str]:
+        """海龟(唐奇安通道) + MA20 双确认趋势择时，作用于上证指数。
+
+        趋势跟随（已验证为正，见 research/timing_scan.py / timing_backtest.py）：
+          - 站上 MA20 且未跌破海龟下沿 → long（买入 ETF）
+          - 失守 MA20 或 跌破前10日低点 → short（卖出 ETF）
+          - 其余 → hold（维持现状）
+
+        只用 `date` 当天及以前的数据，信号 D+1 开盘成交（和 rule_signal 同口径）。
+        """
+        idx = self._index
+        if idx is None:
+            return "hold", "无指数数据"
+        hist = idx[idx["date"] <= pd.Timestamp(date)]
+        if len(hist) < 25:
+            return "hold", "历史不足"
+        close = hist["close"]
+        c0 = float(close.iloc[-1])
+        ma20 = float(close.rolling(20).mean().iloc[-1])
+        chan_up = float(close.rolling(20).max().shift(1).iloc[-1])   # 前20日最高收盘（不含当日）
+        chan_dn = float(close.rolling(10).min().shift(1).iloc[-1])   # 前10日最低收盘（不含当日）
+
+        if c0 > ma20 and c0 > chan_dn:
+            extra = f"，且突破前20日高{chan_up:.0f}" if c0 > chan_up else ""
+            return "long", f"海龟+MA20看多: 收盘{c0:.0f}站上MA20({ma20:.0f}){extra}"
+        if c0 < ma20 or c0 < chan_dn:
+            return "short", f"趋势转弱: 收盘{c0:.0f}失守MA20({ma20:.0f})或跌破10日低{chan_dn:.0f}"
+        return "hold", f"维持观望: 收盘{c0:.0f}"
+
     def llm_signal(self, symbol: str, date: str,
                    analysts: tuple[str, ...] = ("market", "news", "fundamentals")) -> tuple[str, str]:
         """Full multi-agent analysis. Slow (1~3 min/stock), costs LLM tokens.
@@ -142,14 +218,39 @@ class PaperEngine:
 
     def generate_signals(self, date: str, mode: str = "rule") -> list[dict]:
         """Generate signals for the whole watchlist on `date`, persist them,
-        and convert to pending orders. Returns the signal list."""
+        and convert to pending orders. Returns the signal list.
+
+        mode: "rule"   MA20 金叉/死叉（快、免费）
+              "timing" KHunter 4 个择时策略投票（快、免费，卖出优先）
+              "llm"    完整多智能体辩论（1~3 分钟/只，烧 token）
+              "index_timing" 海龟+MA20 趋势择时，底仓换指数 ETF（快、免费）
+        """
         signals = []
+        if mode == "index_timing":
+            sym = self.etf_symbol
+            try:
+                direction, reason = self.index_timing_signal(date)
+            except Exception as exc:
+                direction, reason = "hold", f"signal error: {type(exc).__name__}"
+            store.add_signal(date, sym, reason, direction, mode)
+            signals.append({"symbol": sym, "direction": direction, "reason": reason})
+            held = sym in self.account.positions
+            has_pending = any(o["symbol"] == sym for o in store.pending_orders())
+            if not has_pending:
+                if direction == "long" and not held:
+                    store.add_order(date, sym, "BUY")
+                elif direction == "short" and held:
+                    store.add_order(date, sym, "SELL")
+            return signals
+
         for sym in self.watchlist:
-            if sym not in self._data and mode == "rule":
+            if sym not in self._data and mode in ("rule", "timing"):
                 continue
             try:
                 if mode == "llm":
                     direction, reason = self.llm_signal(sym, date)
+                elif mode == "timing":
+                    direction, reason = self.timing_signal(sym, date)
                 else:
                     direction, reason = self.rule_signal(sym, date)
             except Exception as exc:
@@ -184,7 +285,10 @@ class PaperEngine:
             if order["side"] == "BUY":
                 price_map = self._close_map(date)
                 equity = self.account.total_equity(price_map)
-                target_value = equity / self.max_positions
+                if sym == self.etf_symbol:
+                    target_value = equity          # 指数 ETF 择时：满仓进出
+                else:
+                    target_value = equity / self.max_positions
                 res = self.account.buy(date, sym, open_px, target_value)
             else:
                 res = self.account.sell(date, sym, open_px)
@@ -233,8 +337,8 @@ class PaperEngine:
         snapshot = self.settle(date)
         return {"date": date, "filled": filled, "signals": signals, "snapshot": snapshot}
 
-    def backfill(self, days: int = 120, progress=None) -> dict:
-        """Replay the last `days` trading days in rule mode. Builds an instant
+    def backfill(self, days: int = 120, mode: str = "rule", progress=None) -> dict:
+        """Replay the last `days` trading days in `mode`. Builds an instant
         simulated track record. Returns summary dict."""
         end = datetime.now().strftime("%Y-%m-%d")
         start = (datetime.now() - timedelta(days=int(days * 1.6))).strftime("%Y-%m-%d")
@@ -244,7 +348,7 @@ class PaperEngine:
         for i, day in enumerate(cal):
             if i >= 25:
                 self.execute_pending(day)
-                self.generate_signals(day, mode="rule")
+                self.generate_signals(day, mode=mode)
             self.settle(day)
             if progress:
                 progress(i + 1, len(cal), day)

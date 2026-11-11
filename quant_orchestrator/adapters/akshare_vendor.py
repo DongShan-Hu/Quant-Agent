@@ -66,12 +66,14 @@ def _split_symbol(symbol: str) -> tuple[str, str]:
         market = "sz"
     elif ".BJ" in up or up.startswith("BJ"):
         market = "bj"
-    elif code.startswith("6"):
+    elif code.startswith(("5", "6", "9")):
+        # 6=沪主板/科创688, 5=沪市ETF/LOF(510/512/515/588…), 9=沪B
         market = "sh"
-    elif code.startswith(("0", "3")):
+    elif code.startswith(("0", "1", "2", "3")):
+        # 0=深主板, 3=创业板, 1=深市ETF/LOF(159/16x/18x), 2=深B
         market = "sz"
     else:
-        market = "bj"
+        market = "bj"   # 4/8 开头 = 北交所
     return code, market
 
 

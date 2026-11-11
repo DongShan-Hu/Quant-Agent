@@ -7,6 +7,12 @@
 Quant Agent 是一套基于 **LLM 多智能体辩论** 的量化交易决策辅助系统。它模拟了一支真实的投研团队：
 
 ```
+ 🔍 全市场形态扫描        ← 5000只 → 16个选股策略 → 命中100+
+       ↓
+ 💧 流动性闸门 + 共振排序  ← 买不进去的先砍掉，几个策略同时命中的排前面
+       ↓
+ 🎯 五维评分 + 择时判断    ← 技术/资金/基本面/板块/事件；现在是不是买点
+       ↓
 市场状态判断（牛/熊/震荡/高波动）
        ↓
    ┌───┼───┐
@@ -30,6 +36,9 @@ Quant Agent 是一套基于 **LLM 多智能体辩论** 的量化交易决策辅�
 
 | 模块 | 说明 |
 |------|------|
+| 🔍 全市场选股 | 16 个 K 线形态策略扫 5000 只 A 股 → 流动性闸门 → 按共振度出候选（策略来自 KHunter） |
+| 🎯 五维评分 | 技术35/资金35/基本面10/板块10/事件10，数据源缺失时按剩余权重归一并如实报覆盖率 |
+| ⏱️ 择时判断 | 布林带/RSI/支撑位/海龟 4 策略投票（卖出优先），也可作模拟盘信号源 |
 | 🤖 多智能体分析 | LLM 驱动的技术面/新闻/财报分析 + 多空辩论 + 风控 |
 | 📊 量化验证 | v1快速回测 + v2(qlib正规回测) + Factor IC，三重交叉验证 |
 | 📈 可视化看板 | K线4合1(蜡烛图+MA+BOLL+MACD+RSI)、回测净值曲线、多空辩论卡片、实时资金流 |
@@ -96,6 +105,15 @@ Quant Agent/
 │   ├── agents/                # 智能体
 │   │   ├── market_regime.py   # 大盘牛熊判断
 │   │   └── quant_validator.py # 量化验证器
+│   ├── screener/              # 🔍 全市场选股（KHunter 策略层, MIT）
+│   │   ├── vendor/            # 16个选股 + 4个择时策略（原样移植，见 NOTICE.md）
+│   │   ├── adapter.py         # 本地日线 → 策略期望的降序DataFrame
+│   │   ├── registry.py        # 策略发现 + 参数装配
+│   │   ├── params.yaml        # 每个策略的可调参数（带 min/max，可接UI）
+│   │   ├── scan.py            # 全市场并行扫描 CLI
+│   │   ├── score.py           # 五维评分（重写，非移植）
+│   │   ├── timing.py          # 择时投票，也是模拟盘的第三种信号源
+│   │   └── funnel.py          # 流动性闸门 + 共振排序 → 交给多智能体辩论
 │   ├── paper/                 # 📝 模拟盘系统
 │   │   ├── store.py           # SQLite 持久化
 │   │   ├── account.py         # 虚拟账户（A股规则）
@@ -121,6 +139,24 @@ Quant Agent/
 # 看板
 .\start.ps1 dashboard
 
+# 全市场选股（5000只 × 16策略，结果落 data/screener/）
+.\start.ps1 screen
+
+# 指定历史日期扫描（自动截断，无未来函数）
+.\start.ps1 screen 2026-06-30
+
+# 列出16个选股策略
+.\start.ps1 strategies
+
+# 完整漏斗：扫描 → 流动性闸门 → top10 候选表
+py -3.12 -m quant_orchestrator.screener.funnel --top 10
+
+# 加五维评分和择时判断
+py -3.12 -m quant_orchestrator.screener.funnel --top 10 --score --timing
+
+# 同上，并对前2只直接跑多空辩论（烧 DeepSeek token）
+py -3.12 -m quant_orchestrator.screener.funnel --top 10 --analyze 2
+
 # 单只深度分析
 .\start.ps1 analyze 600519
 
@@ -142,6 +178,7 @@ Quant Agent/
 | [qlib](https://github.com/microsoft/qlib) | 量化回测引擎 | MIT |
 | [akshare](https://github.com/akfamily/akshare) | A股开源数据 | MIT |
 | [FinRobot](https://github.com/AI4Finance-Foundation/FinRobot) | 金融研报分析 | MIT |
+| [KHunter](https://github.com/ling-0729/KHunter) | 选股策略层（vendored 至 `screener/vendor/`） | MIT |
 | DeepSeek | LLM后端（API调用） | 商用 |
 
 ## 警告

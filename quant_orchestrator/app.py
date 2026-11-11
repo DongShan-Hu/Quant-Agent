@@ -11,6 +11,8 @@ Thin orchestration layer; the actual UI lives in quant_orchestrator/ui/:
 
 Tabs:
     决策驾驶舱 — market regime, watchlist, deep analysis
+    选股       — market-wide pattern screen (KHunter strategies) -> candidates
+    策略表现   — per-strategy backtest: metrics + equity curves vs benchmark
     模拟盘     — paper trading account (virtual orders, no real money)
 """
 
@@ -31,7 +33,8 @@ st.set_page_config(page_title="量化决策驾驶舱", layout="wide")
 st.title("量化决策驾驶舱")
 st.caption("多智能体分析 + 量化验证 + 模拟盘 · 系统不自动真实交易。")
 
-tab_cockpit, tab_paper = st.tabs(["决策驾驶舱", "模拟盘"])
+tab_cockpit, tab_screen, tab_perf, tab_paper = st.tabs(
+    ["决策驾驶舱", "选股", "策略表现", "模拟盘"])
 
 # ================================================================== #
 # Tab 1: 决策驾驶舱
@@ -80,7 +83,19 @@ with tab_cockpit:
         st.caption("输入股票代码，点击按钮运行多智能体分析。")
 
 # ================================================================== #
-# Tab 2: 模拟盘
+# Tab 2: 选股（漏斗最前端）
+# ================================================================== #
+with tab_screen:
+    panels.render_screener()
+
+# ================================================================== #
+# Tab 3: 策略表现（回测）
+# ================================================================== #
+with tab_perf:
+    panels.render_strategy_performance()
+
+# ================================================================== #
+# Tab 4: 模拟盘
 # ================================================================== #
 with tab_paper:
     panels.render_paper_trading(WATCHLIST)
