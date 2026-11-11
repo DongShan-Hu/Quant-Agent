@@ -38,15 +38,21 @@ def align(stock: pd.DataFrame, leader: pd.DataFrame, etf: pd.DataFrame, index: p
     return out
 
 
-def evaluate(a: pd.DataFrame, th: dict, cfg: dict) -> pd.DataFrame:
-    """逐分钟算三个算子是否触发（布尔列 op_急跌错杀 等）。a = align() 的结果。"""
+def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = None,
+             require_bid: bool = False) -> pd.DataFrame:
+    """逐分钟算三个算子是否触发（布尔列 op_急跌错杀 等）。a = align() 的结果。
+
+    实盘 `require_bid=True` 时，算子一必须额外满足五档买盘托单；缺失五档按不满足处理。
+    历史回放没有五档数据，默认 `require_bid=False`，避免把整个算子一从回放里抹掉。
+    """
     win = a["hm"].apply(lambda t: in_windows(int(t), cfg["windows"]))
     buy_ok = win & (a["hm"] < hm(cfg["no_buy_after"]))
+    bid_ok = bool(bid_support is True) if require_bid else True
 
     op1 = (buy_ok
            & (a["dev"] <= th["vwap_bias_buy"]) & (a["rsi"] < th["rsi_oversold"])
            & (a["e_close"] >= a["e_vwap"]) & (a["l_speed5"] >= 0) & (a["i_speed5"] >= -0.003)
-           & a["stabilized"])
+           & a["stabilized"] & bid_ok)
     burst = (a["l_speed3"] >= th["leader_burst_speed"]) | (a["l_chg"] >= th["leader_burst_chg"])
     op2 = (buy_ok
            & (a["l_vol_ratio3"] >= th["leader_vol_ratio"]) & burst
@@ -110,8 +116,11 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
             c("仍在高位", row["pullback"], ">= -0.5%", row["pullback"] >= -0.005),
         ],
     }
-    if bid_support is not None:
-        out["急跌错杀"].append(c("买盘托单", None, "买一~三 >= 卖一~三", bid_support))
+    out["急跌错杀"].append({
+        "label": "买盘托单", "value": None,
+        "shown": "数据缺失" if bid_support is None else ("达标" if bid_support else "不达标"),
+        "need": "买一~三 >= 卖一~三", "ok": bid_support is True,
+    })
     return out
 
 

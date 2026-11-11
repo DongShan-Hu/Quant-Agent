@@ -15,6 +15,7 @@
     <span>交易时段 <b id="phase">-</b></span>
     <span>状态机 <b id="topState">-</b></span>
     <span>推送 <b id="topPush">-</b></span>
+    <span>AI <b id="aiHealth">-</b></span>
     <span class="muted">更新 <span id="updated">-</span></span>
   </div>
 </header>
@@ -27,6 +28,7 @@
         <span id="stPrice" class="big">-</span>
         <span id="stChg" class="chg">-</span>
         <span id="stDev" class="muted"></span>
+        <span id="staleBadge" class="muted small"></span>
       </div>
       <div class="legend">
         <span><i class="lg price"></i>股价</span>
@@ -40,14 +42,14 @@
   </section>
 
   <section class="panel gauge-panel">
-    <div class="panel-title">预估成功率 · 三维共振</div>
+    <div class="panel-title">规则历史回放 · 非实盘验证</div>
     <div class="gauge-row">
       <div class="gauge-wrap">
         <svg viewBox="0 0 200 112" class="gauge">
           <path d="M 12 100 A 88 88 0 0 1 188 100" class="gauge-bg"/>
           <path d="M 12 100 A 88 88 0 0 1 188 100" class="gauge-arc" id="gaugeArc"/>
         </svg>
-        <div class="gauge-text"><div id="gaugeVal" class="gauge-val">--</div><div class="muted small">历史同形态胜率</div></div>
+        <div class="gauge-text"><div id="gaugeVal" class="gauge-val">--</div><div class="muted small">规则历史胜率（样本口径见下）</div></div>
       </div>
       <div class="gauge-side">
         <div id="gaugeOp" class="gauge-op">-</div>
@@ -90,6 +92,6 @@
   </section>
 </main>
 <footer class="foot muted small">提醒信号，不是投资建议；下不下单由你决定。系统不下单。</footer>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=3"></script>
 </body>
 </html>

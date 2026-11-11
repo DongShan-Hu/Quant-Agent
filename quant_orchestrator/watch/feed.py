@@ -47,10 +47,19 @@ def quotes(codes: list[str]) -> dict[str, dict]:
     return {c: by_sym[s] for c, s in zip(codes, syms) if s in by_sym}
 
 
+def quote_ts(q: dict) -> datetime | None:
+    """腾讯快照的时间字段 '20261110160928' -> datetime。格式不对返回 None。"""
+    t = str(q.get("时间", ""))
+    try:
+        return datetime.strptime(t[:14], "%Y%m%d%H%M%S")
+    except (TypeError, ValueError):
+        return None
+
+
 def quote_date(q: dict) -> str | None:
     """腾讯快照的时间字段 '20261110160928' -> '2026-11-10'。用来判断今天是不是交易日。"""
-    t = str(q.get("时间", ""))
-    return f"{t[:4]}-{t[4:6]}-{t[6:8]}" if len(t) >= 8 else None
+    ts = quote_ts(q)
+    return ts.strftime("%Y-%m-%d") if ts else None
 
 
 def board_quotes(bks: list[str]) -> dict[str, dict]:

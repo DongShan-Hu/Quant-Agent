@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass
 
 SYSTEM_PROMPT = """你是一位严苛的A股日内T+0风控交易员，原则是「宁可错过，绝不接飞刀」。
@@ -140,21 +141,42 @@ def build_context(now_hm: str, profile: dict, op: str, side: str, row: dict, op_
     return "\n".join(lines)
 
 
+def _retryable(exc: Exception) -> bool:
+    """只重试瞬时错误；鉴权/参数错误重试也没用，还会拖慢盯盘。"""
+    name = type(exc).__name__
+    if name in ("APITimeoutError", "APIConnectionError", "RateLimitError", "InternalServerError"):
+        return True
+    status = getattr(exc, "status_code", None)
+    return status in (429, 500, 502, 503, 504)
+
+
 def ask(context: str, cfg: dict) -> tuple[str, str]:
-    """返回 (原始回复, 错误)。不抛异常，盯盘不能因为一次 API 失败就停。"""
+    """返回 (原始回复, 错误)。不抛异常，盯盘不能因为一次 API 失败就停。
+
+    timeout=20 且 max_retries=0：总共最多两次尝试，把一次 AI 调用压在
+    `max_ai_latency_sec` 的预算内；瞬时错误重试一次，其余立即返回。
+    """
     from openai import OpenAI
 
     key = os.getenv("DEEPSEEK_API_KEY", "")
     if not key:
         return "", "未配置 DEEPSEEK_API_KEY"
-    try:
-        client = OpenAI(api_key=key, base_url="https://api.deepseek.com/v1", timeout=30)
-        resp = client.chat.completions.create(
-            model=cfg["model"], temperature=0.1, max_tokens=300,
-            response_format={"type": "json_object"},
-            messages=[{"role": "system", "content": SYSTEM_PROMPT.format(
-                force_close=cfg["force_close_at"], min_score=cfg["ai_min_score"])},
-                {"role": "user", "content": context}])
-        return resp.choices[0].message.content or "", ""
-    except Exception as exc:
-        return "", f"{type(exc).__name__}: {str(exc)[:100]}"
+    last = ""
+    for attempt in range(2):
+        try:
+            client = OpenAI(api_key=key, base_url="https://api.deepseek.com/v1",
+                            timeout=20, max_retries=0)
+            resp = client.chat.completions.create(
+                model=cfg["model"], temperature=0.1, max_tokens=300,
+                response_format={"type": "json_object"},
+                messages=[{"role": "system", "content": SYSTEM_PROMPT.format(
+                    force_close=cfg["force_close_at"], min_score=cfg["ai_min_score"])},
+                    {"role": "user", "content": context}])
+            return resp.choices[0].message.content or "", ""
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {str(exc)[:100]}"
+            if attempt == 0 and _retryable(exc):
+                time.sleep(0.5)
+                continue
+            break
+    return "", last

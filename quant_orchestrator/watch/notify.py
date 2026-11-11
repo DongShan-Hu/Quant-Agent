@@ -34,14 +34,19 @@ def signal_message(sig: dict) -> dict:
     title = f"🎯 [{'正T低吸信号' if buy else '倒T高抛信号'}] {sig['name']} ({sig['code']})"
     hist = (f"{sig['win_rate']:.0%}（{sig['hist_n']}次样本）" if sig.get("win_rate") is not None
             else "暂无历史样本")
+    sample = "样本外" if sig.get("out_of_sample") else "样本内/规则回放"
     fields = [
         ("当前触发价", f"¥{sig['price']:.2f}"),
         (f"目标{'止盈卖出' if buy else '接回'}价", f"¥{sig['target']:.2f}（{(sig['target'] / sig['price'] - 1):+.2%}）"),
         ("分时均线偏离", f"{sig['dev']:+.2%}"),
         ("落后对标龙头", f"{sig['spread']:+.2%}"),
-        ("历史同形态胜率", hist),
+        (f"规则历史胜率（{sample}，回放不含五档）", hist),
         ("AI 风控置信度", f"{sig['score']} / 100"),
     ]
+    if sig.get("cost_pct") is not None:
+        basis = (f"按 ¥{sig['notional']:,.0f} 名义金额" if sig.get("notional")
+                 else "按默认 2 万元名义金额")
+        fields.append(("估算往返成本", f"{sig['cost_pct']:.2%}（{basis}，含佣金/印花税/滑点）"))
     tail = (f"成交后请立即挂好 ¥{sig['target']:.2f} 的{'卖出' if buy else '买入'}条件单；"
             f"失效价 ¥{sig['stop']:.2f}；{sig['valid_until']} 前没成交就放弃，绝不追。")
     text_lines = [title, f"算子：{sig['op']}"] + [f"{k}：{v}" for k, v in fields] + \

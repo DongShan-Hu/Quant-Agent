@@ -26,6 +26,8 @@ STATIC = Path(__file__).parent / "static"
 
 def clean(x):
     """NaN/inf → None、numpy 标量 → Python（浏览器的 JSON.parse 不认 NaN）。"""
+    if isinstance(x, datetime):
+        return x.strftime("%Y-%m-%d %H:%M:%S")
     if isinstance(x, dict):
         return {str(k): clean(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -117,7 +119,8 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
             "valid_until": datetime.now().strftime("%H:%M")})
         if only and only not in notify.targets(cfg):
             return {"result": f"{notify.NAMES.get(only, only)} 还没配置"}
-        res = engine._send(datetime.now(), msg, only)
+        # 测试推送必须同步拿到真实结果；不能走 tick 的 outbox，否则会误报“没有配置”。
+        res = engine._deliver(datetime.now(), msg, only)
         return {"result": res or "没有配置任何推送通道"}
 
     @app.get("/api/report")

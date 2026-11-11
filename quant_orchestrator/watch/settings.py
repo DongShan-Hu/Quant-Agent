@@ -51,11 +51,20 @@ DEFAULT: dict = {
     "max_t_per_day": 1,              # 每只票每天最多实做 1 次
     "max_signals_per_day": 3,        # 每只票每天最多推送几次信号（防刷屏）
     "ai_min_score": 75,              # AI 置信度低于它一律 PASS
-    "ai_cooldown_min": 10,           # 同一个算子触发后，多久内不重复唤醒 AI
+    "ai_cooldown_min": 10,           # 同一个算子成功审核后，多久内不重复唤醒 AI
+    "ai_error_cooldown_min": 1,      # AI 调用失败后的短冷却，避免一次 429 消耗整个上午
+    "max_ai_calls_per_day": 20,      # 所有股票合计的 AI 唤醒硬上限（PASS 也计数）
+    "manual_ask_cooldown_sec": 60,   # 网页“让 AI 看一眼”的最小间隔
+    "max_ai_latency_sec": 90,        # 从触发到 AI 返回超过它，信号作废，避免追价
+    "max_price_drift": 0.003,        # AI 返回时现价相对触发价的最大漂移
     "bias_quantile": 0.85,           # 校准用的极值分位
     "calib_days": 30,                # 阈值用最近多少个交易日
     "stats_days": 60,                # 历史胜率用最近多少个交易日
-    "cost_round_trip": 0.0015,       # 手续费+滑点（PDF 口径约千分之1.5；不免五的小单会更高）
+    "min_bars_per_day": 200,         # 少于这么多分钟的日子视为残缺（半天只有 120 根，必须丢掉）
+    "assumed_notional": 20000,       # 未设置底仓股数时，成本按 2 万元名义金额估算
+    "cost_round_trip": 0.0030,       # 兼容旧配置；watch 实际使用 costs.round_trip_pct()
+    "max_minute_age_sec": 180,       # 最后一根分钟线超过它 = 数据过期，不产生新信号
+    "max_quote_age_sec": 90,         # 快照超过它 = 行情过期，不产生/管理信号
     "poll_sec": 3,                   # 行情轮询
     "minute_refresh_sec": 15,        # 分时序列刷新
     "model": "deepseek-chat",

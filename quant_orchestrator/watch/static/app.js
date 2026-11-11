@@ -107,7 +107,10 @@ function renderGauge(s) {
     arc.style.strokeDashoffset = L * (1 - r);
     arc.style.stroke = r >= 0.7 ? "#0ECB81" : r >= 0.5 ? "#F0B90B" : "#F6465D";
     const avg = st.avg_minutes ? `，平均 ${st.avg_minutes.toFixed(0)} 分钟达标` : "";
-    $("gaugeNote").innerHTML = `基于最近 ${s.calib.days_stats} 个交易日 ${st.n} 次样本${avg}；每周约 ${num(st.per_week, 1)} 次` +
+    const sample = s.calib.out_of_sample ? "样本外" : "样本内（天数不足）";
+    const cost = s.calib.cost_pct != null ? `，成本 ${(s.calib.cost_pct * 100).toFixed(2)}%` : "";
+    $("gaugeNote").innerHTML = `${sample}：最近 ${s.calib.days_stats} 个交易日 ${st.n} 次规则触发${avg}${cost}；` +
+      `每周约 ${num(st.per_week, 1)} 次；未过 AI、非实盘统计；回放不含五档托单` +
       (st.n < 10 ? `<br><span style="color:#F0B90B">样本少于 10 次，只作参考</span>` : "");
   } else {
     $("gaugeVal").textContent = "--";
@@ -217,6 +220,10 @@ function render() {
   $("phase").textContent = d.trading_day === false ? "休市" : d.phase;
   $("topState").textContent = `${s.name} ${s.state}`;
   $("topPush").textContent = d.channels.length ? d.channels.join("、") + " 已配置" : "未配置（只在终端打印）";
+  const ah = d.ai_health || {};
+  $("aiHealth").textContent = ah.available ? `正常 ${ah.calls ?? 0}/${ah.max_calls ?? "-"}` : "异常/未配置";
+  $("aiHealth").style.color = ah.available ? "" : "var(--down, #F6465D)";
+  $("aiHealth").title = ah.last_error || "";
   $("updated").textContent = d.updated || "-";
 
   const q = s.quote || {};
@@ -226,6 +233,10 @@ function render() {
   $("stChg").textContent = q["涨跌幅"] == null ? "-" : (q["涨跌幅"] >= 0 ? "+" : "") + num(q["涨跌幅"]) + "%";
   $("stChg").className = "chg " + cls(q["涨跌幅"]);
   $("stDev").textContent = s.row && s.row.dev != null ? `偏离均价线 ${pct(s.row.dev)}` : "";
+  const sb = $("staleBadge");
+  const staleWarn = s.stale && d.phase === "盘中";   // 收盘后没有新分钟线是正常的
+  sb.textContent = staleWarn ? "行情/分钟线过期，规则暂停" : "";
+  sb.style.color = staleWarn ? "var(--warn)" : "";
   const leader = (s.anchors || []).find((a) => a.role.includes("龙头"));
   $("lgLeader").textContent = leader ? `对标龙头 ${leader.name}` : "对标龙头";
 

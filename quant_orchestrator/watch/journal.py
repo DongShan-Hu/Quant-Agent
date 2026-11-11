@@ -7,11 +7,16 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 from .settings import ROOT
 
 DB_PATH = ROOT / "data" / "ai_watch.db"
+
+# 引擎线程、推送 worker、/api/report 会同时碰同一个连接；SQLite 连接本身
+# 不是线程安全的，所有读写都走这把锁。
+LOCK = threading.RLock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -25,11 +30,28 @@ CREATE TABLE IF NOT EXISTS signals (
     context TEXT, hist_n INTEGER, hist_win REAL,
     approved INTEGER DEFAULT 0, pushed INTEGER DEFAULT 0, state TEXT,
     fill_price REAL, fill_at TEXT, close_price REAL, close_at TEXT,
-    v_result TEXT, v_net REAL, v_minutes REAL, graded INTEGER DEFAULT 0);
+    v_result TEXT, v_net REAL, v_minutes REAL, graded INTEGER DEFAULT 0,
+    cost_pct REAL, notional REAL, shares INTEGER,
+    ai_state TEXT, asked_at TEXT, ai_ms INTEGER);
 CREATE INDEX IF NOT EXISTS idx_sig ON signals(date, code);
+CREATE INDEX IF NOT EXISTS idx_sig_graded ON signals(approved, graded, date);
 CREATE TABLE IF NOT EXISTS push_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, title TEXT, channel TEXT, ok INTEGER, error TEXT, ms INTEGER);
 """
+
+# 旧库是 CREATE TABLE IF NOT EXISTS 建出来的，不会自动加列；启动时补一次。
+_MIGRATIONS = {
+    "cost_pct": "REAL", "notional": "REAL", "shares": "INTEGER",
+    "ai_state": "TEXT", "asked_at": "TEXT", "ai_ms": "INTEGER",
+}
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    cols = {r[1] for r in c.execute("PRAGMA table_info(signals)")}
+    for name, typ in _MIGRATIONS.items():
+        if name not in cols:
+            c.execute(f"ALTER TABLE signals ADD COLUMN {name} {typ}")
+    c.commit()
 
 
 def conn(path: Path | None = None) -> sqlite3.Connection:
@@ -38,29 +60,35 @@ def conn(path: Path | None = None) -> sqlite3.Connection:
     c = sqlite3.connect(str(path), check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.executescript(SCHEMA)
+    _migrate(c)
     return c
 
 
 def add_snapshots(c: sqlite3.Connection, ts: str, rows: list[tuple]) -> None:
-    c.executemany("INSERT INTO snapshots(ts, code, price, chg, volume, amount) VALUES (?,?,?,?,?,?)",
-                  [(ts, *r) for r in rows])
-    c.commit()
+    with LOCK:
+        c.executemany("INSERT INTO snapshots(ts, code, price, chg, volume, amount) VALUES (?,?,?,?,?,?)",
+                      [(ts, *r) for r in rows])
+        c.commit()
 
 
 def add_signal(c: sqlite3.Connection, **kw) -> int:
-    cur = c.execute(f"INSERT INTO signals({','.join(kw)}) VALUES ({','.join('?' * len(kw))})", list(kw.values()))
-    c.commit()
-    return int(cur.lastrowid)
+    with LOCK:
+        cur = c.execute(f"INSERT INTO signals({','.join(kw)}) VALUES ({','.join('?' * len(kw))})",
+                        list(kw.values()))
+        c.commit()
+        return int(cur.lastrowid)
 
 
 def update_signal(c: sqlite3.Connection, sid: int, **kw) -> None:
-    c.execute(f"UPDATE signals SET {','.join(f'{k}=?' for k in kw)} WHERE id=?", [*kw.values(), sid])
-    c.commit()
+    with LOCK:
+        c.execute(f"UPDATE signals SET {','.join(f'{k}=?' for k in kw)} WHERE id=?", [*kw.values(), sid])
+        c.commit()
 
 
 def get_signal(c: sqlite3.Connection, sid: int) -> dict | None:
-    r = c.execute("SELECT * FROM signals WHERE id=?", (sid,)).fetchone()
-    return dict(r) if r else None
+    with LOCK:
+        r = c.execute("SELECT * FROM signals WHERE id=?", (sid,)).fetchone()
+        return dict(r) if r else None
 
 
 def signals_on(c: sqlite3.Connection, date: str, code: str | None = None,
@@ -72,21 +100,47 @@ def signals_on(c: sqlite3.Connection, date: str, code: str | None = None,
     if approved is not None:
         q += " AND approved=?"
         args.append(int(approved))
-    return [dict(r) for r in c.execute(q + " ORDER BY ts", args)]
+    with LOCK:
+        return [dict(r) for r in c.execute(q + " ORDER BY ts", args)]
+
+
+def ungraded(c: sqlite3.Connection, before: str | None = None, limit: int = 200) -> list[dict]:
+    """已批准但还没对账的信号；启动时补对账用。"""
+    q, args = "SELECT * FROM signals WHERE approved=1 AND graded=0", []
+    if before:
+        q += " AND date<?"
+        args.append(before)
+    q += " ORDER BY date, ts LIMIT ?"
+    args.append(limit)
+    with LOCK:
+        return [dict(r) for r in c.execute(q, args)]
+
+
+def ungraded_dates(c: sqlite3.Connection, before: str | None = None, limit: int = 10) -> list[str]:
+    q, args = "SELECT DISTINCT date FROM signals WHERE approved=1 AND graded=0", []
+    if before:
+        q += " AND date<?"
+        args.append(before)
+    q += " ORDER BY date DESC LIMIT ?"
+    args.append(limit)
+    with LOCK:
+        return [r[0] for r in c.execute(q, args)]
 
 
 def add_push_log(c: sqlite3.Connection, ts: str, title: str, results: list[dict]) -> None:
-    if not results:
-        c.execute("INSERT INTO push_log(ts, title, channel, ok, error, ms) VALUES (?,?,?,?,?,?)",
-                  (ts, title, "终端", 1, "未配置推送通道，只在终端打印", 0))
-    for r in results:
-        c.execute("INSERT INTO push_log(ts, title, channel, ok, error, ms) VALUES (?,?,?,?,?,?)",
-                  (ts, title, r["channel"], int(r["ok"]), r["error"], r["ms"]))
-    c.commit()
+    with LOCK:
+        if not results:
+            c.execute("INSERT INTO push_log(ts, title, channel, ok, error, ms) VALUES (?,?,?,?,?,?)",
+                      (ts, title, "终端", 1, "未配置推送通道，只在终端打印", 0))
+        for r in results:
+            c.execute("INSERT INTO push_log(ts, title, channel, ok, error, ms) VALUES (?,?,?,?,?,?)",
+                      (ts, title, r["channel"], int(r["ok"]), r["error"], r["ms"]))
+        c.commit()
 
 
 def push_logs(c: sqlite3.Connection, limit: int = 30) -> list[dict]:
-    return [dict(r) for r in c.execute("SELECT * FROM push_log ORDER BY id DESC LIMIT ?", (limit,))]
+    with LOCK:
+        return [dict(r) for r in c.execute("SELECT * FROM push_log ORDER BY id DESC LIMIT ?", (limit,))]
 
 
 # --------------------------------------------------------------------------- #
@@ -103,12 +157,17 @@ def _line(rows: list[dict], key: str = "v_net", res: str = "v_result") -> str:
 
 def report(c: sqlite3.Connection, since: str | None = None) -> str:
     cond, args = ("AND date>=?", [since]) if since else ("", [])
-    wakes = c.execute(f"SELECT COUNT(*), SUM(approved) FROM signals WHERE 1=1 {cond}", args).fetchone()
-    rows = [dict(r) for r in c.execute(f"SELECT * FROM signals WHERE approved=1 AND graded=1 {cond}", args)]
+    with LOCK:
+        wakes = c.execute(f"SELECT COUNT(*), SUM(approved) FROM signals WHERE 1=1 {cond}", args).fetchone()
+        rows = [dict(r) for r in c.execute(f"SELECT * FROM signals WHERE approved=1 AND graded=1 {cond}", args)]
+        ungraded_n = c.execute(
+            f"SELECT COUNT(*) FROM signals WHERE approved=1 AND graded=0 {cond}", args).fetchone()[0]
     if not rows:
-        return f"还没有对过账的信号（规则共唤醒 AI {wakes[0] or 0} 次，批准 {wakes[1] or 0} 次）。"
+        return (f"还没有对过账的信号（规则共唤醒 AI {wakes[0] or 0} 次，批准 {wakes[1] or 0} 次，"
+                f"未对账 {ungraded_n} 条）。")
     days = sorted({r["date"] for r in rows})
-    out = [f"{days[0]} ~ {days[-1]}，{len(days)} 个交易日；规则唤醒 AI {wakes[0]} 次，AI 批准 {wakes[1]} 次",
+    out = [f"{days[0]} ~ {days[-1]}，{len(days)} 个交易日；规则唤醒 AI {wakes[0]} 次，AI 批准 {wakes[1]} 次，"
+           f"已对账 {len(rows)} 条，未对账 {ungraded_n} 条",
            f"系统信号（按触发价虚拟成交）：{_line(rows)}"]
     real = [dict(r, real_net=((r["close_price"] / r["fill_price"] - 1) if r["side"] == "BUY_T"
                               else (1 - r["close_price"] / r["fill_price"])))

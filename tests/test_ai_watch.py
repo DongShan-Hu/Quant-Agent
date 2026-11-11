@@ -4,12 +4,14 @@ from __future__ import annotations
 import builtins
 import copy
 import json
-from datetime import datetime
+import sqlite3
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from quant_orchestrator.paper import fees
 from quant_orchestrator.watch import brain, engine as eng, history, indicators, journal, notify, rules, settings
 
 
@@ -233,11 +235,14 @@ def engine(tmp_path, monkeypatch):
     return e
 
 
-def _approve(e, side="BUY_T", score=82, now=datetime(2026, 11, 11, 10, 0, 0)):
+def _approve(e, side="BUY_T", score=82, now=datetime(2026, 11, 11, 10, 0, 0), fired=None):
     r = e.rt["002555"]
+    op = "急跌错杀" if side == "BUY_T" else "脉冲衰竭"
+    r.fired = [op] if fired is None else list(fired)
     v = brain.Verdict(action=side, confidence=score, target_pct=0.011, stop_pct=0.015, reason="错杀")
-    res = {"op": "急跌错杀" if side == "BUY_T" else "脉冲衰竭", "side": side, "ctx": "", "raw": "{}", "err": "",
-           "verdict": v, "stat": {"n": 3, "win_rate": 0.67}, "row": {"dev": -0.015, "chg": -0.01, "l_chg": 0.01}}
+    res = {"op": op, "side": side, "ctx": "", "raw": "{}", "err": "",
+           "verdict": v, "stat": {"n": 3, "win_rate": 0.67}, "row": {"dev": -0.015, "chg": -0.01, "l_chg": 0.01},
+           "trigger_price": 16.0, "asked_at": now, "day": "2026-11-11", "elapsed_ms": 100}
     return r, e.on_verdict(r, res, now)
 
 
@@ -269,7 +274,7 @@ def test_pending_expires_after_3_minutes(engine):
 
 def test_confirm_then_target_hit_is_done_for_today(engine):
     r, sid = _approve(engine)
-    assert engine.confirm(sid, 15.98, 3000) == "ok"
+    assert engine.confirm(sid, 15.98, 3000, now=datetime(2026, 11, 11, 10, 0, 30)) == "ok"
     assert r.state == "IN_POSITION" and r.position["target"] == pytest.approx(round(15.98 * 1.011, 2))
     engine.quotes["002555"]["最新价"] = 16.16
     engine.manage(datetime(2026, 11, 11, 10, 30))
@@ -278,21 +283,19 @@ def test_confirm_then_target_hit_is_done_for_today(engine):
     assert "止盈" in engine.sent[-1]["title"]
 
 
-def test_buy_stop_needs_leader_dive(engine):
+def test_buy_stop_is_hard_even_without_leader_dive(engine):
+    """PDF 的 -1.5% 是硬止损：龙头没跳水也要认亏，不能把亏损拖到尾盘。"""
     r, sid = _approve(engine)
-    engine.confirm(sid, 16.0)
+    engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30))
     engine.quotes["002555"]["最新价"] = 15.70
-    r.row["l_speed5"] = 0.002                      # 龙头没跳水：先不止损
+    r.row["l_speed5"] = 0.002                      # 龙头还在涨
     engine.manage(datetime(2026, 11, 11, 10, 30))
-    assert r.state == "IN_POSITION"
-    r.row["l_speed5"] = -0.01
-    engine.manage(datetime(2026, 11, 11, 10, 31))
     assert r.state == "DONE_TODAY" and journal.get_signal(engine.db, sid)["state"] == "止损"
 
 
 def test_force_close_at_1452(engine):
     r, sid = _approve(engine)
-    engine.confirm(sid, 16.0)
+    engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30))
     engine.quotes["002555"]["最新价"] = 16.05
     engine.manage(datetime(2026, 11, 11, 14, 51))
     assert r.state == "IN_POSITION"
@@ -300,24 +303,342 @@ def test_force_close_at_1452(engine):
     assert r.state == "DONE_TODAY" and journal.get_signal(engine.db, sid)["state"] == "尾盘了结"
 
 
-def test_dismiss_and_daily_signal_cap(engine):
+def _stub_eval(engine, monkeypatch, now, fired=("急跌错杀",)):
+    """让 evaluate 走到 AI 调用决策：给四路新鲜 frame，规则结果直接桩掉。"""
+    for sym in ("002555", "002558", "sz159869", "sh000300"):
+        engine.frames[sym] = pd.DataFrame({"datetime": [pd.Timestamp(now) - pd.Timedelta(seconds=30)]})
+    df = pd.DataFrame({"datetime": [pd.Timestamp(now)], "close": [16.0], "vwap": [16.2],
+                       "volume": [1e4], "l_chg": [0.0], "hm": [1005], "dev": [-0.02]})
+    monkeypatch.setattr(rules, "align", lambda *fr: None)
+    monkeypatch.setattr(rules, "evaluate", lambda *a, **k: df)
+    monkeypatch.setattr(rules, "checks", lambda *a, **k: {})
+    monkeypatch.setattr(rules, "fired", lambda row: list(fired))
+
+
+def test_dismiss_and_daily_signal_cap(engine, monkeypatch):
     r, sid = _approve(engine)
-    assert engine.dismiss(sid) == "ok" and r.state == "IDLE"
+    assert engine.dismiss(sid, now=datetime(2026, 11, 11, 10, 0, 30)) == "ok" and r.state == "IDLE"
     assert r.signal_count == 1
     engine.cfg["max_signals_per_day"] = 1
-    r.fired = ["急跌错杀"]
+    now = datetime(2026, 11, 11, 10, 10)
+    _stub_eval(engine, monkeypatch, now)
     called = []
     engine.wake_ai = lambda *a, **k: called.append(a)
-    engine.evaluate(datetime(2026, 11, 11, 10, 10), allow_ai=True)   # 没有分钟数据 → 不会问 AI
-    assert called == []
+    engine.evaluate(now, allow_ai=True)
+    assert called == []                              # 今天已经推过 1 次，到上限
+
+
+def test_ai_budget_and_cooldown_gate_wakes(engine, monkeypatch):
+    now = datetime(2026, 11, 11, 10, 10)
+    _stub_eval(engine, monkeypatch, now)
+    called = []
+    engine.wake_ai = lambda *a, **k: called.append(a)
+    r = engine.rt["002555"]
+    engine.cfg["max_ai_calls_per_day"] = 1
+    engine.ai_calls = 1
+    engine.evaluate(now, allow_ai=True)
+    assert called == []                              # 全局 AI 预算用完
+    engine.cfg["max_ai_calls_per_day"] = 20
+    engine.ai_calls = 0
+    r.last_wake["急跌错杀"] = now - timedelta(minutes=5)
+    r.last_error["急跌错杀"] = False
+    engine.evaluate(now, allow_ai=True)
+    assert called == []                              # 成功审核后 10 分钟内不重复问
+    r.last_wake["急跌错杀"] = now - timedelta(minutes=11)
+    engine.evaluate(now, allow_ai=True)
+    assert len(called) == 1
 
 
 def test_restart_restores_today_counts(engine, tmp_path):
     r, sid = _approve(engine)
-    engine.confirm(sid, 16.0)
+    engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30))
     e2 = eng.Engine(_cfg(), db=engine.db)
     e2.new_day("2026-11-11")
     assert e2.rt["002555"].signal_count == 1 and e2.rt["002555"].t_count == 1
+
+
+def test_restart_restores_open_position_and_keeps_stop_guard(engine):
+    r, sid = _approve(engine)
+    engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30))
+    e2 = eng.Engine(_cfg(), db=engine.db)
+    e2.new_day("2026-11-11")
+    r2 = e2.rt["002555"]
+    assert r2.state == "IN_POSITION" and r2.position["fill"] == pytest.approx(16.0)
+    e2.quotes = {"002555": {"最新价": 15.70}}
+    e2.manage(datetime(2026, 11, 11, 10, 30))
+    assert r2.state == "DONE_TODAY" and journal.get_signal(engine.db, sid)["state"] == "止损"
+
+
+def test_restart_restores_pending_confirmation(engine):
+    r, sid = _approve(engine)
+    e2 = eng.Engine(_cfg(), db=engine.db)
+    e2.new_day("2026-11-11")
+    r2 = e2.rt["002555"]
+    assert r2.state == "PENDING" and r2.pending["id"] == sid
+    assert e2.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30)) == "ok"
+
+
+def test_api_state_serializes_pending_expiry(engine):
+    from fastapi.testclient import TestClient
+    from quant_orchestrator.watch import server
+
+    _approve(engine)
+    client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
+    r = client.get("/api/state")
+    assert r.status_code == 200
+    assert r.json()["stocks"][0]["pending"]["expires_dt"] == "2026-11-11 10:03:00"
+
+
+def test_force_close_alerts_even_when_quote_is_stale(engine):
+    r, sid = _approve(engine)
+    engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30))
+    engine.quotes["002555"].update({"最新价": 16.05, "时间": "20261111145000"})
+    engine.manage(datetime(2026, 11, 11, 14, 52))
+    assert r.state == "DONE_TODAY" and journal.get_signal(engine.db, sid)["state"] == "尾盘了结"
+    assert "行情快照已过期" in engine.sent[-1]["text"]
+
+
+def test_manual_ask_exception_does_not_leave_ai_busy(engine, monkeypatch):
+    monkeypatch.setattr(eng.feed, "news", lambda *a, **k: [])
+    monkeypatch.setattr(brain, "build_context",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("news boom")))
+    r = engine.rt["002555"]
+    r.checks = {"急跌错杀": [{"label": "x", "ok": True, "shown": "", "need": ""}]}
+    r.row = dict(BASE_ROW)
+    assert engine.ask_now("002555") == "ok"
+    assert not r.ai_busy and not engine.ai_available and "boom" in engine.last_ai_error
+
+
+def test_ai_job_exception_clears_busy_and_enters_cooldown(engine, monkeypatch):
+    monkeypatch.setattr(eng.feed, "news", lambda *a, **k: [])
+    monkeypatch.setattr(brain, "build_context",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    r = engine.rt["002555"]
+    r.fired = ["急跌错杀"]
+    engine.wake_ai(r, "急跌错杀", pd.Series(BASE_ROW), datetime(2026, 11, 11, 10, 0))
+    engine.futures[0][1].result(timeout=5)
+    engine.collect()
+    assert not r.ai_busy and not engine.ai_available
+    assert "boom" in engine.last_ai_error and r.last_error["急跌错杀"] is True
+
+
+def test_collect_uses_the_same_injected_clock_as_wake_ai(engine, monkeypatch):
+    """回放/注入时钟时，collect 不能用主机时间把 AI 结果判成跨日或超时。"""
+    engine.new_day("2026-03-02")                      # 故意避开主机日期，旧实现会按跨日丢弃
+    monkeypatch.setattr(eng.feed, "news", lambda *a, **k: [])
+    monkeypatch.setattr(brain, "build_context", lambda *a, **k: "ctx")
+    monkeypatch.setattr(brain, "ask", lambda *a, **k: (
+        json.dumps({"action": "BUY_T", "confidence": 85, "target_profit": 0.011,
+                    "stop_loss": 0.015, "reason": "ok"}), ""))
+    r = engine.rt["002555"]
+    r.row = dict(BASE_ROW)
+    r.fired = ["急跌错杀"]
+    asked = datetime(2026, 3, 2, 10, 0)
+    engine.wake_ai(r, "急跌错杀", pd.Series(BASE_ROW), asked)
+    engine.futures[0][1].result(timeout=5)
+    engine.collect(now=asked + timedelta(seconds=20))
+    assert r.state == "PENDING"
+    assert journal.signals_on(engine.db, "2026-03-02", "002555")[-1]["approved"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# P0 回归：数据的真伪、实时性与成本
+# --------------------------------------------------------------------------- #
+def test_bid_support_missing_book_is_unknown_not_true():
+    assert eng.bid_support({}) is None
+    assert eng.bid_support({"五档": {"买": [], "卖": [("16.0", 100)]}}) is None
+    assert eng.bid_support({"五档": {"买": [("15.99", 0)], "卖": [("16.0", 0)]}}) is None
+    assert eng.bid_support({"五档": {"买": [("15.99", 300)], "卖": [("16.0", 100)]}}) is True
+    assert eng.bid_support({"五档": {"买": [("15.99", 100)], "卖": [("16.0", 300)]}}) is False
+
+
+def test_live_operator_requires_bid_support():
+    a = pd.DataFrame([{**BASE_ROW, "dev": -0.016, "rsi": 20, "e_close": 1.01}])
+    assert not rules.evaluate(a, TH, _cfg(), bid_support=None, require_bid=True)["op_急跌错杀"].iloc[0]
+    assert not rules.evaluate(a, TH, _cfg(), bid_support=False, require_bid=True)["op_急跌错杀"].iloc[0]
+    assert rules.evaluate(a, TH, _cfg(), bid_support=True, require_bid=True)["op_急跌错杀"].iloc[0]
+
+
+def test_trading_day_latch_requires_today_timestamp_after_0935(engine, monkeypatch):
+    monkeypatch.setattr(eng.feed, "quote_date", lambda q: q.get("_d"))
+    engine.trading_day = None
+    engine.apply_quotes({"x": {"_d": "2026-11-10"}}, datetime(2026, 11, 11, 9, 34))
+    assert engine.trading_day is None                 # 盘前不猜
+    engine.apply_quotes({"x": {"_d": ""}}, datetime(2026, 11, 11, 9, 40))
+    assert engine.trading_day is None                 # 缺时间戳不判休市
+    engine.apply_quotes({"x": {"_d": "2026-11-10"}}, datetime(2026, 11, 11, 9, 41))
+    assert engine.trading_day is False
+    engine.apply_quotes({"x": {"_d": "2026-11-11"}}, datetime(2026, 11, 11, 9, 42))
+    assert engine.trading_day is True                 # 一旦见到今天，锁死是交易日
+    engine.apply_quotes({"x": {"_d": "2026-11-10"}}, datetime(2026, 11, 11, 9, 43))
+    assert engine.trading_day is True
+
+
+def test_frame_fresh_rejects_future_timestamps(engine):
+    now = datetime(2026, 11, 11, 10, 10)
+    future = pd.DataFrame({"datetime": [pd.Timestamp("2026-11-11 10:20")]})
+    assert not engine._frame_fresh(future, now)
+
+
+def test_apply_minutes_discards_a_previous_session(engine):
+    m = pd.DataFrame({"time": ["0930"], "price": [10.0], "cum_volume": [1.0], "cum_amount": [10.0]})
+    m.attrs["date"] = "20261110"                    # 接口返回了昨天的分时
+    engine.apply_minutes({"002555": m})
+    assert "002555" not in engine.frames
+
+
+def test_stale_quote_blocks_evaluate_and_verdict(engine):
+    engine.quotes["002555"]["时间"] = "20261111100000"
+    now = datetime(2026, 11, 11, 10, 30)            # 快照已经 30 分钟没更新
+    for sym in ("002555", "002558", "sz159869", "sh000300"):
+        engine.frames[sym] = pd.DataFrame({"datetime": [pd.Timestamp(now) - pd.Timedelta(seconds=30)]})
+    r = engine.rt["002555"]
+    engine.evaluate(now, allow_ai=True)
+    assert r.stale and r.fired == []
+    r, sid = _approve(engine, now=now)
+    assert r.state == "IDLE"
+    assert "过期" in journal.get_signal(engine.db, sid)["ai_note"]
+
+
+def test_evaluate_fails_closed_on_stale_minutes(engine):
+    r = engine.rt["002555"]
+    now = datetime(2026, 11, 11, 10, 10)
+    for sym in ("002555", "002558", "sz159869", "sh000300"):
+        engine.frames[sym] = pd.DataFrame({"datetime": [pd.Timestamp("2026-11-11 10:00")]})
+    r.fired = ["急跌错杀"]
+    r.checks = {"急跌错杀": [{"label": "x", "ok": True}]}
+    engine.evaluate(now, allow_ai=True)
+    assert r.stale and r.fired == [] and r.checks == {}
+
+
+def test_pending_expires_without_any_quote(engine):
+    r, sid = _approve(engine)
+    engine.quotes.clear()
+    engine.manage(datetime(2026, 11, 11, 10, 3, 1))
+    assert r.state == "IDLE" and journal.get_signal(engine.db, sid)["state"] == "未确认"
+
+
+def test_confirm_rejects_expired_signal(engine):
+    r, sid = _approve(engine)
+    assert "过期" in engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 3, 1))
+    assert r.state == "IDLE" and journal.get_signal(engine.db, sid)["state"] == "未确认"
+
+
+def test_dismiss_expired_signal_is_not_recorded_as_give_up(engine):
+    r, sid = _approve(engine)
+    assert "过期" in engine.dismiss(sid, now=datetime(2026, 11, 11, 10, 3, 1))
+    assert r.state == "IDLE" and journal.get_signal(engine.db, sid)["state"] == "未确认"
+
+
+def test_on_verdict_rejects_price_drift_and_lost_operator(engine):
+    engine.quotes["002555"]["最新价"] = 16.1          # 0.6% > 0.3% 追价上限
+    r, sid = _approve(engine)
+    assert r.state == "IDLE"
+    assert "漂移" in journal.get_signal(engine.db, sid)["ai_note"]
+    engine.quotes["002555"]["最新价"] = 16.0
+    r, sid = _approve(engine, fired=[])               # AI 返回时算子已经消失
+    assert r.state == "IDLE"
+    assert "不再成立" in journal.get_signal(engine.db, sid)["ai_note"]
+
+
+def test_confirm_uses_actual_fill_notional_for_cost(engine):
+    r, sid = _approve(engine)
+    assert engine.confirm(sid, 10.0, 1000, now=datetime(2026, 11, 11, 10, 0, 30)) == "ok"
+    s = journal.get_signal(engine.db, sid)
+    assert s["notional"] == pytest.approx(10000.0)
+    assert s["cost_pct"] == pytest.approx(fees.round_trip_pct(10000.0))
+    assert s["cost_pct"] > 0.003                      # 比 2 万元默认金额更贵
+
+
+def test_confirm_rejects_size_whose_cost_eats_the_target(engine):
+    r, sid = _approve(engine)
+    msg = engine.confirm(sid, 10.0, 100, now=datetime(2026, 11, 11, 10, 0, 30))
+    assert "别做" in msg and "成本" in msg
+    assert r.state == "PENDING"                       # 不清掉，让用户改股数或放弃
+    assert journal.get_signal(engine.db, sid)["state"] == "PENDING"
+
+
+def test_journal_migrates_old_db_and_reports_ungraded(tmp_path):
+    p = tmp_path / "old.db"
+    c = sqlite3.connect(p)
+    c.execute("""CREATE TABLE signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, date TEXT NOT NULL, code TEXT NOT NULL,
+        name TEXT, op TEXT, side TEXT, price REAL, target REAL, stop REAL, valid_until TEXT,
+        ai_action TEXT, ai_score INTEGER, ai_reason TEXT, ai_note TEXT, ai_raw TEXT, ai_error TEXT,
+        context TEXT, hist_n INTEGER, hist_win REAL, approved INTEGER DEFAULT 0, pushed INTEGER DEFAULT 0,
+        state TEXT, fill_price REAL, fill_at TEXT, close_price REAL, close_at TEXT, v_result TEXT,
+        v_net REAL, v_minutes REAL, graded INTEGER DEFAULT 0)""")
+    c.commit()
+    c.close()
+    c = journal.conn(p)
+    cols = {r[1] for r in c.execute("PRAGMA table_info(signals)")}
+    assert {"cost_pct", "notional", "shares", "ai_state", "asked_at", "ai_ms"} <= cols
+    journal.add_signal(c, ts="2026-11-11 10:00:00", date="2026-11-11", code="002555",
+                       name="三七互娱", approved=1, graded=0)
+    assert "未对账 1 条" in journal.report(c)
+
+
+def test_grade_date_uses_signal_entry_price(engine, monkeypatch):
+    # 触发价 16.0，但当天随后只跌到 15.9：用分钟收盘价当成本会算成 0 附近，
+    # 用真实推送价当成本才会算出正确的亏损。
+    day = _day([15.8, 15.9], start="2026-11-11 10:00").assign(volume=1.0)
+    monkeypatch.setattr(history, "load_store", lambda s: day)
+    sid = journal.add_signal(engine.db, ts="2026-11-11 10:00:00", date="2026-11-11", code="002555",
+                             name="三七互娱", op="急跌错杀", side="BUY_T", price=16.0, target=16.18,
+                             stop=15.76, approved=1, graded=0, state="PENDING", cost_pct=0.003)
+    assert engine.grade_date("2026-11-11") == (1, 1)
+    s = journal.get_signal(engine.db, sid)
+    assert s["v_result"] == "尾盘了结" and s["graded"] == 1
+    assert s["v_net"] == pytest.approx(15.9 / 16.0 - 1 - 0.003)
+
+
+def test_grade_ungraded_catches_up_after_a_crash(engine, monkeypatch):
+    day = _day([16.0, 16.18], start="2026-11-10 10:00").assign(volume=1.0)
+    monkeypatch.setattr(history, "load_store", lambda s: day)
+    sid = journal.add_signal(engine.db, ts="2026-11-10 10:00:00", date="2026-11-10", code="002555",
+                             name="三七互娱", op="急跌错杀", side="BUY_T", price=16.0, target=16.18,
+                             stop=15.76, approved=1, graded=0, state="PENDING", cost_pct=0.003)
+    assert "完成 1/1" in engine.grade_ungraded()
+    assert journal.get_signal(engine.db, sid)["graded"] == 1
+
+
+def test_eod_only_finishes_when_all_signals_graded(engine, monkeypatch):
+    _approve(engine)
+    monkeypatch.setattr(history, "calibrate",
+                        lambda cfg, fetch=True: (_ for _ in ()).throw(RuntimeError("校准接口挂了")))
+    engine.grade_date = lambda date: (0, 1)
+    engine.end_of_day(datetime(2026, 11, 11, 15, 6))
+    assert engine.eod_done != "2026-11-11"            # 校准失败不影响重试，也不假装完成
+    engine.end_of_day(datetime(2026, 11, 11, 15, 7))
+    assert engine.eod_done != "2026-11-11"
+    assert sum("做T日小结" in m["title"] for m in engine.sent) == 1   # 重试不能整晚重发日小结
+    engine.grade_date = lambda date: (1, 1)
+    engine.end_of_day(datetime(2026, 11, 11, 15, 8))
+    assert engine.eod_done == "2026-11-11"
+
+
+def test_calibrate_marks_out_of_sample_only_when_windows_disjoint(tmp_path, monkeypatch):
+    cfg = _cfg()
+    cfg["calib_days"], cfg["stats_days"] = 2, 2
+    days = [datetime(2026, 11, 2).date() + timedelta(days=i) for i in range(5)]
+    monkeypatch.setattr(history, "CALIB_PATH", tmp_path / "calib.json")
+    monkeypatch.setattr(history, "replay_events", lambda *a, **k: [])
+
+    def run(n_days):
+        stock = pd.DataFrame({"day": days[:n_days], "hm": [1000] * n_days,
+                              "dev": [-0.02, 0.0, 0.02, 0.01, -0.01][:n_days]})
+        monkeypatch.setattr(history, "frames_for",
+                            lambda p, n, min_bars=120: {k: stock for k in ("stock", "leader", "etf", "index")})
+        monkeypatch.setattr(history.rules, "align", lambda *a: pd.DataFrame({"day": days[:n_days]}))
+        return history.calibrate(cfg, fetch=False)["002555"]
+
+    c = run(5)                                        # 4 天只够分开 2+2
+    assert c["out_of_sample"] is True and c["days_available"] == 5
+    assert c["days_thresholds"] == 2 and c["days_stats"] == 2
+    c = run(4)                                        # 4 天正好 2+2
+    assert c["out_of_sample"] is True
+    c = run(3)                                        # 不够，退化成同一窗口
+    assert c["out_of_sample"] is False and c["days_available"] == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -336,6 +657,13 @@ def test_feishu_card_colors_and_fields():
     text = json.dumps(card, ensure_ascii=False)
     assert "¥16.18" in text and "78%（18次样本）" in text and "82 / 100" in text
     assert notify.signal_message(_sig("SELL_T"))["feishu"]["card"]["header"]["template"] == "green"
+
+
+def test_card_states_cost_basis_and_not_just_a_number():
+    s = _sig()
+    s.update(cost_pct=0.003, notional=20000)
+    text = json.dumps(notify.signal_message(s), ensure_ascii=False)
+    assert "0.30%" in text and "20,000" in text and "佣金" in text
 
 
 def test_echo_survives_gbk_console(monkeypatch):

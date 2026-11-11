@@ -1,15 +1,17 @@
-"""py -3.12 -m quant_orchestrator.watch {serve|run|calibrate|report|test-push}
+"""py -3.12 -m quant_orchestrator.watch {serve|run|calibrate|report|grade|test-push}
 
     serve       打开网页驾驶舱（后台同时盯盘），浏览器访问 http://127.0.0.1:8765
     run         只盯盘不开网页（推送照常）
     calibrate   收盘后跑：更新分时库、重算阈值和历史胜率（serve/run 收盘后会自动跑）
     report      成功率统计
+    grade       补对账：把之前进程没对完的已批准信号按纪律虚拟成交
     test-push   发一条测试推送
 """
 from __future__ import annotations
 
 import argparse
 import threading
+from datetime import datetime
 
 from . import history, journal, notify, settings
 
@@ -25,6 +27,8 @@ def main() -> int:
     c.add_argument("--no-fetch", action="store_true", help="不抓新数据，只用本地库重算")
     r = sub.add_parser("report", help="成功率统计")
     r.add_argument("--since")
+    g = sub.add_parser("grade", help="补对账之前没对完的已批准信号")
+    g.add_argument("--before", help="只补这个日期之前的（YYYY-MM-DD）")
     sub.add_parser("test-push", help="发一条测试推送")
     args = ap.parse_args()
 
@@ -45,6 +49,11 @@ def main() -> int:
         return 0
     if args.cmd == "report":
         print(journal.report(journal.conn(), args.since))
+        return 0
+    if args.cmd == "grade":
+        from .engine import Engine
+        # 默认不碰今天：今天可能还有未了结的持仓，不能把它虚拟对账掉。
+        print(Engine(cfg).grade_ungraded(args.before or datetime.now().strftime("%Y-%m-%d")))
         return 0
     if args.cmd == "test-push":
         if not notify.targets(cfg):

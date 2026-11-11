@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..log import get_logger
-from . import indicators, rules
+from . import costs, indicators, rules
 from .feed import tsym
 from .settings import CALIB_PATH, ROOT, hm, symbols_of
 
@@ -77,9 +77,13 @@ def load_store(symbol: str) -> pd.DataFrame | None:
 # --------------------------------------------------------------------------- #
 # 对账：PDF 的纪律（+1.1% 止盈 / -1.5% 止损 / 14:52 强平）
 # --------------------------------------------------------------------------- #
-def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm: int, cost: float) -> dict:
-    """day = 一天的分钟表（含 high/low/close/hm），i = 触发的那一分钟（按其收盘价成交）。"""
-    entry = float(day["close"].iloc[i])
+def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm: int, cost: float,
+            entry: float | None = None) -> dict:
+    """day = 一天的分钟表（含 high/low/close/hm），i = 触发的那一分钟。
+
+    entry 显式给出时按它成交（实盘信号用推送价/触发价）；否则退回该分钟收盘价（历史回放）。
+    """
+    entry = float(entry if entry is not None else day["close"].iloc[i])
     buy = side == "BUY_T"
     target = entry * (1 + tp) if buy else entry * (1 - tp)
     stop = entry * (1 - sl) if buy else entry * (1 + sl)
@@ -102,8 +106,12 @@ def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm
 
 
 def replay_events(a: pd.DataFrame, th: dict, cfg: dict) -> list[dict]:
-    """在已对齐的历史分钟表上重放三个算子；每天每个算子只取第一次触发。"""
+    """在已对齐的历史分钟表上重放三个算子；每天每个算子只取第一次触发。
+
+    成本按 `costs.round_trip_pct(cfg)` 现算（默认 2 万元名义金额），不再读 0.15% 常量。
+    """
     ev = rules.evaluate(a, th, cfg)
+    cost = costs.round_trip_pct(cfg)
     out = []
     for day, d in ev.groupby("day", sort=True):
         d = d.reset_index(drop=True)
@@ -113,9 +121,10 @@ def replay_events(a: pd.DataFrame, th: dict, cfg: dict) -> list[dict]:
                 continue
             i = int(idx[0])
             r = outcome(d, i, side, th["target_profit_rate"], th["hard_stop_loss"],
-                        hm(cfg["force_close_at"]), cfg["cost_round_trip"])
+                        hm(cfg["force_close_at"]), cost)
             out.append({"op": op, "side": side, "date": str(day), "time": f"{int(d['hm'][i]):04d}",
-                        "dev": float(d["dev"][i]), "spread": float(d["l_chg"][i] - d["chg"][i]), **r})
+                        "dev": float(d["dev"][i]), "spread": float(d["l_chg"][i] - d["chg"][i]),
+                        "cost": cost, **r})
     return out
 
 
@@ -136,46 +145,70 @@ def summarize(events: list[dict], n_days: int) -> dict:
     return out
 
 
-def frames_for(profile: dict, days: int) -> dict[str, pd.DataFrame] | None:
+def frames_for(profile: dict, days: int, min_bars: int = 200) -> dict[str, pd.DataFrame] | None:
+    """按自然日切片；少于 min_bars 根的残缺日直接丢掉（半日数据会把分位数带偏）。"""
     out = {}
     for role, sym in symbols_of(profile).items():
         df = load_store(sym)
         if df is None or df.empty:
             return None
-        keep = sorted(df["datetime"].dt.date.unique())[-days:]
+        counts = df.groupby(df["datetime"].dt.date).size()
+        full_days = [d for d, n in counts.items() if int(n) >= int(min_bars)]
+        keep = sorted(full_days)[-days:]
+        if not keep:
+            return None
         df = df[df["datetime"].dt.date.isin(keep)]
         out[role] = indicators.add(df, is_index=is_index(sym))
     return out
 
 
 def calibrate(cfg: dict, fetch: bool = True) -> dict:
-    """收盘后跑：更新分时库 → 重算每只票的阈值 → 重放算历史胜率 → 写 ai_watch_calib.json。"""
+    """收盘后跑：更新分时库 → 重算每只票的阈值 → 重放算历史胜率 → 写 ai_watch_calib.json。
+
+    阈值窗口和回放窗口必须错开：
+        [calib_days 个旧日] [stats_days 个新日]
+    天数不够时退回同一窗口，但明确标记 out_of_sample=False，界面不得把它当验证结果。
+    """
     syms = sorted({s for p in cfg["profiles"] for s in symbols_of(p).values()})
     if fetch:
         print(f"更新分时库：{len(syms)} 个代码（新浪每个约 5 秒）", flush=True)
         update_store(syms)
     calib = json.loads(CALIB_PATH.read_text("utf-8")) if CALIB_PATH.exists() else {}
     q = cfg["bias_quantile"]
+    calib_n, stats_n = int(cfg["calib_days"]), int(cfg["stats_days"])
     for p in cfg["profiles"]:
         code = p["stock_code"]
-        fr = frames_for(p, max(cfg["calib_days"], cfg["stats_days"]))
+        fr = frames_for(p, calib_n + stats_n, cfg.get("min_bars_per_day", 120))
         if fr is None:
             print(f"{p['stock_name']}：分时库缺数据，跳过")
             continue
         s = fr["stock"]
-        cal_days = sorted(s["day"].unique())[-cfg["calib_days"]:]
+        a = rules.align(fr["stock"], fr["leader"], fr["etf"], fr["index"])
+        all_days = sorted(a["day"].unique())
+        if len(all_days) >= calib_n + stats_n:
+            cal_days = all_days[-(calib_n + stats_n):-stats_n]
+            stat_days = all_days[-stats_n:]
+            out_of_sample = True
+        else:
+            cal_days = all_days[-calib_n:]
+            stat_days = all_days[-stats_n:]
+            out_of_sample = False
         dev = s.loc[s["day"].isin(cal_days) & (s["hm"] >= 935) & (s["hm"] <= 1452), "dev"].dropna()
         th = dict(p["historical_thresholds"])
-        # 85% 极值分位；下限 ±0.6%（再小就连成本都覆盖不了）
-        th["vwap_bias_buy"] = round(min(float(dev.quantile(1 - q)), -0.006), 4)
-        th["vwap_bias_sell"] = round(max(float(dev.quantile(q)), 0.006), 4)
-        a = rules.align(fr["stock"], fr["leader"], fr["etf"], fr["index"])
-        stat_days = sorted(a["day"].unique())[-cfg["stats_days"]:]
-        a = a[a["day"].isin(stat_days)]
-        events = replay_events(a, th, cfg)
+        if len(dev):
+            # 85% 极值分位；下限 ±0.6%（再小就连成本都覆盖不了）
+            th["vwap_bias_buy"] = round(min(float(dev.quantile(1 - q)), -0.006), 4)
+            th["vwap_bias_sell"] = round(max(float(dev.quantile(q)), 0.006), 4)
+        stat_a = a[a["day"].isin(stat_days)]
+        events = replay_events(stat_a, th, cfg)
+        if not out_of_sample:
+            print(f"{p['stock_name']}：只有 {len(all_days)} 个完整交易日，"
+                  f"不够 {calib_n}+{stats_n} 天，阈值/胜率仍是同窗口（样本内）", flush=True)
         calib[code] = {
             "thresholds": {k: th[k] for k in ("vwap_bias_buy", "vwap_bias_sell")},
             "days_thresholds": len(cal_days), "days_stats": len(stat_days),
+            "days_available": len(all_days), "out_of_sample": out_of_sample,
+            "cost_pct": costs.round_trip_pct(cfg),
             "stats": summarize(events, len(stat_days)),
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
@@ -191,7 +224,9 @@ def describe(calib: dict, cfg: dict) -> str:
         if not c:
             continue
         th = c["thresholds"]
-        lines.append(f"\n{p['stock_name']}（阈值用 {c['days_thresholds']} 天，胜率用 {c['days_stats']} 天）")
+        sample = "样本外" if c.get("out_of_sample") else "样本内（天数不足）"
+        lines.append(f"\n{p['stock_name']}（阈值用 {c['days_thresholds']} 天，胜率用 {c['days_stats']} 天，"
+                     f"{sample}，成本 {c.get('cost_pct', 0):.2%}）")
         lines.append(f"  急跌阈值 偏离均线 <= {th['vwap_bias_buy']:+.2%}   冲高阈值 >= {th['vwap_bias_sell']:+.2%}")
         for op, s in c["stats"].items():
             if not s["n"]:

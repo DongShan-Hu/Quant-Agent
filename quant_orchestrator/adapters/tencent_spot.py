@@ -120,7 +120,8 @@ def fetch_intraday_minutes(symbol: str) -> pd.DataFrame | None:
         encoding="utf-8",
     )
     try:
-        rows = json.loads(raw)["data"][tsym]["data"]["data"]
+        payload = json.loads(raw)["data"][tsym]["data"]
+        rows = payload["data"]
     except (KeyError, json.JSONDecodeError):
         return None
     recs = []
@@ -133,7 +134,12 @@ def fetch_intraday_minutes(symbol: str) -> pd.DataFrame | None:
                 "cum_volume": float(parts[2]),   # 手
                 "cum_amount": float(parts[3]),   # 元
             })
-    return pd.DataFrame(recs) if recs else None
+    if not recs:
+        return None
+    df = pd.DataFrame(recs)
+    # 接口偶尔会返回上一交易日的分时；把真实日期带出去，调用方据此丢弃。
+    df.attrs["date"] = str(payload.get("date") or "")
+    return df
 
 
 def intraday_vwap(symbol: str) -> float | None:
