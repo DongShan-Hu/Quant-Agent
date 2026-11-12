@@ -43,8 +43,10 @@ Quant Agent 是一套基于 **LLM 多智能体辩论** 的量化交易决策辅�
 | 📊 量化验证 | v1快速回测 + v2(qlib正规回测) + Factor IC，三重交叉验证 |
 | 📈 可视化看板 | K线4合1(蜡烛图+MA+BOLL+MACD+RSI)、回测净值曲线、多空辩论卡片、实时资金流 |
 | 🔮 模拟盘 | 虚拟账户（100万初始资金），日线策略(规则/LLM) + 盘中AI做T |
-| 🎯 AI做T引擎 | 规则筛选(5s轮询) → 实时数据采集 → LLM快速裁决 → 模拟执行 |
-| 🗃️ 实时行情 | 腾讯行情(量比/换手/五档/内外盘/VWAP)，东财被墙也通 |
+| 🧠 实时AI主判（影子） | 每个有效行情版本（约3秒数据源上限）直接交给 DeepSeek，带连续记忆、支持证据、反证和失效条件；只记录，不推送、不下单 |
+| 🎯 原规则AI审核（对照） | 三个硬算子触发后才唤醒 DeepSeek 风控，置信度 < 75 强制 PASS；保留推送 + 人工确认状态机 |
+| 📨 多渠道提醒 | 飞书 / 企业微信 / Server酱 / QQ邮箱 SMTP；凭证只写入本地 `data/ai_watch.json` |
+| 🗃️ 实时行情 | 腾讯行情(量比/换手/五档/内外盘/VWAP)，主域名异常时自动回退备用域名 |
 | 📱 Streamlit看板 | 双Tab：决策驾驶舱 + 模拟盘（实时盘面自动刷新） |
 
 ## 快速开始
@@ -58,21 +60,24 @@ Quant Agent 是一套基于 **LLM 多智能体辩论** 的量化交易决策辅�
 ### 安装
 
 ```powershell
-cd D:\胡东山\py学习\Quant Agent
+git clone https://github.com/DongShan-Hu/Quant-Agent.git
+cd Quant-Agent
 
 # 安装依赖
 py -3.12 -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 py -3.12 -m pip install -e TradingAgents
 
 # 配置 API Key
-# 编辑 quant_orchestrator\.env.example，填入你的密钥，重命名为 .env
+# 复制 quant_orchestrator\.env.example 为 quant_orchestrator\.env，填入 DEEPSEEK_API_KEY
 ```
+
+> `.env`、`data/ai_watch.json`、实时驾驶舱数据库 `data/ai_watch.db` 和分时缓存都已加入 `.gitignore`，不会上传。不要把它们改成强制提交。
 
 ### 初始化 qlib 数据（一次性）
 
 ```powershell
 $env:PYTHONUTF8 = 1
-$env:PYTHONPATH = "D:\胡东山\py学习\Quant Agent"
+$env:PYTHONPATH = (Get-Location).Path
 
 # 拉取自选股历史数据，灌入 qlib 格式
 py -3.12 -m quant_orchestrator.scripts.refresh_qlib_data --symbols 600519,000001,300750 --mode full
@@ -89,6 +94,37 @@ py -3.12 -m streamlit run quant_orchestrator/app.py
 ```
 
 浏览器打开 `http://localhost:8501`。
+
+### 启动实时AI做T驾驶舱
+
+```powershell
+# 实时 AI 主判（影子）+ 原规则 AI 审核对照 + 推送设置
+.\start.ps1 aiwatch
+```
+
+浏览器打开 `http://127.0.0.1:8765`。
+
+**两条通道，职责分开：**
+
+1. **实时 AI 主判（影子）**：本股价格、五档、龙头/ETF/大盘和分钟路径每发生一次真实变化，就生成一个 `market_version` 入队交给 DeepSeek。模型先识别形态，输出 `PASS / WATCH / CANDIDATE`、方向、证据、反证、确认条件、失效条件、观察周期和记忆更新。它不经过三个硬算子，也没有每日 AI 次数上限。
+2. **原规则 AI 审核（对照）**：三个硬算子（急跌错杀 / 龙头补涨 / 脉冲衰竭）触发后才调用 AI 风控，置信度 < 75 强制 PASS。批准后才会进入推送和人工确认状态机。
+
+影子通道的隔离边界：
+
+- 写入独立表 `live_ai_judgements`，不写正式 `signals`
+- `shadow_only=1`、`pushed=0`，**永不推送、永不下单**
+- 每个结果绑定行情版本；模型返回慢于 12 秒或盘口已变化时，只保留为研究记录，不能冒充当前判断
+- 启动时恢复当天已完成的记忆，不恢复停机前的“当前候选”
+- 默认 12 个并发请求；队列深度和过期数量直接显示在驾驶舱，不静默降低采样频率
+
+推送支持飞书、企业微信、Server酱和 QQ 邮箱 SMTP。QQ 邮箱填写的是 SMTP **授权码**，不是登录密码；凭证只保存在本地 `data/ai_watch.json`。
+
+当日收盘后可生成影子小结和未来路径评价：
+
+```powershell
+py -3.12 -m quant_orchestrator.watch shadow-report
+py -3.12 -m quant_orchestrator.watch.replay grade --date 2026-11-12
+```
 
 ## 项目结构
 
@@ -120,6 +156,14 @@ Quant Agent/
 │   │   ├── engine.py          # 日线信号引擎(规则/LLM)
 │   │   ├── intraday.py        # 盘中做T引擎（5s轮询）
 │   │   └── ai_decision.py     # AI快速裁决（DeepSeek单次调用）
+│   ├── watch/                 # 🧠 实时AI做T驾驶舱（端口8765）
+│   │   ├── live_brain.py      # 实时AI主判：行情版本、连续记忆、影子队列
+│   │   ├── live_journal.py    # 影子判断独立表，不混入正式 signals
+│   │   ├── replay.py          # 无未来数据回放 + 5/15/30分钟路径评价
+│   │   ├── live_report.py     # 收盘影子小结
+│   │   ├── engine.py          # 行情轮询 + 两条 AI 通道隔离
+│   │   ├── notify.py          # 飞书 / 企微 / Server酱 / QQ邮箱
+│   │   └── static/            # 驾驶舱 HTML/CSS/JS
 │   ├── ui/                    # 🖥️ Streamlit 界面
 │   │   ├── panels.py          # 页面区块渲染
 │   │   ├── charts.py          # Plotly 图表
@@ -159,6 +203,15 @@ py -3.12 -m quant_orchestrator.screener.funnel --top 10 --analyze 2
 
 # 单只深度分析
 .\start.ps1 analyze 600519
+
+# 实时AI做T驾驶舱：影子主判 + 原规则对照（http://127.0.0.1:8765）
+.\start.ps1 aiwatch
+
+# 当日影子小结（不调用AI）
+py -3.12 -m quant_orchestrator.watch shadow-report
+
+# 指定历史时刻构造回放事件（不调用AI、不写库）
+py -3.12 -m quant_orchestrator.watch.replay event 600111 2026-11-12 1112
 
 # 盘中做T（模拟盘）
 .\start.ps1 ttrade
