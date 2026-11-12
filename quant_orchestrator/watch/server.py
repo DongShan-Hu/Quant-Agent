@@ -52,6 +52,8 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
             threading.Thread(target=engine.run_forever, args=(stop,), daemon=True).start()
         yield
         stop.set()
+        if not start_engine:
+            engine.close()
 
     app = FastAPI(title="AI 做T驾驶舱", lifespan=lifespan)
     app.state.engine = engine
@@ -97,7 +99,8 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
 
     @app.post("/api/push/config")
     def push_config(body: dict = Body(...)):
-        keys = ("feishu_webhook", "wecom_webhook", "serverchan_key")
+        keys = ("feishu_webhook", "wecom_webhook", "serverchan_key",
+                "email_user", "email_auth_code", "email_to", "email_smtp_host", "email_smtp_port")
         settings.save_push(cfg, {k: str(body.get(k, "")).strip() for k in keys if k in body})
         return {"result": "ok", "channels": [notify.NAMES[k] for k in notify.targets(cfg)]}
 

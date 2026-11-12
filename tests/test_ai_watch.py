@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from quant_orchestrator.adapters import tencent_spot as tspot
 from quant_orchestrator.paper import fees
 from quant_orchestrator.watch import brain, engine as eng, history, indicators, journal, notify, rules, settings
 
@@ -82,6 +83,22 @@ def test_from_tencent_converts_cumulative_volume():
     out = indicators.from_tencent(m, "2026-11-11")
     assert len(out) == 2                          # 15:00 之后的盘后数据丢掉
     assert out["volume"].tolist() == [1000.0, 2000.0]   # 手 → 股，累计 → 每分钟
+
+
+def test_minute_fetch_falls_back_when_web_host_is_blocked(monkeypatch):
+    calls = []
+
+    def fake(url, encoding="utf-8"):
+        calls.append(url)
+        if "//ifzq.gtimg.cn" in url:              # 主域名被 501 拦截
+            raise OSError("HTTP 501")
+        return json.dumps({"data": {"sz002555": {"data": {
+            "date": "20261112", "data": ["0930 15.90 100 159000"]}}}})
+
+    monkeypatch.setattr(tspot, "_http_get", fake)
+    df = tspot.fetch_intraday_minutes("002555")
+    assert df is not None and df.attrs["date"] == "20261112"
+    assert len(calls) == 2 and "//web.ifzq.gtimg.cn" in calls[1]
 
 
 # --------------------------------------------------------------------------- #
@@ -417,7 +434,7 @@ def test_ai_job_exception_clears_busy_and_enters_cooldown(engine, monkeypatch):
     r.fired = ["急跌错杀"]
     engine.wake_ai(r, "急跌错杀", pd.Series(BASE_ROW), datetime(2026, 11, 11, 10, 0))
     engine.futures[0][1].result(timeout=5)
-    engine.collect()
+    engine.collect(now=datetime(2026, 11, 11, 10, 0, 5))
     assert not r.ai_busy and not engine.ai_available
     assert "boom" in engine.last_ai_error and r.last_error["急跌错杀"] is True
 
@@ -478,6 +495,9 @@ def test_frame_fresh_rejects_future_timestamps(engine):
     now = datetime(2026, 11, 11, 10, 10)
     future = pd.DataFrame({"datetime": [pd.Timestamp("2026-11-11 10:20")]})
     assert not engine._frame_fresh(future, now)
+    # 腾讯分时把进行中的一分钟标成下一分钟：09:40:20 的最后一根是 0941，不能判过期。
+    next_minute = pd.DataFrame({"datetime": [pd.Timestamp("2026-11-11 10:10:40")]})
+    assert engine._frame_fresh(next_minute, now)
 
 
 def test_apply_minutes_discards_a_previous_session(engine):
@@ -688,6 +708,35 @@ def test_targets_prefers_config_over_env(monkeypatch):
     assert notify.targets(cfg) == {"feishu_webhook": "https://cfg", "wecom_webhook": "https://env"}
 
 
+def test_email_push_uses_qq_smtp(monkeypatch):
+    sent = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=10, **kw):
+            sent["host"], sent["port"] = host, port
+
+        def login(self, user, code):
+            sent["login"] = (user, code)
+
+        def send_message(self, m):
+            sent["to"], sent["subject"] = m["To"], m["Subject"]
+            sent["body"] = m.get_content()
+
+        def quit(self):
+            sent["quit"] = True
+
+    monkeypatch.setattr(notify.smtplib, "SMTP_SSL", FakeSMTP)
+    cfg = {"push": {"email_user": "me@qq.com", "email_auth_code": "auth-code",
+                    "email_to": "", "email_smtp_host": "smtp.qq.com", "email_smtp_port": 465}}
+    assert notify.targets(cfg) == {"email": "me@qq.com"}
+    res = notify.send(cfg, notify.plain_message("测试标题", "测试正文"), only="email")
+    assert res[0]["ok"] and res[0]["channel"] == "QQ邮箱"
+    assert sent["host"] == "smtp.qq.com" and sent["port"] == 465
+    assert sent["login"] == ("me@qq.com", "auth-code")
+    assert sent["to"] == "me@qq.com" and "测试正文" in sent["body"]
+    assert sent["quit"] is True
+
+
 # --------------------------------------------------------------------------- #
 # 网页接口
 # --------------------------------------------------------------------------- #
@@ -708,6 +757,19 @@ def test_api_state_is_valid_json_and_test_push_logs(engine):
     assert client.get("/").status_code == 200
 
 
+def test_state_does_not_expose_email_addresses(engine):
+    from fastapi.testclient import TestClient
+    from quant_orchestrator.watch import server
+
+    engine.cfg["push"].update({"email_user": "me@qq.com", "email_auth_code": "auth-code",
+                               "email_to": "you@qq.com"})
+    client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
+    pc = client.get("/api/state").json()["push_cfg"]
+    assert pc["email_user"] == pc["email_to"] == pc["email_auth_code"] == "已配置"
+    dumped = json.dumps(pc, ensure_ascii=False)
+    assert "me@qq.com" not in dumped and "you@qq.com" not in dumped
+
+
 def test_save_push_writes_only_push_section(tmp_path):
     path = tmp_path / "c.json"
     path.write_text(json.dumps({"windows": ["09:35-10:30"], "push": {}}), "utf-8")
@@ -715,3 +777,12 @@ def test_save_push_writes_only_push_section(tmp_path):
     settings.save_push(cfg, {"feishu_webhook": "https://x"}, path=path)
     on_disk = json.loads(path.read_text("utf-8"))
     assert on_disk["push"]["feishu_webhook"] == "https://x" and on_disk["windows"] == ["09:35-10:30"]
+
+
+def test_load_merges_new_push_defaults_into_old_config(tmp_path):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps({"push": {"serverchan_key": "SCT-old"}}), "utf-8")
+    cfg = settings.load(path, calib_path=tmp_path / "missing.json")
+    assert cfg["push"]["serverchan_key"] == "SCT-old"
+    assert cfg["push"]["email_smtp_host"] == "smtp.qq.com"
+    assert cfg["push"]["email_smtp_port"] == 587

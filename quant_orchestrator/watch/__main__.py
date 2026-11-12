@@ -23,6 +23,7 @@ def main() -> int:
     s.add_argument("--lan", action="store_true", help="允许局域网访问（手机同一 WiFi）；没有登录保护")
     s.add_argument("--port", type=int)
     sub.add_parser("run", help="只盯盘，不开网页")
+    sub.add_parser("shadow-report", help="实时AI主判影子小结（不调用AI）")
     c = sub.add_parser("calibrate", help="更新分时库 + 重算阈值和历史胜率")
     c.add_argument("--no-fetch", action="store_true", help="不抓新数据，只用本地库重算")
     r = sub.add_parser("report", help="成功率统计")
@@ -42,6 +43,10 @@ def main() -> int:
         print(f"盯盘：{'、'.join(p['stock_name'] for p in cfg['profiles'])}；推送："
               f"{'、'.join(notify.NAMES[k] for k in notify.targets(cfg)) or '未配置（只在终端打印）'}")
         Engine(cfg).run_forever(threading.Event())
+        return 0
+    if args.cmd == "shadow-report":
+        from . import live_report
+        print(live_report.text(journal.conn()))
         return 0
     if args.cmd == "calibrate":
         calib = history.calibrate(cfg, fetch=not args.no_fetch)

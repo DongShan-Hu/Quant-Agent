@@ -20,7 +20,7 @@ import pandas as pd
 
 from ..adapters.tencent_spot import fetch_intraday_minutes
 from ..log import get_logger
-from . import brain, costs, feed, history, indicators, journal, notify, rules, settings
+from . import brain, costs, feed, history, indicators, journal, live_brain, live_journal, notify, rules, settings
 from .settings import hm, symbols_of
 
 logger = get_logger(__name__)
@@ -130,6 +130,9 @@ class Engine:
         self.last_ai_ms: int | None = None
         self.outbox: list[tuple[datetime, dict, str | None, int | None]] = []
         self._in_tick = False
+        # 影子AI与正式规则通道隔离：独立队列、独立日志、独立计数，永不推送或下单。
+        self.live_shadow = live_brain.LiveShadow(cfg, self.db)
+        self.live_versions: dict[str, str] = {}
 
     # ------------------------------------------------------------------ #
     # 数据
@@ -141,6 +144,8 @@ class Engine:
         self.eod_attempt = 0.0
         self.frames = {}
         self.outbox = []
+        self.live_versions = {}
+        self.live_shadow.reset_day(date)
         for r in self.rt.values():
             r.reset()
             # 重启后把今天已经发生的次数恢复回来（每天最多 1 次实做 / 3 次信号）
@@ -251,8 +256,10 @@ class Engine:
         if last.date() != now.date():
             return False
         age = (now - last).total_seconds()
-        # 未来时间戳说明拿到了别的会话；允许 5 秒时钟偏差，但不接受整段旧数据。
-        return -5 <= age <= float(self.cfg.get("max_minute_age_sec", 180))
+        # 腾讯分时会把进行中的一分钟标成下一分钟（09:40:20 已有 0941），最多超前约 1 分钟；
+        # 更大的未来时间戳才说明拿到了别的会话。太紧会把盘中每一轮都误判成过期。
+        ahead = float(self.cfg.get("max_minute_ahead_sec", 90))
+        return -ahead <= age <= float(self.cfg.get("max_minute_age_sec", 180))
 
     def _quote_fresh(self, q: dict, now: datetime) -> bool:
         """快照必须带今天的成交价；有时间戳时还要在 max_quote_age_sec 内。"""
@@ -270,7 +277,43 @@ class Engine:
         return ts.date() == now.date() and -30 <= age <= float(self.cfg.get("max_quote_age_sec", 90))
 
     # ------------------------------------------------------------------ #
-    # 规则 → AI
+    # 实时AI主判（影子）→ 与下面的规则审核通道完全分开
+    # ------------------------------------------------------------------ #
+    def submit_live(self, now: datetime) -> None:
+        """把每个有效行情变化排队给AI。没有固定分析周期，也没有每日调用上限。
+
+        初次分时尚未就绪时先等数据；不是用阈值筛选行情，而是避免让模型在缺失
+        龙头/ETF/大盘或量价历史时猜测。入队后即使随后过期也保留研究记录。
+        """
+        if not self.live_shadow.enabled:
+            return
+        for r in self.rt.values():
+            frames = {k: self.frames.get(s) for k, s in r.syms.items()}
+            q = self.quotes.get(r.code, {})
+            if any(f is None or f.empty or not self._frame_fresh(f, now) for f in frames.values()):
+                continue
+            if not self._quote_fresh(q, now):
+                continue
+            anchor_quotes = {role: self.quotes.get(s, {}) for role, s in r.syms.items()}
+            version = live_brain.market_fingerprint(r.code, q, frames, anchor_quotes)
+            self.live_versions[r.code] = version
+            event = live_brain.build_event(now, version, r.p, q, frames,
+                                           int(self.cfg.get("live_ai_bars", 45)), anchor_quotes)
+            event["_now"] = now
+            self.live_shadow.submit(r.code, version, event)
+
+    def collect_live(self, now: datetime) -> None:
+        self.live_shadow.collect(now, self.live_versions, self.quotes, self._quote_fresh)
+
+    def close(self) -> None:
+        """服务退出时停止接收新事件；已完成的网络请求由worker自行回收/退出。"""
+        self.live_shadow.close()
+        self.pool.shutdown(wait=False, cancel_futures=False)
+        self.fetch_pool.shutdown(wait=False, cancel_futures=False)
+        self.push_pool.shutdown(wait=False, cancel_futures=False)
+
+    # ------------------------------------------------------------------ #
+    # 规则 → AI（保留作对照，不是实时AI的准入门槛）
     # ------------------------------------------------------------------ #
     def evaluate(self, now: datetime, allow_ai: bool) -> None:
         for r in self.rt.values():
@@ -738,6 +781,11 @@ class Engine:
         except Exception as exc:
             # 校准失败不能连累对账；保留旧阈值，继续用本地分时库给今天对账。
             logger.warning("收盘校准失败，保留旧阈值继续对账: %s", exc)
+        try:
+            from . import replay
+            replay.grade_forwards(self.db, date=date)
+        except Exception as exc:
+            logger.warning("实时AI影子路径评价失败: %s", exc)
         graded, total = self.grade_date(date)
         lines = []
         for s in journal.signals_on(self.db, date, approved=True):
@@ -748,6 +796,9 @@ class Engine:
         tail = f"\n对账 {graded}/{total} 条" + ("，还有未完成，稍后重试" if graded < total else "")
         text = (f"规则唤醒 AI {wakes} 次，批准推送 {len(sigs)} 次{tail}\n" +
                 ("\n".join(lines) or "今天没有信号") + "\n\n累计：\n" + journal.report(self.db))
+        if self.live_shadow.enabled:
+            from . import live_report
+            text += "\n\n" + live_report.text(self.db, date)
         if self.eod_digest_sent != date:
             # 对账没完成时每 60 秒会重试；日小结只发一次，否则会整晚刷屏。
             self._send(now, notify.plain_message(f"📊 {date} 做T日小结", text, "blue"))
@@ -803,12 +854,14 @@ class Engine:
                         journal.add_snapshots(self.db, now.strftime("%Y-%m-%d %H:%M:%S"), rows)
                     self.collect(now)
                     if live:
+                        self.submit_live(now)
                         self.manage(now)
                     elif t >= 1452:
                         self.manage(now)            # 收盘后也要把没了结的提醒发出去
                 self.updated = now.strftime("%H:%M:%S")
             finally:
                 self._in_tick = False
+        self.collect_live(now)
         self.flush_outbox()
 
         m = None
@@ -825,10 +878,13 @@ class Engine:
                 try:
                     self.apply_minutes(m)
                     if self.trading_day is not False:
+                        if live:
+                            self.submit_live(now)
                         self.evaluate(now, allow_ai=live)
                         self.collect(now)
                 finally:
                     self._in_tick = False
+            self.collect_live(now)
             self.flush_outbox()
 
         if t >= 1505 and self.trading_day and self.eod_done != date and time.time() - self.eod_attempt > 60:
@@ -845,6 +901,7 @@ class Engine:
             except Exception as exc:
                 logger.warning("盯盘循环出错: %s", exc)
             stop.wait(self.cfg["poll_sec"])
+        self.close()
 
     # ------------------------------------------------------------------ #
     # 给网页的数据
@@ -873,6 +930,7 @@ class Engine:
                     "stale": r.stale, "ai_busy": r.ai_busy,
                     "t_count": r.t_count, "signal_count": r.signal_count, "anchors": anchors,
                     "timeline": r.timeline[::-1],
+                    "live_ai": self.live_shadow.latest_for(r.code),
                     "signals": [{k: s[k] for k in ("id", "ts", "op", "side", "price", "target", "stop", "ai_score",
                                                    "ai_action", "ai_reason", "approved", "state")} for s in sigs],
                 })
@@ -882,7 +940,12 @@ class Engine:
                                   "last_ms": self.last_ai_ms, "calls": self.ai_calls,
                                   "max_calls": int(self.cfg.get("max_ai_calls_per_day", 20))},
                     "channels": [notify.NAMES[k] for k in notify.targets(self.cfg)],
-                    "push_cfg": {k: (v[:12] + "…" if v and len(v) > 14 else v)
+                    "live_ai": {**self.live_shadow.payload(),
+                                "today": live_journal.summary(self.db, self.date or "")},
+                    "push_cfg": {k: (v if not isinstance(v, str)
+                                     else ("已配置" if v and k in ("email_auth_code", "serverchan_key",
+                                                                   "email_user", "email_to")
+                                           else (v[:12] + "…" if v and len(v) > 14 else v)))
                                  for k, v in self.cfg.get("push", {}).items()},
                     "push_log": journal.push_logs(self.db, 20),
                     "rules": {"windows": self.cfg["windows"], "force_close_at": self.cfg["force_close_at"],

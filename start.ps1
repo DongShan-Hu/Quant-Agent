@@ -4,6 +4,7 @@
 #   .\start.ps1 screen 2026-06-30  Same, as of a past date (no lookahead)
 #   .\start.ps1 dashboard          Open the web dashboard (http://localhost:8501)
 #   .\start.ps1 watch              Realtime watcher (dry-run, prints only)
+#   .\start.ps1 aiwatch            Independent AI T cockpit + real-time shadow engine (port 8765)
 #   .\start.ps1 ttrade             Intraday T-trading engine (paper account, market hours)
 #   .\start.ps1 tscan              Single intraday T scan (test, prints VWAP deviation)
 #   .\start.ps1 backfill 10        LLM-driven paper backfill (costs DeepSeek tokens)
@@ -47,6 +48,10 @@ switch ($mode) {
         Write-Host "=== Realtime watcher, dry-run  (Ctrl+C to stop) ===" -ForegroundColor Cyan
         py -3.12 -m quant_orchestrator.realtime.watcher
     }
+    "aiwatch" {
+        Write-Host "=== AI T cockpit at http://127.0.0.1:8765 (Ctrl+C to stop) ===" -ForegroundColor Cyan
+        py -3.12 -m quant_orchestrator.watch serve
+    }
     "ttrade" {
         Write-Host "=== Intraday T engine (paper), 5s loop  (Ctrl+C to stop) ===" -ForegroundColor Cyan
         py -3.12 -m quant_orchestrator.paper.intraday
@@ -68,6 +73,7 @@ switch ($mode) {
         Write-Host "  .\start.ps1 strategies        # list the 16 screening strategies"
         Write-Host "  .\start.ps1 dashboard         # web dashboard"
         Write-Host "  .\start.ps1 watch             # realtime watcher"
+        Write-Host "  .\start.ps1 aiwatch           # AI T cockpit + shadow engine (port 8765)"
         Write-Host "  .\start.ps1 ttrade            # intraday T engine (paper, market hours)"
         Write-Host "  .\start.ps1 tscan             # single T scan (VWAP deviation status)"
         Write-Host "  .\start.ps1 backfill 10       # LLM paper backfill N days (DeepSeek tokens)"

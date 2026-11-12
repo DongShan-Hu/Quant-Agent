@@ -16,6 +16,7 @@
     <span>状态机 <b id="topState">-</b></span>
     <span>推送 <b id="topPush">-</b></span>
     <span>AI <b id="aiHealth">-</b></span>
+    <span>实时主判 <b id="liveHealth">影子模式</b></span>
     <span class="muted">更新 <span id="updated">-</span></span>
   </div>
 </header>
@@ -60,8 +61,17 @@
     <div class="ops" id="ops"></div>
   </section>
 
+  <section class="panel live-panel">
+    <div class="panel-title">实时 AI 主判 · 连续记忆 · 仅影子记录</div>
+    <div id="liveMeta" class="live-meta"></div>
+    <div id="liveVerdict" class="live-verdict muted">等待有效行情版本。每次行情变化都会排队交给AI，不经过三个硬算子。</div>
+    <div id="liveMemory" class="live-memory"></div>
+    <div class="panel-title mt">逐次判断 · 最新在前</div>
+    <div id="liveHistory" class="live-history"></div>
+  </section>
+
   <section class="panel ai-panel">
-    <div class="panel-title">AI 实时风控裁判 · 日内状态机</div>
+    <div class="panel-title">原规则 AI 审核 · 日内状态机（对照通道）</div>
     <div class="states" id="states"></div>
     <div id="verdict" class="verdict"></div>
     <div id="action" class="action"></div>
@@ -82,6 +92,9 @@
       <label>飞书 Webhook<input id="pfFeishu" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"></label>
       <label>企业微信 Webhook<input id="pfWecom" autocomplete="off" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"></label>
       <label>Server酱 SendKey（推到微信）<input id="pfSct" autocomplete="off" placeholder="SCT…"></label>
+      <label>QQ邮箱地址<input id="pfEmailUser" autocomplete="off" placeholder="123456@qq.com"></label>
+      <label>QQ邮箱 SMTP 授权码<input id="pfEmailCode" type="password" autocomplete="off" placeholder="在QQ邮箱设置里生成的授权码，不是登录密码"></label>
+      <label>收件邮箱（可留空，默认同上）<input id="pfEmailTo" autocomplete="off" placeholder="123456@qq.com"></label>
       <div class="row-btns">
         <button id="saveBtn" class="btn">保存</button>
         <button id="testBtn" class="btn ghost">📨 测试发送当前做T卡片</button>
@@ -92,6 +105,6 @@
   </section>
 </main>
 <footer class="foot muted small">提醒信号，不是投资建议；下不下单由你决定。系统不下单。</footer>
-<script src="/static/app.js?v=3"></script>
+<script src="/static/app.js?v=5"></script>
 </body>
 </html>

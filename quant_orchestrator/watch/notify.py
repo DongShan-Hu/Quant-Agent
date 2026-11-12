@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import os
+import smtplib
+import ssl
 import sys
 from datetime import datetime
+from email.message import EmailMessage
 
 import requests
 
@@ -17,12 +20,21 @@ logger = get_logger(__name__)
 
 _ENV = {"feishu_webhook": "QO_PUSH_FEISHU_WEBHOOK", "wecom_webhook": "QO_PUSH_WECOM_WEBHOOK",
         "serverchan_key": "QO_PUSH_SERVERCHAN_KEY"}
-NAMES = {"feishu_webhook": "飞书", "wecom_webhook": "企业微信", "serverchan_key": "Server酱"}
+NAMES = {"feishu_webhook": "飞书", "wecom_webhook": "企业微信", "serverchan_key": "Server酱",
+         "email": "QQ邮箱"}
+
+
+def email_ready(cfg: dict) -> bool:
+    p = cfg.get("push", {})
+    return bool(p.get("email_user") and p.get("email_auth_code"))
 
 
 def targets(cfg: dict) -> dict[str, str]:
     push = cfg.get("push", {})
-    return {k: (push.get(k) or os.getenv(env, "")) for k, env in _ENV.items() if push.get(k) or os.getenv(env)}
+    out = {k: (push.get(k) or os.getenv(env, "")) for k, env in _ENV.items() if push.get(k) or os.getenv(env)}
+    if email_ready(cfg):
+        out["email"] = push.get("email_to") or push.get("email_user")
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -83,12 +95,61 @@ def _echo(text: str) -> None:
         print(text.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
 
+def _send_email(cfg: dict, msg: dict) -> dict:
+    """QQ 邮箱 SMTP：授权码不是登录密码；465 走 SSL，587 走 STARTTLS。"""
+    p = cfg.get("push", {})
+    t0 = datetime.now()
+    user = str(p.get("email_user") or "").strip()
+    code = str(p.get("email_auth_code") or "").strip()
+    to = str(p.get("email_to") or user).strip()
+    host = str(p.get("email_smtp_host") or "smtp.qq.com").strip()
+    try:
+        port = int(p.get("email_smtp_port") or 465)
+    except (TypeError, ValueError):
+        port = 465
+    ok, err = False, ""
+    if not (user and code and to):
+        err = "邮箱未配置完整"
+    else:
+        try:
+            m = EmailMessage()
+            m["Subject"] = msg["title"]
+            m["From"] = user
+            m["To"] = to
+            m.set_content(msg["text"])
+            if port == 465:
+                server = smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context())
+            else:
+                server = smtplib.SMTP(host, port, timeout=10)
+                server.ehlo()
+                server.starttls(context=ssl.create_default_context())
+                server.ehlo()
+            try:
+                server.login(user, code)
+                server.send_message(m)
+            finally:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+            ok = True
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {str(exc)[:80]}"
+    if not ok:
+        logger.warning("推送 QQ邮箱 失败: %s", err)
+    return {"channel": NAMES["email"], "ok": ok, "error": err,
+            "ms": int((datetime.now() - t0).total_seconds() * 1000)}
+
+
 def send(cfg: dict, msg: dict, only: str | None = None) -> list[dict]:
     """发到已配置的通道（或只发 only 指定的那个）。返回每个通道的结果，失败不抛异常。"""
     _echo(f"\n==== {msg['title']} ====\n{msg['text']}\n")
     results = []
     for key, dest in targets(cfg).items():
         if only and key != only:
+            continue
+        if key == "email":
+            results.append(_send_email(cfg, msg))
             continue
         t0 = datetime.now()
         try:

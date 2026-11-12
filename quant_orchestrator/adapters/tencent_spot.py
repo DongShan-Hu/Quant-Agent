@@ -115,31 +115,31 @@ def fetch_intraday_minutes(symbol: str) -> pd.DataFrame | None:
     import json
 
     tsym = _tencent_symbol(symbol)
-    raw = _http_get(
-        f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={tsym}",
-        encoding="utf-8",
-    )
-    try:
-        payload = json.loads(raw)["data"][tsym]["data"]
-        rows = payload["data"]
-    except (KeyError, json.JSONDecodeError):
-        return None
-    recs = []
-    for r in rows:
-        parts = r.split()
-        if len(parts) >= 4:
-            recs.append({
-                "time": parts[0],
-                "price": float(parts[1]),
-                "cum_volume": float(parts[2]),   # 手
-                "cum_amount": float(parts[3]),   # 元
-            })
-    if not recs:
-        return None
-    df = pd.DataFrame(recs)
-    # 接口偶尔会返回上一交易日的分时；把真实日期带出去，调用方据此丢弃。
-    df.attrs["date"] = str(payload.get("date") or "")
-    return df
+    # `web.ifzq` 在并发刷新时会返回 501 的 JS 挑战页；裸 `ifzq` 同一接口可用，留作回退。
+    for host in ("https://ifzq.gtimg.cn", "https://web.ifzq.gtimg.cn"):
+        try:
+            raw = _http_get(f"{host}/appstock/app/minute/query?code={tsym}", encoding="utf-8")
+            payload = json.loads(raw)["data"][tsym]["data"]
+            rows = payload["data"]
+        except Exception:
+            continue
+        recs = []
+        for r in rows:
+            parts = r.split()
+            if len(parts) >= 4:
+                recs.append({
+                    "time": parts[0],
+                    "price": float(parts[1]),
+                    "cum_volume": float(parts[2]),   # 手
+                    "cum_amount": float(parts[3]),   # 元
+                })
+        if not recs:
+            continue
+        df = pd.DataFrame(recs)
+        # 接口偶尔会返回上一交易日的分时；把真实日期带出去，调用方据此丢弃。
+        df.attrs["date"] = str(payload.get("date") or "")
+        return df
+    return None
 
 
 def intraday_vwap(symbol: str) -> float | None:

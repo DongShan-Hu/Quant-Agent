@@ -36,6 +36,7 @@ data/alpha_model_legacy/
 data/fundamental/
 data/announcements/
 data/sector_map.json
+data/live_replay_verify.db
 data/paper_trading_before_*.db
 data/paper_trading_pre_*.db
 data/paper_trading_rule_backup.db

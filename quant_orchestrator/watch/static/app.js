@@ -147,7 +147,49 @@ function renderGauge(s) {
   }).join(""));
 }
 
-/* ---------- 右中：AI 裁判 + 状态机 ---------- */
+/* ---------- 实时 AI 主判：只展示研究判断，绝不伪装成正式信号 ---------- */
+function renderLive(s, d) {
+  const live = s.live_ai || {}, g = d.live_ai || {}, v = (live.latest || {}).verdict_json || {};
+  const latest = live.latest || {};
+  const health = g.enabled ? `影子 ${g.queue_depth || 0} 排队 · ${g.last_ms == null ? "-" : g.last_ms + "ms"}` : "未启用";
+  $("liveHealth").textContent = health;
+  $("liveHealth").title = g.last_error || "每个有效行情版本独立入队；无每日AI调用上限；不推送、不下单";
+  setHTML($("liveMeta"), `<span>影子记录 <b>${g.counts?.returned || 0}</b></span><span>返回时仍有效 <b>${g.counts?.current || 0}</b></span>` +
+    `<span>已过期 <b>${g.counts?.stale || 0}</b></span><span>有效候选 <b>${g.counts?.candidate_current || 0}</b></span>` +
+    `<span>本票排队 <b>${live.queue_depth || 0}</b></span><span class="muted">并发 ${g.workers || "-"} · 时效预算 ${g.max_latency_sec || 12}s · 不推送</span>`);
+  if (!latest.id) {
+    setHTML($("liveVerdict"), `<div class="muted">等待第一条模型判断。${g.last_error ? `<span class="bad">${esc(g.last_error)}</span>` : ""}</div>`);
+  } else {
+    const actionLabel = { PASS: "PASS 暂无机会", WATCH: "WATCH 形态观察", CANDIDATE: "CANDIDATE 研究候选" }[v.action] || "AI 返回异常";
+    const dirLabel = { BUY_T: "正T方向", SELL_T: "倒T方向", NONE: "无方向" }[v.direction] || "";
+    const valid = latest.eligible;
+    const stateLabel = latest.error ? "✕ 调用失败" : valid ? (latest.source === "replay" ? "↺ 回放验证（非实时）" : "✓ 返回时仍有效") : "◷ 仅历史记录 / 已过期";
+    const reasons = (latest.invalid_reasons || []).concat(v.note && !latest.error ? [v.note] : []);
+    setHTML($("liveVerdict"), `<div class="live-head"><div><b>${esc(actionLabel)}</b> <span class="side ${v.direction === "BUY_T" ? "buy" : "sell"}">${esc(dirLabel)}</span></div>` +
+      `<span class="confidence">${Math.round((v.confidence || 0) * 100)}<small>%</small></span></div>` +
+      `<div class="live-regime">${esc(v.regime || latest.error || "未形成形态描述")}</div>` +
+      `<div class="live-state ${valid ? "ok" : "warn"}">${stateLabel} · ${esc(latest.asked_at?.slice(11) || "-")} → ${esc(latest.returned_at?.slice(11) || "-")} · ${latest.ai_ms ?? "-"}ms</div>` +
+      (reasons.length ? `<div class="muted small">${esc(reasons.join("；"))}</div>` : "") +
+      `<div class="evidence"><b>支持证据</b><ul>${(v.evidence || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li>无</li>"}</ul></div>` +
+      `<div class="evidence counter"><b>反证 / 不支持的理由</b><ul>${(v.counter_evidence || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li>无</li>"}</ul></div>` +
+      `<div class="live-conditions"><span><b>确认条件</b>${esc(v.confirmation || "-")}</span><span><b>失效条件</b>${esc(v.invalidation || "-")}</span></div>` +
+      `<div class="muted small">观察周期 ${v.horizon_minutes ?? "-"} 分钟 · 模型预估空间 ${num(v.expected_space_pct)}%（仅研究，未对账）</div>`);
+  }
+  const m = live.memory || {};
+  setHTML($("liveMemory"), `<b>连续记忆</b> ${esc(m.phase || "尚未形成")} · ${esc(m.active_thesis || "暂无当前假设")}` +
+    (m.key_levels?.length ? ` · 关键位 ${m.key_levels.map(esc).join(" / ")}` : ""));
+  setHTML($("liveHistory"), (live.recent || []).slice(0, 8).map((r) => {
+    const x = r.verdict_json || {};
+    const label = r.error ? "错误" : x.action || "-";
+    const replay = r.source === "replay";
+    return `<div class="live-row ${r.eligible ? "current" : ""}"><span>${esc(r.asked_at?.slice(11, 16) || "-")}</span>` +
+      `<b>${esc(label)}</b><span>${esc(x.direction === "BUY_T" ? "正T" : x.direction === "SELL_T" ? "倒T" : "-")}</span>` +
+      `<span>${Math.round((x.confidence || 0) * 100)}%</span><span title="${esc(r.regime || "")}">${esc((r.regime || r.error || "-").slice(0, 22))}</span>` +
+      `<span class="${replay ? "muted" : r.current ? "ok" : "muted"}">${replay ? "回放" : r.current ? "有效" : "过期"} · ${r.ai_ms ?? "-"}ms</span></div>`;
+  }).join("") || `<div class="muted">尚无影子判断</div>`);
+}
+
+/* ---------- 右中：原规则 AI 裁判 + 状态机（对照通道） ---------- */
 function renderAI(s) {
   setHTML($("states"), STATES.map(([k, label]) => `<span class="pill ${s.state === k ? "on" : ""}">${label}</span>`).join(""));
   const v = s.verdict;
@@ -158,7 +200,7 @@ function renderAI(s) {
         <span class="muted small">${esc(v.op)} · ${v.time}</span></span><span class="score" style="color:${col}">${v.confidence}<span class="muted small"> / 100</span></span></div>
       <div class="reason">${esc(v.reason || "-")}</div>${v.note ? `<div class="muted small">${esc(v.note)}</div>` : ""}`);
   } else {
-    setHTML($("verdict"), `<div class="muted">规则还没触发，AI 在待命。只有三个算子之一的条件全部满足才会唤醒 AI。</div>`);
+    setHTML($("verdict"), `<div class="muted">这是原规则对照通道。实时AI主判请看上方独立面板；规则未触发不代表AI没有观点。</div>`);
   }
   const a = $("action");
   if (s.pending) {
@@ -199,7 +241,8 @@ function renderAnchors(s) {
 /* ---------- 右下：推送中心 ---------- */
 function renderPush(d) {
   const pc = d.push_cfg || {};
-  [["pfFeishu", "feishu_webhook"], ["pfWecom", "wecom_webhook"], ["pfSct", "serverchan_key"]].forEach(([id, k]) => {
+  [["pfFeishu", "feishu_webhook"], ["pfWecom", "wecom_webhook"], ["pfSct", "serverchan_key"],
+   ["pfEmailUser", "email_user"], ["pfEmailCode", "email_auth_code"], ["pfEmailTo", "email_to"]].forEach(([id, k]) => {
     const el = $(id);
     if (document.activeElement !== el && !el.value) el.placeholder = pc[k] ? `已配置：${pc[k]}` : el.placeholder;
   });
@@ -223,7 +266,7 @@ function render() {
   const ah = d.ai_health || {};
   $("aiHealth").textContent = ah.available ? `正常 ${ah.calls ?? 0}/${ah.max_calls ?? "-"}` : "异常/未配置";
   $("aiHealth").style.color = ah.available ? "" : "var(--down, #F6465D)";
-  $("aiHealth").title = ah.last_error || "";
+  $("aiHealth").title = ah.last_error || "原三算子审核通道，不是实时AI调用计数";
   $("updated").textContent = d.updated || "-";
 
   const q = s.quote || {};
@@ -250,7 +293,7 @@ function render() {
     $("chartPanel").classList.remove("alarm-buy");
   } else { alarm.className = "alarm hidden"; $("chartPanel").classList.remove("alarm-buy"); }
 
-  renderChart(s); renderGauge(s); renderAI(s); renderAnchors(s); renderPush(d);
+  renderChart(s); renderGauge(s); renderLive(s, d); renderAI(s); renderAnchors(s); renderPush(d);
 }
 
 async function post(url, body) {
@@ -271,10 +314,11 @@ $("askBtn").onclick = async () => {
 };
 $("saveBtn").onclick = async () => {
   const body = {};
-  [["pfFeishu", "feishu_webhook"], ["pfWecom", "wecom_webhook"], ["pfSct", "serverchan_key"]].forEach(([id, k]) => { if ($(id).value.trim()) body[k] = $(id).value.trim(); });
+  [["pfFeishu", "feishu_webhook"], ["pfWecom", "wecom_webhook"], ["pfSct", "serverchan_key"],
+   ["pfEmailUser", "email_user"], ["pfEmailCode", "email_auth_code"], ["pfEmailTo", "email_to"]].forEach(([id, k]) => { if ($(id).value.trim()) body[k] = $(id).value.trim(); });
   if (!Object.keys(body).length) { $("pushMsg").textContent = "没有填写新内容"; return; }
   const j = await post("/api/push/config", body);
-  ["pfFeishu", "pfWecom", "pfSct"].forEach((id) => $(id).value = "");
+  ["pfFeishu", "pfWecom", "pfSct", "pfEmailUser", "pfEmailCode", "pfEmailTo"].forEach((id) => $(id).value = "");
   $("pushMsg").textContent = j.channels && j.channels.length ? `已保存：${j.channels.join("、")}` : "已保存";
 };
 $("testBtn").onclick = async () => {

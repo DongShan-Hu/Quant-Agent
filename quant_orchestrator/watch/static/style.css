@@ -128,11 +128,44 @@ input { background: #0F131A; border: 1px solid var(--line); color: var(--text); 
 .log .ok { color: var(--ok); }
 .log .bad { color: var(--up); }
 
+.live-panel { grid-area: live; }
+.live-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+.live-meta b { color: var(--text); font-variant-numeric: tabular-nums; }
+.live-verdict { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.live-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.live-head .confidence { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.live-head .confidence small { color: var(--muted); font-size: 12px; margin-left: 2px; }
+.live-regime { font-size: 15px; font-weight: 600; margin-top: 6px; }
+.live-state { margin: 4px 0 8px; font-size: 12px; }
+.evidence { margin-top: 8px; }
+.evidence b, .live-conditions b { color: var(--muted); font-weight: 500; margin-right: 6px; }
+.evidence ul { margin: 3px 0 0; padding-left: 20px; }
+.counter { border-top: 1px solid var(--line); padding-top: 7px; }
+.live-conditions { display: grid; gap: 5px; margin-top: 8px; font-size: 12px; }
+.live-conditions span { display: block; }
+.live-memory { margin: 8px 0; color: var(--muted); font-size: 12px; }
+.live-memory b { color: var(--text); font-weight: 500; margin-right: 6px; }
+.live-history { display: grid; gap: 2px; }
+.live-row { display: grid; grid-template-columns: 42px 76px 34px 36px minmax(80px, 1fr) 94px; gap: 6px;
+  font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--line); padding: 4px 0; align-items: center; }
+.live-row.current { color: var(--text); }
+.live-row > span:nth-child(5) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (min-width: 901px) {
+  .topbar { height: 56px; }
+  .grid { height: auto; min-height: calc(100vh - 56px - 26px); grid-template-columns: minmax(0, 1.65fr) minmax(360px, 1fr);
+    grid-template-rows: minmax(500px, calc(100vh - 92px)) auto auto;
+    grid-template-areas: "chart live" "gauge ai" "anchors push"; }
+  .chart-panel { min-height: 500px; }
+}
+
 @media (max-width: 900px) {
   .topbar { height: auto; flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
   .status { flex-wrap: wrap; gap: 8px; }
   .grid { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: none;
-    grid-template-areas: "chart" "gauge" "ai" "anchors" "push"; padding: 8px 16px; }
+    grid-template-areas: "chart" "live" "gauge" "ai" "anchors" "push"; padding: 8px 16px; }
   .chart-panel { height: 420px; }
   .bar-row { grid-template-columns: 80px 1fr 100px; }
+  .live-row { grid-template-columns: 42px 68px 30px 32px minmax(70px, 1fr); }
+  .live-row > span:last-child { display: none; }
 }

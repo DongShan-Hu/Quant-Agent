@@ -61,6 +61,8 @@ def conn(path: Path | None = None) -> sqlite3.Connection:
     c.row_factory = sqlite3.Row
     c.executescript(SCHEMA)
     _migrate(c)
+    from .live_journal import init as init_live
+    init_live(c)
     return c
 
 

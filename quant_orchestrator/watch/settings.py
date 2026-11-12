@@ -64,11 +64,25 @@ DEFAULT: dict = {
     "assumed_notional": 20000,       # 未设置底仓股数时，成本按 2 万元名义金额估算
     "cost_round_trip": 0.0030,       # 兼容旧配置；watch 实际使用 costs.round_trip_pct()
     "max_minute_age_sec": 180,       # 最后一根分钟线超过它 = 数据过期，不产生新信号
+    "max_minute_ahead_sec": 90,      # 腾讯分时用下一分钟标签表示进行中的一分钟，允许这个未来偏差
     "max_quote_age_sec": 90,         # 快照超过它 = 行情过期，不产生/管理信号
     "poll_sec": 3,                   # 行情轮询
     "minute_refresh_sec": 15,        # 分时序列刷新
     "model": "deepseek-chat",
-    "push": {"feishu_webhook": "", "wecom_webhook": "", "serverchan_key": ""},
+    # 实时AI主判影子通道：独立于原规则审核，不推送、不进入正式信号状态机。
+    # 每个真实行情变化都排队；队列深度公开，不静默改成1~3分钟采样。
+    "live_shadow_enabled": True,
+    "live_ai_model": "deepseek-chat",
+    "live_ai_bars": 45,
+    "live_ai_max_tokens": 700,
+    "live_ai_timeout_sec": 20,
+    "live_ai_max_latency_sec": 12,
+    # 3秒行情 × 约7–10秒模型延迟：每只票要允许约3–4个请求在途，不能靠降采样。
+    "live_ai_workers": 12,
+    "live_ai_news_ttl_sec": 900,
+    "push": {"feishu_webhook": "", "wecom_webhook": "", "serverchan_key": "",
+             "email_user": "", "email_auth_code": "", "email_to": "",
+             "email_smtp_host": "smtp.qq.com", "email_smtp_port": 587},
     "server_port": 8765,
 }
 
@@ -76,7 +90,10 @@ DEFAULT: dict = {
 def load(path: Path = CONFIG_PATH, calib_path: Path = CALIB_PATH) -> dict:
     cfg = copy.deepcopy(DEFAULT)
     if path.exists():
-        cfg.update(json.loads(path.read_text("utf-8")))
+        disk = json.loads(path.read_text("utf-8"))
+        cfg.update(disk)
+        # push 段按 key 合并：老配置文件没有新通道时，也要拿到默认字段。
+        cfg["push"] = {**DEFAULT["push"], **disk.get("push", {})}
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(DEFAULT, ensure_ascii=False, indent=2), "utf-8")
