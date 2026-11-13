@@ -13,7 +13,7 @@ import pytest
 
 from quant_orchestrator.adapters import tencent_spot as tspot
 from quant_orchestrator.paper import fees
-from quant_orchestrator.watch import brain, engine as eng, history, indicators, journal, notify, rules, settings
+from quant_orchestrator.watch import brain, engine as eng, history, indicators, journal, llm, notify, rules, settings
 
 
 def _cfg():
@@ -99,6 +99,24 @@ def test_minute_fetch_falls_back_when_web_host_is_blocked(monkeypatch):
     df = tspot.fetch_intraday_minutes("002555")
     assert df is not None and df.attrs["date"] == "20261112"
     assert len(calls) == 2 and "//web.ifzq.gtimg.cn" in calls[1]
+
+
+# --------------------------------------------------------------------------- #
+# AI 后端
+# --------------------------------------------------------------------------- #
+def test_local_magpie_needs_no_api_key(monkeypatch):
+    monkeypatch.delenv("MAGPIE_API_KEY", raising=False)
+    cfg = {"ai_base_url": "http://127.0.0.1:3425/v1", "ai_api_key_env": "MAGPIE_API_KEY"}
+    assert llm.available(cfg) == (True, "")
+    base, key, env_name = llm.resolve(cfg)
+    assert base == "http://127.0.0.1:3425/v1" and key == "local" and env_name == "MAGPIE_API_KEY"
+
+
+def test_remote_ai_still_requires_its_key(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    cfg = {"ai_base_url": "https://api.deepseek.com/v1", "ai_api_key_env": "DEEPSEEK_API_KEY"}
+    ok, err = llm.available(cfg)
+    assert not ok and "DEEPSEEK_API_KEY" in err
 
 
 # --------------------------------------------------------------------------- #

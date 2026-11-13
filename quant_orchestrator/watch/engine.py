@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import copy
-import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -20,7 +19,7 @@ import pandas as pd
 
 from ..adapters.tencent_spot import fetch_intraday_minutes
 from ..log import get_logger
-from . import brain, costs, feed, history, indicators, journal, live_brain, live_journal, notify, rules, settings
+from . import brain, costs, feed, history, indicators, journal, live_brain, live_journal, llm, notify, rules, settings
 from .settings import hm, symbols_of
 
 logger = get_logger(__name__)
@@ -125,8 +124,7 @@ class Engine:
         self.eod_attempt = 0.0
         self.updated = ""
         self.ai_calls = 0
-        self.ai_available = bool(os.getenv("DEEPSEEK_API_KEY"))
-        self.last_ai_error = "" if self.ai_available else "未配置 DEEPSEEK_API_KEY"
+        self.ai_available, self.last_ai_error = llm.available(cfg)
         self.last_ai_ms: int | None = None
         self.outbox: list[tuple[datetime, dict, str | None, int | None]] = []
         self._in_tick = False

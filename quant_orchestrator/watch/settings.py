@@ -69,6 +69,9 @@ DEFAULT: dict = {
     "poll_sec": 3,                   # 行情轮询
     "minute_refresh_sec": 15,        # 分时序列刷新
     "model": "deepseek-chat",
+    # OpenAI 兼容端点；指向 http://127.0.0.1:3425/v1 即可走本机 Magpie。
+    "ai_base_url": "https://api.deepseek.com/v1",
+    "ai_api_key_env": "DEEPSEEK_API_KEY",
     # 实时AI主判影子通道：独立于原规则审核，不推送、不进入正式信号状态机。
     # 每个真实行情变化都排队；队列深度公开，不静默改成1~3分钟采样。
     "live_shadow_enabled": True,
@@ -76,7 +79,7 @@ DEFAULT: dict = {
     "live_ai_bars": 45,
     "live_ai_max_tokens": 700,
     "live_ai_timeout_sec": 20,
-    "live_ai_max_latency_sec": 12,
+    "live_ai_max_latency_sec": 20,
     # 3秒行情 × 约7–10秒模型延迟：每只票要允许约3–4个请求在途，不能靠降采样。
     "live_ai_workers": 12,
     "live_ai_news_ttl_sec": 900,

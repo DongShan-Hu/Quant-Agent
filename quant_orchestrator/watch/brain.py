@@ -9,10 +9,11 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from dataclasses import asdict, dataclass
+
+from . import llm
 
 SYSTEM_PROMPT = """你是一位严苛的A股日内T+0风控交易员，原则是「宁可错过，绝不接飞刀」。
 
@@ -156,16 +157,13 @@ def ask(context: str, cfg: dict) -> tuple[str, str]:
     timeout=20 且 max_retries=0：总共最多两次尝试，把一次 AI 调用压在
     `max_ai_latency_sec` 的预算内；瞬时错误重试一次，其余立即返回。
     """
-    from openai import OpenAI
-
-    key = os.getenv("DEEPSEEK_API_KEY", "")
-    if not key:
-        return "", "未配置 DEEPSEEK_API_KEY"
+    ok, err = llm.available(cfg)
+    if not ok:
+        return "", err
     last = ""
     for attempt in range(2):
         try:
-            client = OpenAI(api_key=key, base_url="https://api.deepseek.com/v1",
-                            timeout=20, max_retries=0)
+            client = llm.client(cfg, timeout=20)
             resp = client.chat.completions.create(
                 model=cfg["model"], temperature=0.1, max_tokens=300,
                 response_format={"type": "json_object"},

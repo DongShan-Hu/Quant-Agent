@@ -54,7 +54,7 @@ Quant Agent 是一套基于 **LLM 多智能体辩论** 的量化交易决策辅�
 ### 前置
 
 - Python 3.12
-- DeepSeek API Key（[注册充值](https://platform.deepseek.com/)）
+- DeepSeek API Key（[注册充值](https://platform.deepseek.com/)），或本机已启动的 Magpie 网关
 - Windows PowerShell（不能用 `python` 命令，用 `py -3.12`）
 
 ### 安装
@@ -113,7 +113,8 @@ py -3.12 -m streamlit run quant_orchestrator/app.py
 
 - 写入独立表 `live_ai_judgements`，不写正式 `signals`
 - `shadow_only=1`、`pushed=0`，**永不推送、永不下单**
-- 每个结果绑定行情版本；模型返回慢于 12 秒或盘口已变化时，只保留为研究记录，不能冒充当前判断
+- 每个结果绑定行情版本；模型返回慢于 20 秒或盘口已变化时，只保留为研究记录，不能冒充当前判断
+- 默认走 DeepSeek 云端；把 `ai_base_url` 指向本机 Magpie 网关 `http://127.0.0.1:3425/v1`，即可使用 Magpie 已接入的 DeepSeek，无需真实 API Key
 - 启动时恢复当天已完成的记忆，不恢复停机前的“当前候选”
 - 默认 12 个并发请求；队列深度和过期数量直接显示在驾驶舱，不静默降低采样频率
 
@@ -158,6 +159,7 @@ Quant Agent/
 │   │   └── ai_decision.py     # AI快速裁决（DeepSeek单次调用）
 │   ├── watch/                 # 🧠 实时AI做T驾驶舱（端口8765）
 │   │   ├── live_brain.py      # 实时AI主判：行情版本、连续记忆、影子队列
+│   │   ├── llm.py             # OpenAI 兼容后端解析（云端 DeepSeek / 本机 Magpie）
 │   │   ├── live_journal.py    # 影子判断独立表，不混入正式 signals
 │   │   ├── replay.py          # 无未来数据回放 + 5/15/30分钟路径评价
 │   │   ├── live_report.py     # 收盘影子小结

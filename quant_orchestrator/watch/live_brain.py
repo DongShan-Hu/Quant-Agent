@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -20,6 +19,7 @@ from typing import Callable
 import pandas as pd
 
 from ..log import get_logger
+from . import llm
 
 logger = get_logger(__name__)
 
@@ -206,12 +206,10 @@ def build_event(now: datetime, version: str, profile: dict, quote: dict,
 def ask_live(messages: list[dict], cfg: dict, client_factory: Callable | None = None) -> tuple[str, str, dict]:
     """一次真实模型请求。失败原样返回并记token（若SDK提供），不静默降级成规则。"""
     if client_factory is None:
-        from openai import OpenAI
-        key = os.getenv("DEEPSEEK_API_KEY", "")
-        if not key:
-            return "", "未配置 DEEPSEEK_API_KEY", {}
-        client_factory = lambda: OpenAI(api_key=key, base_url="https://api.deepseek.com/v1",
-                                        timeout=float(cfg.get("live_ai_timeout_sec", 20)), max_retries=0)
+        ok, err = llm.available(cfg)
+        if not ok:
+            return "", err, {}
+        client_factory = lambda: llm.client(cfg, timeout=float(cfg.get("live_ai_timeout_sec", 20)))
     try:
         resp = client_factory().chat.completions.create(
             model=cfg.get("live_ai_model") or cfg["model"], temperature=0.1,
@@ -346,9 +344,13 @@ class LiveShadow:
 
     def collect(self, now: datetime, versions: dict[str, str], quotes: dict[str, dict],
                 freshness: Callable[[dict, datetime], bool]) -> list[dict]:
-        """回收所有完成结果；旧版本标记superseded，永不升级成可推送候选。"""
-        keep = []
-        done = []
+        """回收所有完成结果。
+
+        行情每约3秒前进一次，而模型需要约7-10秒；不能因此把所有结果都判成过期。
+        每只票只让“最新完成”的判断成为当前判断，更早完成的保留为研究记录；
+        时效预算和价格漂移仍然独立把关，避免拿旧价格冒充当前盘面。
+        """
+        keep, completed = [], []
         for code, version, fut in self.pending:
             if not fut.done():
                 keep.append((code, version, fut))
@@ -359,8 +361,24 @@ class LiveShadow:
                 result = {"code": code, "market_version": version, "error": f"{type(exc).__name__}: {exc}",
                           "verdict": LiveVerdict(market_version=version, note="AI任务异常").to_dict(),
                           "event": {}, "raw": "", "tokens": {}, "elapsed_ms": 0}
+            completed.append((code, version, result))
+
+        # 同一票可能一次回收多条；按入队 sequence 判定哪条是“最新完成”。
+        newest: dict[str, tuple[tuple, int]] = {}
+        for idx, (code, _version, result) in enumerate(completed):
+            event = result.get("event") or {}
+            try:
+                seq = int(event.get("sequence") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            key = (seq, str(result.get("asked_at") or ""))
+            if code not in newest or key > newest[code][0]:
+                newest[code] = (key, idx)
+
+        done = []
+        for idx, (code, version, result) in enumerate(completed):
             q = quotes.get(code, {})
-            current_version = versions.get(code)
+            is_latest = newest.get(code, ((), -1))[1] == idx
             price = _finite(q.get("最新价"))
             asked_price = _finite((result.get("event") or {}).get("quote", {}).get("最新价"))
             age = max(0.0, (now - datetime.strptime(result.get("asked_at", now.strftime("%Y-%m-%d %H:%M:%S")),
@@ -368,11 +386,11 @@ class LiveShadow:
             reasons = []
             if result.get("error"):
                 reasons.append("AI调用失败")
-            if current_version != version:
-                reasons.append("已有更新行情版本")
+            if not is_latest:
+                reasons.append("已有更新的AI判断")
             if not freshness(q, now):
                 reasons.append("当前行情快照过期")
-            if age > float(self.cfg.get("live_ai_max_latency_sec", 12)):
+            if age > float(self.cfg.get("live_ai_max_latency_sec", 20)):
                 reasons.append("AI返回超过实时性预算")
             if asked_price and price and abs(price / asked_price - 1) > float(self.cfg.get("max_price_drift", 0.003)):
                 reasons.append("价格漂移超过上限")
@@ -381,7 +399,7 @@ class LiveShadow:
             # 过期不删：研究价值保留，但 eligible=false，页面和后续推送都不能当成当前候选。
             eligible = current and not v.get("note") and v.get("action") in ("WATCH", "CANDIDATE")
             record = {**result, "returned_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-                      "current": current, "eligible": eligible, "superseded": current_version != version,
+                      "current": current, "eligible": eligible, "superseded": not is_latest,
                       "invalid_reasons": reasons, "current_price": price, "asked_price": asked_price,
                       "verdict": v}
             from . import live_journal
@@ -438,7 +456,7 @@ class LiveShadow:
                 "poll_sec": self.cfg.get("poll_sec", 3), "daily_call_cap": None,
                 "queue_depth": sum(queues.values()), "queues": queues, "workers": self.workers,
                 "counts": total, "last_error": self.last_error, "last_ms": self.last_ms,
-                "max_latency_sec": self.cfg.get("live_ai_max_latency_sec", 12)}
+                "max_latency_sec": self.cfg.get("live_ai_max_latency_sec", 20)}
 
     def latest_for(self, code: str, limit: int = 12) -> dict:
         from . import live_journal

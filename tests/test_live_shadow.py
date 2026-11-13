@@ -44,14 +44,18 @@ def _response(data, usage=None):
 
 
 def _client(data, gate=None, calls=None):
+    counter = {"n": 0}
+
     class Chat:
         def create(self, **kwargs):
             if calls is not None:
                 calls.append(kwargs)
             if gate:
                 gate.wait(timeout=5)
-            return _response(data, SimpleNamespace(prompt_tokens=120, completion_tokens=70, total_tokens=190,
-                                                   prompt_cache_hit_tokens=80))
+            item = data[min(counter["n"], len(data) - 1)] if isinstance(data, list) else data
+            counter["n"] += 1
+            return _response(item, SimpleNamespace(prompt_tokens=120, completion_tokens=70, total_tokens=190,
+                                                  prompt_cache_hit_tokens=80))
     return lambda: SimpleNamespace(chat=SimpleNamespace(completions=Chat()))
 
 
@@ -129,7 +133,8 @@ def test_completed_result_is_stored_separately_and_never_pushes(tmp_path):
     shadow.close()
 
 
-def test_late_result_is_research_only_and_cannot_overwrite_memory(tmp_path):
+def test_newer_market_version_does_not_discard_latest_completed_result(tmp_path):
+    # 行情每3秒前进一次，模型约7-10秒；只要价格未漂移且未超预算，最新完成判断仍然有效。
     shadow, db = _shadow(tmp_path)
     _submit(shadow)
     for _, _, f in shadow.pending:
@@ -137,11 +142,30 @@ def test_late_result_is_research_only_and_cannot_overwrite_memory(tmp_path):
     quote = _quote(NOW + timedelta(seconds=3), 37.36)
     out = shadow.collect(NOW + timedelta(seconds=3), {"002555": "v2"}, {"002555": quote},
                          lambda q, now: True)
-    assert not out[0]["current"] and not out[0]["eligible"] and out[0]["superseded"]
-    assert "已有更新行情版本" in out[0]["invalid_reasons"]
-    assert shadow.memories["002555"]["phase"] == "开盘前/尚无判断"
+    assert out[0]["current"] and out[0]["eligible"] and not out[0]["superseded"]
+    assert shadow.memories["002555"]["phase"] == "脉冲高位"
     row = live_journal.judgements_on(db, "2026-11-12", "002555")[0]
-    assert not row["eligible"] and row["superseded"]
+    assert row["eligible"] and not row["superseded"]
+    shadow.close()
+
+
+def test_newer_completed_judgement_supersedes_older_and_keeps_memory_order(tmp_path):
+    calls = []
+    shadow, db = _shadow(tmp_path, calls=calls)
+    shadow.client_factory = _client([_raw("v1"), _raw("v2")], calls=calls)
+    _submit(shadow, "v1")
+    _submit(shadow, "v2", NOW + timedelta(seconds=3), 37.36)
+    for _, _, f in shadow.pending:
+        f.result(timeout=5)
+    out = shadow.collect(NOW + timedelta(seconds=3), {"002555": "v2"},
+                         {"002555": _quote(NOW + timedelta(seconds=3), 37.36)},
+                         lambda q, now: True)
+    assert not out[0]["current"] and out[0]["superseded"]
+    assert "已有更新的AI判断" in out[0]["invalid_reasons"]
+    assert out[1]["current"] and out[1]["eligible"] and not out[1]["superseded"]
+    rows = live_journal.judgements_on(db, "2026-11-12", "002555")
+    assert len(rows) == 2 and rows[0]["current"] == 1 and rows[1]["current"] == 0
+    assert shadow.memories["002555"]["last_version"] == "v2"
     shadow.close()
 
 
