@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import json
 import threading
+
+import pytest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -99,19 +101,137 @@ def test_verdict_is_not_a_rule_referee_and_bad_direction_fails_closed():
 def test_every_new_market_version_is_queued_and_duplicates_do_not_cost_tokens(tmp_path):
     gate = threading.Event()
     calls = []
-    shadow, _ = _shadow(tmp_path, gate=gate, calls=calls)
-    _submit(shadow, "v1")
+    shadow, _ = _shadow(tmp_path, data=[_raw("v1"), _raw("v3")], gate=gate, calls=calls)
+    assert _submit(shadow, "v1")
     assert not _submit(shadow, "v1")
-    _submit(shadow, "v2", NOW + timedelta(seconds=3), 37.36)
-    assert len(shadow.pending) == 2
-    assert shadow.pending_counts()["002555"] == 2
+    # 单票严格单飞：v1 在途期间，v2 与 v3 不得再开并发，仅覆盖 waiting 最新快照（v3）。
+    assert _submit(shadow, "v2", NOW + timedelta(seconds=3), 37.36)
+    assert _submit(shadow, "v3", NOW + timedelta(seconds=6), 37.37)
+    assert len(shadow.pending) == 1
+    assert shadow.pending_counts()["002555"] == 1
+    assert shadow.waiting_counts()["002555"] == 1
+
     gate.set()
-    for _, _, f in shadow.pending:
-        f.result(timeout=5)
+    shadow.pending[0][2].result(timeout=5)
+    # 回收 v1：先更新 memory 与 hypothesis_log，再接力派发 waiting 中的 v3。
+    out1 = shadow.collect(NOW + timedelta(seconds=6), {"002555": "v3"},
+                          {"002555": _quote(NOW + timedelta(seconds=6), 37.37)},
+                          lambda q, now: True)
+    assert len(out1) == 1 and out1[0]["event"]["sequence"] == 1
+    assert len(shadow.pending) == 1 and shadow.waiting_counts()["002555"] == 0
+    shadow.pending[0][2].result(timeout=5)
+    out2 = shadow.collect(NOW + timedelta(seconds=7), {"002555": "v3"},
+                          {"002555": _quote(NOW + timedelta(seconds=6), 37.37)},
+                          lambda q, now: True)
     assert len(calls) == 2
-    # 第二次携带第一次有序假设所需的sequence，不靠上一网络请求先返回。
     second = json.loads(calls[1]["messages"][1]["content"])
-    assert second["event"]["sequence"] == 2 and second["event"]["hypothesis_log"] == []
+    assert second["event"]["market_version"] == "v3"
+    assert second["event"]["sequence"] == 2
+    assert second["memory"]["phase"] == "脉冲高位"
+    assert len(second["event"]["hypothesis_log"]) == 1
+    assert out2[0]["current"] and out2[0]["market_version"] == "v3"
+    shadow.close()
+
+
+def test_trim_event_keeps_latest_evidence_and_drops_bulk():
+    event = {
+        "market_version": "v1", "observed_at": "2026-11-12 11:12:02",
+        "profile": {"stock_code": "002555", "stock_name": "三七互娱",
+                    "anchors": {"leader_code": "002558"}},
+        "quote": {"最新价": 37.35, "涨跌幅": 1.41,
+                  "五档": {"买": [[37.34, 10], [37.33, 11], [37.32, 12], [37.31, 13]],
+                           "卖": [[37.36, 10], [37.37, 11], [37.38, 12], [37.39, 13]]}},
+        "anchors": {"stock": {"dev": 0.01612345, "rsi": 87.0}},
+        "recent_bars": [{"datetime": f"2026-11-12 10:{i:02d}:00", "close": float(i), "volume": 100 + i}
+                        for i in range(45)],
+        "news": [["n1", "标题1"], ["n2", "标题2"], ["n3", "标题3"], ["n4", "标题4"]],
+        "sequence": 9,
+        "hypothesis_log": [{"sequence": i, "action": "WATCH", "extra": "drop"} for i in range(10)],
+    }
+    memory = {"phase": "p", "key_levels": [37.35], "active_thesis": "a",
+              "last_judgement": "l", "date": "drop"}
+    out = live_brain._trim_event(event, memory, 10)
+    assert out["event"]["bars_schema"] == live_brain.BARS_SCHEMA
+    assert len(out["event"]["recent_bars"]) == 10
+    first_bar = out["event"]["recent_bars"][0].split("|")
+    assert first_bar[0] == "10:35" and float(first_bar[1]) == 35.0
+    assert len(out["event"]["book"]["买"]) == 3
+    assert out["event"]["book"]["bid_ratio"] == 0.5
+    assert len(out["event"]["news"]) == 3
+    assert len(out["event"]["hypothesis_log"]) == 4
+    assert "extra" not in out["event"]["hypothesis_log"][0]
+    assert out["memory"] == {"phase": "p", "key_levels": [37.35], "active_thesis": "a",
+                             "last_judgement": "l"}
+
+
+def test_trim_event_losslessly_preserves_all_decision_fields():
+    event = {
+        "market_version": "v_lossless", "observed_at": "2026-11-13 10:11:02",
+        "sequence": 7,
+        "profile": {"stock_code": "600111", "stock_name": "北方稀土",
+                    "anchors": {"leader_code": "600392", "sector_etf": "sh516150"}},
+        "quote": {"最新价": 36.62, "昨收": 36.62, "今开": 36.4, "涨跌幅": 0.0,
+                  "最高": 36.75, "最低": 36.2, "成交量_手": 12345, "成交额_万": 4520.5,
+                  "五档": {"买": [[36.61, 300], [36.60, 200], [36.59, 100]],
+                           "卖": [[36.62, 100], [36.63, 100], [36.64, 100]]}},
+        "anchor_quotes": {"leader": {"最新价": 22.15, "涨跌幅": 1.25}},
+        "anchors": {"stock": {"dev": 0.0063, "rsi": 74.2}, "leader": {"pullback": -0.0085}, "etf": {"speed5": -0.0007}},
+        "recent_bars": [{
+            "datetime": "2026-11-13 10:11:00", "close": 36.62, "high": 36.68, "low": 36.60,
+            "volume": 5000, "vwap": 36.391, "dev": 0.0063, "chg": 0.0, "rsi": 74.2,
+            "speed3": 0.0012, "speed5": 0.0025, "vol_ratio3": 1.85, "pullback": -0.0035,
+        }],
+        "news": [["2026-11-13 09:50", "稀土价格稳中偏强"]],
+        "hypothesis_log": [{"sequence": 6, "asked_at": "2026-11-13 10:10:02", "action": "WATCH",
+                            "direction": "SELL_T", "regime": "冲高等待回落", "invalidation": "放量突破36.75",
+                            "invalidation_triggered": False, "current": True}],
+    }
+    mem = {"phase": "脉冲高位", "key_levels": [36.75, 36.39], "active_thesis": "等确认", "last_judgement": "观察"}
+    trimmed = live_brain._trim_event(event, mem, 10)["event"]
+    cols = trimmed["bars_schema"].split("|")
+    vals = trimmed["recent_bars"][0].split("|")
+    parsed = dict(zip(cols, vals))
+    assert parsed["t"] == "10:11" and float(parsed["c"]) == 36.62
+    assert float(parsed["vwap"]) == 36.391 and float(parsed["dev%"]) == 0.63
+    assert float(parsed["pb%"]) == -0.35 and float(parsed["rsi"]) == 74.2
+    assert float(parsed["s3%"]) == 0.12 and float(parsed["s5%"]) == 0.25 and float(parsed["vr3"]) == 1.85
+    assert trimmed["quote"]["成交量_手"] == 12345 and trimmed["book"]["bid_ratio"] == pytest.approx(600 / 900, abs=0.01)
+    assert trimmed["anchor_quotes"]["leader"]["最新价"] == 22.15
+    assert trimmed["anchors"]["etf"]["speed5"] == -0.0007
+    assert trimmed["hypothesis_log"][0]["inv"] == "放量突破36.75" and trimmed["news"][0][1] == "稀土价格稳中偏强"
+
+
+def test_trim_mode_sends_compressed_event_but_full_protocol(tmp_path):
+    cfg = _cfg()
+    cfg["live_ai_prompt_mode"] = "trim"
+    cfg["live_ai_trim_bars"] = 8
+    calls = []
+    db = journal.conn(tmp_path / "trim.db")
+    shadow = live_brain.LiveShadow(cfg, db, client_factory=_client(_raw(), calls=calls),
+                                   news_provider=lambda: {"002555": []})
+    shadow.reset_day("2026-11-12")
+    frame = pd.concat([_frame(NOW + timedelta(minutes=i), 37.0 + i / 100) for i in range(20)],
+                      ignore_index=True)
+    frames = {role: frame for role in ("stock", "leader", "etf", "index")}
+    event = live_brain.build_event(NOW, "v1", cfg["profiles"][0], _quote(), frames, 45)
+    event["_now"] = NOW
+    assert shadow.submit("002555", "v1", event)
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    sent = json.loads(calls[0]["messages"][1]["content"])
+    assert "memory" in sent and "event" in sent
+    assert len(sent["event"]["recent_bars"]) == 8
+    assert sent["event"]["market_version"] == "v1"
+    assert "hypothesis_log" in sent["event"]
+    assert calls[0]["messages"][0]["content"] == live_brain.SYSTEM_PROMPT
+    shadow.close()
+
+
+def test_payload_reports_model_and_prompt_mode(tmp_path):
+    shadow, _ = _shadow(tmp_path)
+    payload = shadow.payload()
+    assert payload["prompt_mode"] == "full"
+    assert payload["model"] == shadow.cfg["live_ai_model"]
     shadow.close()
 
 
@@ -150,22 +270,44 @@ def test_newer_market_version_does_not_discard_latest_completed_result(tmp_path)
 
 
 def test_newer_completed_judgement_supersedes_older_and_keeps_memory_order(tmp_path):
-    calls = []
-    shadow, db = _shadow(tmp_path, calls=calls)
-    shadow.client_factory = _client([_raw("v1"), _raw("v2")], calls=calls)
-    _submit(shadow, "v1")
-    _submit(shadow, "v2", NOW + timedelta(seconds=3), 37.36)
-    for _, _, f in shadow.pending:
-        f.result(timeout=5)
-    out = shadow.collect(NOW + timedelta(seconds=3), {"002555": "v2"},
-                         {"002555": _quote(NOW + timedelta(seconds=3), 37.36)},
-                         lambda q, now: True)
-    assert not out[0]["current"] and out[0]["superseded"]
-    assert "已有更新的AI判断" in out[0]["invalid_reasons"]
-    assert out[1]["current"] and out[1]["eligible"] and not out[1]["superseded"]
-    rows = live_journal.judgements_on(db, "2026-11-12", "002555")
-    assert len(rows) == 2 and rows[0]["current"] == 1 and rows[1]["current"] == 0
+    from concurrent.futures import Future
+
+    shadow, db = _shadow(tmp_path)
+    # 构造并发完成与跨批乱序场景：seq=2 先收割，迟到的 seq=1 必须被全局单调序列拦截（D-005）。
+    f2, f1 = Future(), Future()
+    ev1 = live_brain.build_event(NOW, "v1", _cfg()["profiles"][0], _quote(), {"stock": _frame()}, 45)
+    ev1["sequence"] = 1
+    ev2 = live_brain.build_event(NOW + timedelta(seconds=3), "v2", _cfg()["profiles"][0],
+                                 _quote(NOW + timedelta(seconds=3), 37.36), {"stock": _frame()}, 45)
+    ev2["sequence"] = 2
+    v2 = _raw("v2")
+    v2["memory_update"]["phase"] = "新阶段v2"
+    v1 = _raw("v1")
+    v1["memory_update"]["phase"] = "旧阶段v1"
+    f2.set_result({"code": "002555", "market_version": "v2", "asked_at": ev2["observed_at"],
+                   "event": ev2, "memory": {}, "messages": [], "raw": json.dumps(v2),
+                   "error": "", "tokens": {}, "verdict": v2, "elapsed_ms": 500})
+    f1.set_result({"code": "002555", "market_version": "v1", "asked_at": ev1["observed_at"],
+                   "event": ev1, "memory": {}, "messages": [], "raw": json.dumps(v1),
+                   "error": "", "tokens": {}, "verdict": v1, "elapsed_ms": 900})
+
+    shadow.pending = [("002555", "v2", f2)]
+    out2 = shadow.collect(NOW + timedelta(seconds=4), {"002555": "v2"},
+                          {"002555": _quote(NOW + timedelta(seconds=3), 37.36)}, lambda q, now: True)
+    assert out2[0]["current"] and out2[0]["eligible"] and not out2[0]["superseded"]
     assert shadow.memories["002555"]["last_version"] == "v2"
+
+    # 迟到结果 seq=1 另一批到达：绝不可覆盖 current / memory / latest！
+    shadow.pending = [("002555", "v1", f1)]
+    out1 = shadow.collect(NOW + timedelta(seconds=5), {"002555": "v2"},
+                          {"002555": _quote(NOW + timedelta(seconds=3), 37.36)}, lambda q, now: True)
+    assert not out1[0]["current"] and out1[0]["superseded"] and not out1[0]["eligible"]
+    assert "已有更新的AI判断" in out1[0]["invalid_reasons"]
+    assert shadow.memories["002555"]["last_version"] == "v2"
+    assert shadow.memories["002555"]["phase"] == "新阶段v2"
+    assert shadow.latest["002555"]["market_version"] == "v2"
+    rows = live_journal.judgements_on(db, "2026-11-12", "002555")
+    assert len(rows) == 2 and rows[0]["current"] == 0 and rows[1]["current"] == 1
     shadow.close()
 
 
@@ -318,3 +460,252 @@ def test_forward_grading_uses_only_future_data(tmp_path):
         history.load_store = original
     row = live_journal.judgements_on(db, "2026-11-12")[0]
     assert row["fwd_5m_favorable_pct"] > 0 and row["fwd_30m_favorable_pct"] > 0
+    # SELL_T 在收盘上涨时，真实到期收盘收益应诚实为负，不再拿最低点的 MFE 伪装正收益（D-005）
+    assert row["fwd_5m_pct"] < 0 and row["fwd_30m_pct"] < 0
+
+
+def test_pass_none_direction_is_never_scored_by_grade_forwards(tmp_path):
+    from quant_orchestrator.watch import replay, history
+    db = journal.conn(tmp_path / "pass.db")
+    pass_v = _raw(action="PASS", direction="NONE")
+    live_journal.add_judgement(db, {
+        "code": "002555", "market_version": "vp", "asked_at": "2026-11-12 11:12:00",
+        "returned_at": "2026-11-12 11:12:01", "event": {"profile": {"stock_name": "三七互娱"}},
+        "verdict": pass_v, "asked_price": 10.0, "current_price": 10.0,
+        "current": True, "eligible": False, "invalid_reasons": [],
+    })
+    day = pd.DataFrame({"datetime": pd.date_range("2026-11-12 11:12", periods=32, freq="min"),
+                        "close": [10 + i * 0.01 for i in range(32)],
+                        "high": [10 + i * 0.01 for i in range(32)],
+                        "low": [10 - i * 0.01 for i in range(32)]})
+    orig = history.load_store
+    history.load_store = lambda code: day
+    try:
+        res = replay.grade_forwards(db, date="2026-11-12")
+    finally:
+        history.load_store = orig
+    assert res["updated"] == 0
+    row = live_journal.judgements_on(db, "2026-11-12")[0]
+    assert row["fwd_5m_pct"] is None and row["fwd_15m_pct"] is None and row["fwd_30m_pct"] is None
+
+
+def test_fingerprint_strips_5level_flicker_and_3sec_clock_drift():
+    frames = {"stock": _frame()}
+    q_base = _quote()
+    # 同分钟仅秒级轮询 + 二三档挂单零散加减手数：不应生成伪新版本（D-012）
+    q_flicker = copy.deepcopy(q_base)
+    q_flicker["时间"] = NOW.strftime("%Y%m%d%H%M") + "05"
+    q_flicker["五档"]["买"] = [[37.35, 10], [37.34, 888], [37.33, 999]]
+    q_flicker["五档"]["卖"] = [[37.36, 5], [37.37, 200], [37.38, 300]]
+    v1 = live_brain.market_fingerprint("002555", q_base, frames)
+    v2 = live_brain.market_fingerprint("002555", q_flicker, frames)
+    assert v1 == v2
+
+    # 真实价格变动 / 买一卖一失衡反转 / 下一分钟到达 -> 立刻生成新版本
+    q_flip = copy.deepcopy(q_base)
+    q_flip["最新价"] = 37.36
+    assert live_brain.market_fingerprint("002555", q_flip, frames) != v1
+
+    q_book_flip = copy.deepcopy(q_base)
+    q_book_flip["五档"]["卖"] = [[37.36, 500], [37.37, 100], [37.38, 100]]
+    assert live_brain.market_fingerprint("002555", q_book_flip, frames) != v1
+
+
+def test_circuit_breaker_backoff_on_429_3x_non_json_and_manual_reset(tmp_path):
+    from concurrent.futures import Future
+    shadow, _ = _shadow(tmp_path)
+
+    # 1. 429 立即进入 30s 退避冷却，阻止连环撞库（D-006）
+    f429 = Future()
+    ev = live_brain.build_event(NOW, "v1", _cfg()["profiles"][0], _quote(), {"stock": _frame()}, 45)
+    ev["sequence"] = 1
+    f429.set_result({"code": "002555", "market_version": "v1", "asked_at": ev["observed_at"],
+                     "event": ev, "memory": {}, "messages": [], "raw": "",
+                     "error": "RateLimitError: Error code: 429",
+                     "tokens": {}, "verdict": live_brain.LiveVerdict(market_version="v1", note="429").to_dict(),
+                     "elapsed_ms": 100})
+    shadow.pending = [("002555", "v1", f429)]
+    shadow.collect(NOW, {"002555": "v1"}, {"002555": _quote()}, lambda q, now: True)
+    st = shadow.breaker_status(NOW + timedelta(seconds=5))
+    assert st["tripped"] is True and 20 <= st["remaining_sec"] <= 30
+    assert not _submit(shadow, "v2", NOW + timedelta(seconds=5), 37.36)
+
+    # 手动解除后立即恢复
+    shadow.reset_breaker()
+    assert not shadow.breaker_status(NOW + timedelta(seconds=6))["tripped"]
+
+    # 2. 连续 3 次非 JSON 输出同样触发退避熔断
+    for i in range(1, 4):
+        f_bad = Future()
+        e_i = {**ev, "sequence": i + 1}
+        v_bad = live_brain.parse_verdict("not json", f"vb{i}")
+        f_bad.set_result({"code": "002555", "market_version": f"vb{i}", "asked_at": ev["observed_at"],
+                          "event": e_i, "memory": {}, "messages": [], "raw": "not json",
+                          "error": "", "tokens": {}, "verdict": v_bad.to_dict(), "elapsed_ms": 200})
+        shadow.pending = [("002555", f"vb{i}", f_bad)]
+        shadow.collect(NOW + timedelta(seconds=10 + i), {"002555": f"vb{i}"}, {"002555": _quote()}, lambda q, now: True)
+    assert shadow.breaker_status(NOW + timedelta(seconds=15))["tripped"] is True
+    shadow.close()
+
+
+def test_reset_day_recovers_max_sequence_beyond_60_and_dynamic_news_and_feed_lock(tmp_path, monkeypatch):
+    from quant_orchestrator.watch import feed
+    import pytest as _pt  # ensure pytest import exists
+
+    db = journal.conn(tmp_path / "seq.db")
+    for s in range(1, 76):
+        live_journal.add_judgement(db, {
+            "code": "002555", "market_version": f"v{s}", "asked_at": "2026-11-12 10:00:00",
+            "returned_at": "2026-11-12 10:00:01", "event": {"profile": {"stock_name": "三七互娱"}, "sequence": s},
+            "verdict": _raw(), "asked_price": 10.0, "current_price": 10.0,
+            "current": s == 75, "eligible": False, "invalid_reasons": [],
+        })
+
+    seen_news_codes = []
+    monkeypatch.setattr(feed, "news", lambda c, hours=24, limit=5: seen_news_codes.append(c) or [(NOW, f"news-{c}")])
+    cfg = _cfg()
+    shadow = live_brain.LiveShadow(cfg, db)
+    shadow.reset_day("2026-11-12")
+    assert shadow.sequence["002555"] == 75
+
+    # 动态追加 600111 后，_refresh_news 不得停留在初始化时的旧代码闭包（D-009）
+    p2 = copy.deepcopy(settings.DEFAULT["profiles"][1])
+    cfg["profiles"].append(p2)
+    shadow._refresh_news(NOW)
+    if shadow._news_future:
+        shadow._news_future.result(timeout=5)
+    shadow._refresh_news(NOW + timedelta(seconds=1))
+    assert "600111" in seen_news_codes
+    shadow.close()
+
+
+def test_feed_news_does_not_cache_failures(monkeypatch):
+    from quant_orchestrator.watch import feed
+    with feed._news_lock:
+        feed._news_cache.clear()
+    calls = {"n": 0}
+
+    class FakeAk:
+        @staticmethod
+        def stock_news_em(symbol):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return pd.DataFrame({"发布时间": [datetime.now().strftime("%Y-%m-%d %H:%M:%S")], "新闻标题": ["利好消息"]})
+
+    import sys
+    monkeypatch.setitem(sys.modules, "akshare", FakeAk)
+    assert feed.news("999999", ttl=900) == []
+    # 失败后第二次立刻重试不应被 900s 假缓存拦死（D-009）
+    res = feed.news("999999", ttl=900)
+    assert len(res) == 1 and res[0][1] == "利好消息"
+
+
+def test_live_shadow_records_model_and_token_dashboard(tmp_path):
+    cfg = _cfg()
+    cfg["model"] = "marvis/gpt-4o"
+    cfg["live_ai_model"] = "marvis/gpt-4o"
+    db = journal.conn(tmp_path / "tok.db")
+    shadow = live_brain.LiveShadow(cfg, db, client_factory=_client(_raw()), news_provider=lambda: {"002555": []})
+    shadow.reset_day("2026-11-12")
+    assert _submit(shadow, "v1", NOW) is True
+    shadow.pool.shutdown(wait=True)
+    recs = shadow.collect(NOW + timedelta(seconds=1), {"002555": "v1"}, {"002555": _quote()}, lambda q, n: True)
+    assert len(recs) == 1
+    assert recs[0]["model"] == "marvis/gpt-4o"
+
+    # 再补一条 429 限流错误记录验证 token_dashboard 的模型分组与 quota_errors 统计
+    live_journal.add_judgement(db, {
+        "code": "002555", "market_version": "v2", "asked_at": "2026-11-12 11:13:00",
+        "returned_at": "2026-11-12 11:13:01", "model": "codex/gpt-5.3-codex",
+        "event": {"profile": {"stock_name": "三七互娱"}, "sequence": 2},
+        "verdict": _raw(), "asked_price": 37.35, "current_price": 37.35,
+        "error": "RateLimitError: 429 too many requests", "tokens": {"prompt_tokens": 50, "completion_tokens": 0, "total_tokens": 50},
+        "ai_ms": 120, "current": False, "eligible": False, "invalid_reasons": ["AI调用失败"],
+    })
+    dash = live_journal.token_dashboard(db, "2026-11-12", days=7)
+    assert dash["today_live"]["calls"] == 2
+    assert dash["today_live"]["errors"] == 1
+    assert dash["today_live"]["quota_errors"] == 1
+    assert dash["today_live"]["total_tokens"] == 240
+    assert dash["today_live"]["cache_hit_tokens"] == 80
+    by_m = {r["model"]: r for r in dash["by_model"]}
+    assert by_m["marvis/gpt-4o"]["calls"] == 1 and by_m["marvis/gpt-4o"]["total_tokens"] == 190
+    assert by_m["codex/gpt-5.3-codex"]["quota_errors"] == 1
+    shadow.close()
+
+
+def test_live_shadow_auto_failover_on_429_and_stale_worker_guard(tmp_path):
+    cfg = _cfg()
+    cfg["ai_base_url"] = "http://127.0.0.1:3425/v1"
+    cfg["model"] = "marvis/gpt-4o"
+    cfg["live_ai_model"] = "marvis/gpt-4o"
+    cfg["ai_fallback_enabled"] = True
+    cfg["ai_fallback_base_url"] = "http://127.0.0.1:3425/v1"
+    cfg["ai_fallback_model"] = "codex/gpt-5.3-codex"
+
+    db = journal.conn(tmp_path / "failover.db")
+    events = []
+    shadow = live_brain.LiveShadow(
+        cfg, db,
+        client_factory=_client(_raw()),
+        on_failover=lambda info: events.append(info),
+    )
+    shadow.reset_day("2026-11-12")
+
+    # 1) 旧并发请求先入队并拿到旧模型快照，但稍后在新模型切好之后才以 429 完成 -> 不应污染新模型熔断器
+    # 2) 当下模型 marvis/gpt-4o 遇到 429 -> 自动切换到 codex/gpt-5.3-codex 且不触发退避熔断
+    with shadow._lock:
+        info = shadow._update_breaker_locked(
+            NOW,
+            {"model": "marvis/gpt-4o", "base_url": "http://127.0.0.1:3425/v1", "error": "Error code: 429"},
+            {"action": "PASS", "note": "Error code: 429"},
+        )
+    assert info is not None
+    assert info["from_live_model"] == "marvis/gpt-4o"
+    assert info["to_model"] == "codex/gpt-5.3-codex"
+    assert cfg["live_ai_model"] == "codex/gpt-5.3-codex"
+    assert cfg["model"] == "codex/gpt-5.3-codex"
+    assert shadow._cooldown_until is None
+
+    # 滞后旧请求（仍标注 marvis/gpt-4o）报错返回，必须被 stale guard 忽略，不得把 codex 熔断
+    with shadow._lock:
+        stale_info = shadow._update_breaker_locked(
+            NOW + timedelta(seconds=1),
+            {"model": "marvis/gpt-4o", "base_url": "http://127.0.0.1:3425/v1", "error": "Error code: 429"},
+            {"action": "PASS", "note": "Error code: 429"},
+        )
+        assert stale_info is None
+        assert shadow._cooldown_until is None
+        assert shadow._consecutive_failures == 0
+
+        # 3) 已在备用模型 codex/gpt-5.3-codex 上又遇 429 -> 不会死循环，按 D-006 正常熔断退避
+        again_info = shadow._update_breaker_locked(
+            NOW + timedelta(seconds=2),
+            {"model": "codex/gpt-5.3-codex", "base_url": "http://127.0.0.1:3425/v1", "error": "Error code: 429"},
+            {"action": "PASS", "note": "Error code: 429"},
+        )
+        assert again_info is None
+        assert shadow._cooldown_until is not None
+        assert "退避暂停" in shadow._cooldown_reason
+
+    # 通过 collect() 真实异步路径验证 on_failover 在释放 _lock 后被调用
+    shadow2 = live_brain.LiveShadow(
+        {**_cfg(), "ai_base_url": "http://127.0.0.1:3425/v1", "model": "marvis/gpt-4o", "live_ai_model": "marvis/gpt-4o",
+         "ai_fallback_enabled": True, "ai_fallback_base_url": "http://127.0.0.1:3425/v1", "ai_fallback_model": "codex/gpt-5.3-codex"},
+        db,
+        client_factory=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Error code: 429 quota")),
+        news_provider=lambda: {"002555": []},
+        on_failover=lambda fo: events.append(fo),
+    )
+    shadow2.reset_day("2026-11-12")
+    assert _submit(shadow2, "v2", NOW + timedelta(seconds=5)) is True
+    shadow2.pool.shutdown(wait=True)
+    recs2 = shadow2.collect(NOW + timedelta(seconds=6), {"002555": "v2"}, {"002555": _quote()}, lambda q, n: True)
+    assert len(recs2) == 1
+    assert len(events) == 1 and events[0]["to_model"] == "codex/gpt-5.3-codex"
+    assert shadow2.cfg["live_ai_model"] == "codex/gpt-5.3-codex"
+    assert shadow2.breaker_status(NOW + timedelta(seconds=6))["tripped"] is False
+    shadow.close()
+    shadow2.close()
+

@@ -25,6 +25,14 @@ def notional(cfg: dict, price: float | None = None, shares: int | None = None) -
     return value if value > 0 else DEFAULT_NOTIONAL
 
 
-def round_trip_pct(cfg: dict, price: float | None = None, shares: int | None = None) -> float:
-    """一次完整做T的往返成本比例（含双边滑点）。"""
-    return fees.round_trip_pct(notional(cfg, price, shares))
+def round_trip_pct(
+    cfg: dict,
+    price: float | None = None,
+    shares: int | None = None,
+    slippage: float | None = None,
+) -> float:
+    """一次完整做T的往返成本比例；slippage=None 时沿用 fees.SLIPPAGE，限价单可传 0.0。"""
+    amt = notional(cfg, price, shares)
+    if slippage is None:
+        return fees.round_trip_pct(amt)
+    return fees.round_trip_pct(amt, slippage=float(slippage))

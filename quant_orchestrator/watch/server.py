@@ -1,24 +1,26 @@
 """网页驾驶舱后端：FastAPI + SSE（每 3 秒推一次完整状态），盯盘引擎在后台线程里跑。
 
     py -3.12 -m quant_orchestrator.watch serve            # 打开 http://127.0.0.1:8765
-    py -3.12 -m quant_orchestrator.watch serve --lan      # 允许同一局域网的手机访问（注意：没有登录保护）
+    py -3.12 -m quant_orchestrator.watch serve --lan      # 局域网访问（配合 --token 启用口令保护，本机 127.0.0.1 免密）
 """
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import math
+import os
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import journal, notify, settings
+from . import journal, live_journal, live_report, llm, notify, settings
 from .engine import Engine
 
 STATIC = Path(__file__).parent / "static"
@@ -42,8 +44,27 @@ def clean(x):
     return x
 
 
-def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = True) -> FastAPI:
-    engine = engine or Engine(cfg)
+def _lan_login_html(bad_token: bool = False) -> str:
+    err = '<p style="color:#ff6b6b;margin:8px 0">口令错误，请重试</p>' if bad_token else ""
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AI 做T驾驶舱 - 局域网验证</title></head>
+<body style="background:#0f1419;color:#e6edf3;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box">
+<form method="get" action="/" style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:22px;width:min(320px,100%);box-sizing:border-box">
+<h3 style="margin:0 0 12px">局域网访问口令</h3>
+<p style="font-size:13px;color:#8b949e;margin:0 0 12px">本机 127.0.0.1 默认免密；局域网设备请输入启动口令。</p>
+{err}<input type="password" name="token" placeholder="输入访问口令" autofocus style="width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #30363d;background:#0d1117;color:#fff;font-size:16px;margin-bottom:12px">
+<button type="submit" style="width:100%;padding:10px;border:none;border-radius:6px;background:#2f81f7;color:#fff;cursor:pointer;font-weight:600">进入驾驶舱</button>
+</form></body></html>"""
+
+
+def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = True,
+               watch_config: bool = False, lan_token: str | None = None,
+               config_path: Path | None = None) -> FastAPI:
+    engine = engine or Engine(cfg, allow_preview_minutes=start_engine)
+    if watch_config:
+        engine.enable_config_watch(config_path)
+    save_path = config_path or engine._watch_config_path or settings.CONFIG_PATH
     stop = threading.Event()
 
     @asynccontextmanager
@@ -59,12 +80,44 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
     app.state.engine = engine
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.middleware("http")
+    async def lan_auth_middleware(request: Request, call_next):
+        expected = (lan_token if lan_token is not None else (
+            os.getenv("WATCH_LAN_TOKEN") or str(engine.cfg.get("lan_access_token") or "")
+        )).strip()
+        if not expected or request.url.path.startswith("/static/") or request.url.path == "/favicon.ico":
+            return await call_next(request)
+        client_host = request.client.host if request.client else ""
+        # 本地回环（127.0.0.1 / ::1）默认免密便捷访问，仅非本机来源校验口令（D-008）
+        if client_host in ("127.0.0.1", "::1"):
+            return await call_next(request)
+        auth_hdr = request.headers.get("authorization", "")
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        q_tok = request.query_params.get("token", "")
+        supplied = (bearer or request.headers.get("x-watch-token") or q_tok or request.cookies.get("watch_token") or "").strip()
+        if supplied and hmac.compare_digest(supplied, expected):
+            if q_tok and request.method == "GET" and not request.url.path.startswith("/api/"):
+                resp = RedirectResponse(url="/", status_code=302)
+                resp.set_cookie("watch_token", expected, httponly=True, samesite="lax")
+                return resp
+            resp = await call_next(request)
+            if not request.cookies.get("watch_token"):
+                resp.set_cookie("watch_token", expected, httponly=True, samesite="lax")
+            return resp
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"error": "未授权：请提供有效的局域网访问口令"}, status_code=401)
+        return HTMLResponse(_lan_login_html(bad_token=bool(supplied)), status_code=401)
+
     def state() -> dict:
         return clean(engine.payload())
 
     @app.get("/")
     def index():
         return FileResponse(STATIC / "index.html")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return FileResponse(STATIC / "favicon.ico")
 
     @app.get("/api/state")
     def get_state():
@@ -97,12 +150,94 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
     async def ask(body: dict = Body(...)):
         return {"result": await run_in_threadpool(engine.ask_now, str(body["code"]))}
 
+    @app.post("/api/live/reset_breaker")
+    def reset_live_breaker():
+        engine.live_shadow.reset_breaker()
+        return {"result": "ok", "breaker": engine.live_shadow.breaker_status()}
+
     @app.post("/api/push/config")
     def push_config(body: dict = Body(...)):
         keys = ("feishu_webhook", "wecom_webhook", "serverchan_key",
                 "email_user", "email_auth_code", "email_to", "email_smtp_host", "email_smtp_port")
-        settings.save_push(cfg, {k: str(body.get(k, "")).strip() for k in keys if k in body})
-        return {"result": "ok", "channels": [notify.NAMES[k] for k in notify.targets(cfg)]}
+        settings.save_push(engine.cfg, {k: str(body.get(k, "")).strip() for k in keys if k in body}, path=save_path)
+        return {"result": "ok", "channels": [notify.NAMES[k] for k in notify.targets(engine.cfg)]}
+
+    @app.get("/api/llm/overview")
+    async def llm_overview(base_url: str | None = None, api_key_env: str | None = None,
+                           period: str = "today", fallback_base_url: str | None = None,
+                           fallback_api_key_env: str | None = None):
+        """读取模型厂商/模型列表、本机 Magpie 额度与 Token 看板、环境密钥配置状态及驾驶舱自身消耗。"""
+        def _collect() -> dict:
+            cur_ai = llm.public_ai_state(engine.cfg)
+            t_base = (base_url or cur_ai["ai_base_url"]).strip().rstrip("/")
+            t_env = (api_key_env or cur_ai["ai_api_key_env"]).strip()
+            models_info = llm.probe_models(t_base, t_env)
+
+            fb_base = (fallback_base_url if fallback_base_url is not None else cur_ai["ai_fallback_base_url"]).strip().rstrip("/")
+            fb_env = (fallback_api_key_env if fallback_api_key_env is not None else cur_ai["ai_fallback_api_key_env"]).strip()
+            if fb_base and fb_base != t_base:
+                fb_models = llm.probe_models(fb_base, fb_env or t_env)
+            else:
+                fb_models = None
+
+            magpie_base = t_base if llm.preset_for_url(t_base) == "magpie" else llm.MAGPIE_BASE_URL
+            magpie = llm.probe_magpie_telemetry(magpie_base, period=period, timeout=1.2)
+            ref_date = engine.date or datetime.now().strftime("%Y-%m-%d")
+            cockpit_tokens = live_journal.token_dashboard(engine.db, ref_date, days=7)
+            env_keys = llm.detect_env_keys([
+                cur_ai["ai_api_key_env"], cur_ai["ai_fallback_api_key_env"], t_env, fb_env,
+            ])
+            return clean({
+                "presets": llm.PROVIDER_PRESETS,
+                "ai_cfg": cur_ai,
+                "ai_health": {
+                    "available": engine.ai_available,
+                    "last_error": engine.last_ai_error,
+                    "last_ms": engine.last_ai_ms,
+                    "calls": engine.ai_calls,
+                    "max_calls": int(engine.cfg.get("max_ai_calls_per_day", 20)),
+                },
+                "breaker": engine.live_shadow.breaker_status(engine._clock_override or datetime.now()),
+                "env_keys": env_keys,
+                "probe": models_info,
+                "fallback_probe": fb_models,
+                "magpie": magpie,
+                "cockpit_tokens": cockpit_tokens,
+            })
+
+        return JSONResponse(await run_in_threadpool(_collect))
+
+    @app.post("/api/llm/test")
+    async def llm_test(body: dict = Body(...)):
+        base_url = str(body.get("base_url") or engine.cfg.get("ai_base_url") or "")
+        api_key_env = str(body.get("api_key_env") or engine.cfg.get("ai_api_key_env") or "")
+        model = str(body.get("model") or engine.cfg.get("live_ai_model") or engine.cfg.get("model") or "")
+        res = await run_in_threadpool(llm.test_connection, base_url, api_key_env, model, 15.0)
+        return clean(res)
+
+    @app.post("/api/settings/ai")
+    def save_ai_settings(body: dict = Body(...)):
+        try:
+            reset_breaker = bool(body.get("reset_breaker", True))
+            out = engine.apply_ai_settings(body, reset_breaker=reset_breaker, save_path=save_path)
+            return clean({"result": "ok", **out})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.post("/api/settings/ai/restore_primary")
+    def restore_primary_ai():
+        last = engine.cfg.get("ai_failover_last")
+        if not isinstance(last, dict) or not (last.get("from_model") or last.get("from_live_model")):
+            return JSONResponse({"error": "当前没有可切回的历史主模型记录"}, status_code=400)
+        updates = {
+            "ai_base_url": last.get("from_base_url") or engine.cfg.get("ai_base_url"),
+            "ai_api_key_env": last.get("from_api_key_env") or engine.cfg.get("ai_api_key_env"),
+            "model": last.get("from_model") or engine.cfg.get("model"),
+            "live_ai_model": last.get("from_live_model") or last.get("from_model") or engine.cfg.get("live_ai_model"),
+            "ai_failover_last": None,
+        }
+        out = engine.apply_ai_settings(updates, reset_breaker=True, save_path=save_path)
+        return clean({"result": "ok", **out})
 
     @app.post("/api/push/test")
     def push_test(body: dict = Body(...)):
@@ -130,13 +265,61 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
     def report():
         return {"text": journal.report(engine.db)}
 
+    @app.get("/api/ai/history")
+    async def ai_history(date: str | None = None, code: str | None = None, mode: str = "auto",
+                         limit: int = 120, include_report: int = 1):
+        """按日期和标的分页回溯正式规则 AI 审核与实时影子 AI 判断记录。"""
+        def _query() -> dict:
+            n = max(1, min(int(limit), 300))
+            dates = journal.ai_history_dates(engine.db)
+            sel_date = (date or "").strip() or (dates[0] if dates else (engine.date or datetime.now().strftime("%Y-%m-%d")))
+            stock_code = (code or "").strip() or None
+            counts = live_journal.action_counts(engine.db, sel_date, stock_code)
+            by_code = live_journal.counts_by_code(engine.db, sel_date)
+            if mode == "candidate":
+                resolved, actions = "candidate", ["CANDIDATE"]
+            elif mode == "all":
+                resolved, actions = "all", None
+            elif mode == "key":
+                resolved, actions = "key", ["CANDIDATE", "WATCH"]
+            else:
+                if counts.get("key_actions", 0) > 0:
+                    resolved, actions = "key", ["CANDIDATE", "WATCH"]
+                else:
+                    resolved, actions = "all", None
+            shadow = live_journal.judgements_filtered(engine.db, sel_date, stock_code, actions=actions, limit=n)
+            formal = journal.signals_history(engine.db, sel_date, stock_code, limit=n)
+            shadow_rep = live_report.text(engine.db, date=sel_date, cfg=cfg) if include_report else ""
+            return clean({
+                "dates": dates,
+                "selected_date": sel_date,
+                "code": stock_code or "",
+                "resolved_mode": resolved,
+                "counts": counts,
+                "by_code": by_code,
+                "formal": formal,
+                "shadow": shadow,
+                "shadow_report": shadow_rep,
+                "profiles": [{"code": p["stock_code"], "name": p["stock_name"]} for p in cfg.get("profiles", [])],
+            })
+
+        return JSONResponse(await run_in_threadpool(_query))
+
     return app
 
 
-def serve(cfg: dict, lan: bool = False, port: int | None = None) -> None:
+def serve(cfg: dict, lan: bool = False, port: int | None = None, lan_token: str | None = None) -> None:
     import uvicorn
 
     host = "0.0.0.0" if lan else "127.0.0.1"
     port = port or cfg["server_port"]
-    print(f"AI 做T驾驶舱：http://127.0.0.1:{port}" + ("（局域网可访问，无登录保护）" if lan else ""), flush=True)
-    uvicorn.run(create_app(cfg), host=host, port=port, log_level="warning")
+    effective_token = (lan_token if lan_token is not None else (
+        os.getenv("WATCH_LAN_TOKEN") or str(cfg.get("lan_access_token") or "")
+    )).strip()
+    if lan:
+        note = ("（局域网访问已启用口令保护，本机 127.0.0.1 免密）" if effective_token
+                else "（局域网开放访问且未设口令，建议加 --token 保护；本机 127.0.0.1 默认免密）")
+    else:
+        note = ""
+    print(f"AI 做T驾驶舱：http://127.0.0.1:{port}{note}", flush=True)
+    uvicorn.run(create_app(cfg, watch_config=True, lan_token=lan_token), host=host, port=port, log_level="warning")

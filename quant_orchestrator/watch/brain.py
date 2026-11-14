@@ -154,8 +154,9 @@ def _retryable(exc: Exception) -> bool:
 def ask(context: str, cfg: dict) -> tuple[str, str]:
     """返回 (原始回复, 错误)。不抛异常，盯盘不能因为一次 API 失败就停。
 
-    timeout=20 且 max_retries=0：总共最多两次尝试，把一次 AI 调用压在
-    `max_ai_latency_sec` 的预算内；瞬时错误重试一次，其余立即返回。
+    timeout 由 `ai_timeout_sec`（默认 30 秒）控制且 max_retries=0：总共最多
+    两次尝试，把一次 AI 调用压在 `max_ai_latency_sec` 的预算内；瞬时错误
+    重试一次，其余立即返回。
     """
     ok, err = llm.available(cfg)
     if not ok:
@@ -163,9 +164,10 @@ def ask(context: str, cfg: dict) -> tuple[str, str]:
     last = ""
     for attempt in range(2):
         try:
-            client = llm.client(cfg, timeout=20)
+            client = llm.client(cfg, timeout=float(cfg.get("ai_timeout_sec", 30)))
             resp = client.chat.completions.create(
-                model=cfg["model"], temperature=0.1, max_tokens=300,
+                model=cfg["model"], temperature=0.1,
+                max_tokens=int(cfg.get("ai_max_tokens", 1200)),
                 response_format={"type": "json_object"},
                 messages=[{"role": "system", "content": SYSTEM_PROMPT.format(
                     force_close=cfg["force_close_at"], min_score=cfg["ai_min_score"])},

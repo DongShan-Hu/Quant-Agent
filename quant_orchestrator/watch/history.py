@@ -22,10 +22,11 @@ import pandas as pd
 from ..log import get_logger
 from . import costs, indicators, rules
 from .feed import tsym
-from .settings import CALIB_PATH, ROOT, hm, symbols_of
+from .settings import CALIB_PATH, DEFAULT_THRESHOLDS, ROOT, hm, symbols_of
 
 logger = get_logger(__name__)
 STORE = ROOT / "data" / "ai_watch_minutes"
+TRADE_CAL_PATH = ROOT / "data" / "a_share_trade_days.json"
 
 
 def is_index(symbol: str) -> bool:
@@ -99,7 +100,8 @@ def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm
             return {"result": "止损", "gross": -sl, "net": -sl - cost, "minutes": mins}
         if hit_t:
             return {"result": "止盈", "gross": tp, "net": tp - cost, "minutes": mins}
-    last = day[day["hm"] <= force_hm]
+    after = day.iloc[i:]
+    last = after[after["hm"] <= force_hm]
     px = float(last["close"].iloc[-1]) if len(last) else entry
     gross = (px / entry - 1) if buy else (1 - px / entry)
     return {"result": "尾盘了结", "gross": gross, "net": gross - cost, "minutes": None}
@@ -108,10 +110,11 @@ def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm
 def replay_events(a: pd.DataFrame, th: dict, cfg: dict) -> list[dict]:
     """在已对齐的历史分钟表上重放三个算子；每天每个算子只取第一次触发。
 
-    成本按 `costs.round_trip_pct(cfg)` 现算（默认 2 万元名义金额），不再读 0.15% 常量。
+    同时给出含滑点默认成本（`net`）与限价零滑点成本（`net_limit`），全部由 `costs.round_trip_pct()` 现算。
     """
     ev = rules.evaluate(a, th, cfg)
     cost = costs.round_trip_pct(cfg)
+    cost_limit = costs.round_trip_pct(cfg, slippage=0.0)
     out = []
     for day, d in ev.groupby("day", sort=True):
         d = d.reset_index(drop=True)
@@ -124,7 +127,8 @@ def replay_events(a: pd.DataFrame, th: dict, cfg: dict) -> list[dict]:
                         hm(cfg["force_close_at"]), cost)
             out.append({"op": op, "side": side, "date": str(day), "time": f"{int(d['hm'][i]):04d}",
                         "dev": float(d["dev"][i]), "spread": float(d["l_chg"][i] - d["chg"][i]),
-                        "cost": cost, **r})
+                        "cost": cost, "cost_limit": cost_limit,
+                        "net_limit": r["gross"] - cost_limit, **r})
     return out
 
 
@@ -139,6 +143,7 @@ def summarize(events: list[dict], n_days: int) -> dict:
             "win_rate": len(wins) / len(e) if e else None,
             "avg_minutes": sum(x["minutes"] for x in wins) / len(wins) if wins else None,
             "avg_net": sum(x["net"] for x in e) / len(e) if e else None,
+            "avg_net_limit": sum(x.get("net_limit", x["net"]) for x in e) / len(e) if e else None,
             "per_week": len(e) / weeks,
             "recent": e[-8:],
         }
@@ -162,12 +167,91 @@ def frames_for(profile: dict, days: int, min_bars: int = 200) -> dict[str, pd.Da
     return out
 
 
+def _median_amp(stock_df: pd.DataFrame, cal_days: list) -> float | None:
+    """计算给定交易日内的日内振幅中位数 (high.max - low.min) / first_price。"""
+    if "close" not in stock_df.columns and "open" not in stock_df.columns:
+        return None
+    sub = stock_df[stock_df["day"].isin(cal_days)]
+    if sub.empty:
+        return None
+    amps = []
+    has_open = "open" in sub.columns
+    has_close = "close" in sub.columns
+    has_high = "high" in sub.columns
+    has_low = "low" in sub.columns
+    for _, d in sub.groupby("day", sort=False):
+        first_open = d["open"].iloc[0] if has_open else None
+        base_raw = first_open if (first_open is not None and pd.notna(first_open) and float(first_open) > 0) else (
+            d["close"].iloc[0] if has_close else None
+        )
+        if base_raw is None or pd.isna(base_raw) or float(base_raw) <= 0:
+            continue
+        base = float(base_raw)
+        hi_col = "high" if has_high else ("close" if has_close else "open")
+        lo_col = "low" if has_low else ("close" if has_close else "open")
+        hi, lo = float(d[hi_col].max()), float(d[lo_col].min())
+        amps.append((hi - lo) / base)
+    return float(pd.Series(amps).median()) if amps else None
+
+
+def _bias_thresholds(
+    stock_df: pd.DataFrame,
+    cal_days: list,
+    base_th: dict,
+    q: float,
+    bias_cap: float | None = None,
+) -> dict:
+    """用给定交易日计算偏离分位阈值，避免未来日/当日数据泄漏。"""
+    th = dict(base_th)
+    dev = stock_df.loc[
+        stock_df["day"].isin(cal_days) & (stock_df["hm"] >= 935) & (stock_df["hm"] <= 1452),
+        "dev",
+    ].dropna()
+    if len(dev):
+        # 85% 极值分位；下限 ±0.6%（保成本），并按 bias_cap 封顶避免低波/异常放宽饿死信号
+        buy_val = min(float(dev.quantile(1 - q)), -0.006)
+        sell_val = max(float(dev.quantile(q)), 0.006)
+        if bias_cap is not None and float(bias_cap) > 0:
+            cap = max(float(bias_cap), 0.006)
+            buy_val = max(buy_val, -cap)
+            sell_val = min(sell_val, cap)
+        th["vwap_bias_buy"] = round(buy_val, 4)
+        th["vwap_bias_sell"] = round(sell_val, 4)
+    return th
+
+
+def _effective_thresholds(
+    stock_df: pd.DataFrame,
+    cal_days: list,
+    profile: dict,
+    cfg: dict,
+    q: float,
+) -> tuple[dict, float | None, str]:
+    """合并偏离分位（含封顶）与按日内振幅分档的 TP/SL（D-011）。"""
+    bias_cap = cfg.get("vwap_bias_cap", 0.006)
+    th = _bias_thresholds(stock_df, cal_days, profile["historical_thresholds"], q, bias_cap=bias_cap)
+    amp_med = _median_amp(stock_df, cal_days)
+    auto_tp_sl = bool(profile.get("auto_amp_tp_sl", cfg.get("auto_amp_tp_sl", True)))
+    tier = "custom"
+    if auto_tp_sl and amp_med is not None:
+        if amp_med < 0.03:
+            th["target_profit_rate"] = 0.007
+            th["hard_stop_loss"] = 0.010
+            tier = "low_amp"
+        else:
+            th["target_profit_rate"] = DEFAULT_THRESHOLDS["target_profit_rate"]
+            th["hard_stop_loss"] = DEFAULT_THRESHOLDS["hard_stop_loss"]
+            tier = "standard"
+    return th, amp_med, tier
+
+
 def calibrate(cfg: dict, fetch: bool = True) -> dict:
     """收盘后跑：更新分时库 → 重算每只票的阈值 → 重放算历史胜率 → 写 ai_watch_calib.json。
 
     阈值窗口和回放窗口必须错开：
         [calib_days 个旧日] [stats_days 个新日]
-    天数不够时退回同一窗口，但明确标记 out_of_sample=False，界面不得把它当验证结果。
+    总天数不足时，实盘阈值使用最近 calib_days，而统计回放采用逐日滚算前序日阈值
+    （walk-forward），防止用今天收盘后的极值倒推今天盘中幽灵信号。
     """
     syms = sorted({s for p in cfg["profiles"] for s in symbols_of(p).values()})
     if fetch:
@@ -193,28 +277,87 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
             cal_days = all_days[-calib_n:]
             stat_days = all_days[-stats_n:]
             out_of_sample = False
-        dev = s.loc[s["day"].isin(cal_days) & (s["hm"] >= 935) & (s["hm"] <= 1452), "dev"].dropna()
-        th = dict(p["historical_thresholds"])
-        if len(dev):
-            # 85% 极值分位；下限 ±0.6%（再小就连成本都覆盖不了）
-            th["vwap_bias_buy"] = round(min(float(dev.quantile(1 - q)), -0.006), 4)
-            th["vwap_bias_sell"] = round(max(float(dev.quantile(q)), 0.006), 4)
-        stat_a = a[a["day"].isin(stat_days)]
-        events = replay_events(stat_a, th, cfg)
+        th, amp_med, tp_sl_tier = _effective_thresholds(s, cal_days, p, cfg, q)
+        if out_of_sample or len(all_days) < 4:
+            eval_days = stat_days
+            events = replay_events(a[a["day"].isin(stat_days)], th, cfg)
+        else:
+            # 逐日滚动前推：评估第 d 天时只允许使用严格早于 d 的历史日算阈值，消除当天偷看偏差。
+            min_prior = 3
+            eval_days = []
+            events = []
+            for d in stat_days:
+                prior = [x for x in all_days if x < d][-calib_n:]
+                if len(prior) < min_prior:
+                    continue
+                day_th, _, _ = _effective_thresholds(s, prior, p, cfg, q)
+                eval_days.append(d)
+                events.extend(replay_events(a[a["day"] == d], day_th, cfg))
         if not out_of_sample:
             print(f"{p['stock_name']}：只有 {len(all_days)} 个完整交易日，"
-                  f"不够 {calib_n}+{stats_n} 天，阈值/胜率仍是同窗口（样本内）", flush=True)
+                  f"不够 {calib_n}+{stats_n} 天，采用逐日滚动样本外回放（仍标注 out_of_sample=False）", flush=True)
+        n_stat = max(len(eval_days), 1) if eval_days else len(stat_days)
+        stats = summarize(events, n_stat)
+        total_n = sum(v["n"] for v in stats.values())
+        avg_net_limit = (sum(x.get("net_limit", x["net"]) for x in events) / total_n) if total_n else None
         calib[code] = {
-            "thresholds": {k: th[k] for k in ("vwap_bias_buy", "vwap_bias_sell")},
-            "days_thresholds": len(cal_days), "days_stats": len(stat_days),
+            "thresholds": {k: th[k] for k in ("vwap_bias_buy", "vwap_bias_sell", "target_profit_rate", "hard_stop_loss")},
+            "amp_median": round(float(amp_med), 4) if amp_med is not None else None,
+            "tp_sl_tier": tp_sl_tier,
+            "days_thresholds": len(cal_days), "days_stats": len(eval_days) or len(stat_days),
             "days_available": len(all_days), "out_of_sample": out_of_sample,
+            "walk_forward": not out_of_sample and len(all_days) >= 4,
             "cost_pct": costs.round_trip_pct(cfg),
-            "stats": summarize(events, len(stat_days)),
+            "cost_limit_pct": costs.round_trip_pct(cfg, slippage=0.0),
+            "small_sample": total_n < 10,
+            "weak_reversion": bool(total_n >= 2 and avg_net_limit is not None and avg_net_limit <= 0),
+            "stats": stats,
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
     CALIB_PATH.parent.mkdir(parents=True, exist_ok=True)
     CALIB_PATH.write_text(json.dumps(calib, ensure_ascii=False, indent=1, default=str), "utf-8")
     return calib
+
+
+def ensure_calibrated(cfg: dict, fetch: bool = True, profiles: list[dict] | None = None) -> list[str]:
+    """确保自选股及其锚定物已完成本地分时补齐与校准（新增股票上线前先离线校准）。"""
+    targets = profiles if profiles is not None else cfg.get("profiles", [])
+    disk_calib = json.loads(CALIB_PATH.read_text("utf-8")) if CALIB_PATH.exists() else {}
+    need_profiles: list[dict] = []
+    missing_syms: set[str] = set()
+    for p in targets:
+        code = p["stock_code"]
+        c = disk_calib.get(code) or p.get("calib") or {}
+        th = c.get("thresholds") or {}
+        has_calib = (
+            "vwap_bias_buy" in th
+            and "vwap_bias_sell" in th
+            and "tp_sl_tier" in c
+            and "cost_limit_pct" in c
+        )
+        syms = list(symbols_of(p).values())
+        empty_syms = [sym for sym in syms if (lambda df: df is None or df.empty)(load_store(sym))]
+        if not has_calib or empty_syms:
+            need_profiles.append(p)
+            if empty_syms:
+                missing_syms.update(empty_syms)
+    if not need_profiles:
+        return []
+    if fetch and missing_syms:
+        print(f"检测到新增/未校准股票 {[p['stock_code'] for p in need_profiles]}，先离线补齐 {len(missing_syms)} 个标的分时...",
+              flush=True)
+        update_store(sorted(missing_syms))
+    sub_cfg = {**cfg, "profiles": need_profiles}
+    calib = calibrate(sub_cfg, fetch=False)
+    done: list[str] = []
+    for p in need_profiles:
+        code = p["stock_code"]
+        c = calib.get(code)
+        if c:
+            p["calib"] = c
+            p["historical_thresholds"].update(c.get("thresholds", {}))
+            done.append(code)
+    return done
 
 
 def describe(calib: dict, cfg: dict) -> str:
@@ -225,15 +368,88 @@ def describe(calib: dict, cfg: dict) -> str:
             continue
         th = c["thresholds"]
         sample = "样本外" if c.get("out_of_sample") else "样本内（天数不足）"
+        amp_txt = f"，振幅中位 {c['amp_median']:.2%}" if c.get("amp_median") is not None else ""
+        lim_pct = c.get("cost_limit_pct")
+        cost_txt = (
+            f"限价成本 {lim_pct:.2%} / 含滑点 {c.get('cost_pct', 0):.2%}"
+            if lim_pct is not None else f"成本 {c.get('cost_pct', 0):.2%}"
+        )
+        warn = " [近期均值回归胜率偏弱，仅作观察]" if c.get("weak_reversion") else ""
         lines.append(f"\n{p['stock_name']}（阈值用 {c['days_thresholds']} 天，胜率用 {c['days_stats']} 天，"
-                     f"{sample}，成本 {c.get('cost_pct', 0):.2%}）")
-        lines.append(f"  急跌阈值 偏离均线 <= {th['vwap_bias_buy']:+.2%}   冲高阈值 >= {th['vwap_bias_sell']:+.2%}")
+                     f"{sample}{amp_txt}，{cost_txt}）{warn}")
+        tp_s = th.get("target_profit_rate")
+        sl_s = th.get("hard_stop_loss")
+        tp_sl_txt = f"   止盈 +{tp_s:.1%} / 止损 -{sl_s:.1%}" if (tp_s and sl_s) else ""
+        lines.append(f"  急跌阈值 偏离均线 <= {th['vwap_bias_buy']:+.2%}   冲高阈值 >= {th['vwap_bias_sell']:+.2%}{tp_sl_txt}")
         for op, s in c["stats"].items():
             if not s["n"]:
                 lines.append(f"  {op}：历史 0 次")
                 continue
             note = "（样本太少，只作参考）" if s["n"] < 10 else ""
             avg_m = f"，平均 {s['avg_minutes']:.0f} 分钟到止盈" if s["avg_minutes"] else ""
+            lim_net = s.get("avg_net_limit")
+            net_txt = (
+                f"限价净 {lim_net:+.2%} / 含滑点 {s['avg_net']:+.2%}"
+                if lim_net is not None else f"平均每次 {s['avg_net']:+.2%}"
+            )
             lines.append(f"  {op}：{s['n']} 次，止盈 {s['wins']} 次，胜率 {s['win_rate']:.0%}{avg_m}，"
-                         f"平均每次 {s['avg_net']:+.2%}，每周 {s['per_week']:.1f} 次{note}")
+                         f"{net_txt}，每周 {s['per_week']:.1f} 次{note}")
     return "\n".join(lines)
+
+
+_TRADE_DAYS_MEMO: tuple[float, set[str], str, str] | None = None
+
+
+def refresh_trade_calendar(force: bool = False) -> list[str]:
+    """启动时更新本地 A 股交易日历缓存（避免盘中/单测频繁联网）。"""
+    global _TRADE_DAYS_MEMO
+    today = datetime.now().strftime("%Y-%m-%d")
+    if not force and TRADE_CAL_PATH.exists():
+        try:
+            cached = json.loads(TRADE_CAL_PATH.read_text("utf-8"))
+            days = cached.get("days") or []
+            if days and cached.get("max_date", "") >= today and len(days) > 100:
+                return days
+        except Exception:
+            pass
+    import akshare as ak
+    df = ak.tool_trade_date_hist_sina()
+    days = sorted(str(d)[:10] for d in df["trade_date"].tolist() if d is not None)
+    if not days:
+        return []
+    TRADE_CAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TRADE_CAL_PATH.write_text(
+        json.dumps({"updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "min_date": days[0], "max_date": days[-1], "days": days},
+                   ensure_ascii=False),
+        "utf-8",
+    )
+    _TRADE_DAYS_MEMO = None
+    return days
+
+
+def is_calendar_open_day(date: str, cal_path: Path | None = None) -> bool | None:
+    """查询本地缓存的 A 股交易日历：覆盖该日期则返回 True/False，无缓存或越界返回 None。"""
+    global _TRADE_DAYS_MEMO
+    path = cal_path or TRADE_CAL_PATH
+    if not path.exists():
+        return None
+    try:
+        mtime = path.stat().st_mtime
+        if path == TRADE_CAL_PATH and _TRADE_DAYS_MEMO and _TRADE_DAYS_MEMO[0] == mtime:
+            _, day_set, min_d, max_d = _TRADE_DAYS_MEMO
+        else:
+            raw = json.loads(path.read_text("utf-8"))
+            days = raw.get("days") or []
+            if not days:
+                return None
+            day_set = set(days)
+            min_d = str(raw.get("min_date") or days[0])
+            max_d = str(raw.get("max_date") or days[-1])
+            if path == TRADE_CAL_PATH:
+                _TRADE_DAYS_MEMO = (mtime, day_set, min_d, max_d)
+        if date < min_d or date > max_d:
+            return None
+        return date in day_set
+    except Exception:
+        return None

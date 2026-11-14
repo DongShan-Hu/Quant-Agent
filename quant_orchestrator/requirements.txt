@@ -13,6 +13,14 @@ python-dotenv>=1.0      # .env loading
 tqdm>=4.60              # progress bar (refresh_qlib_data script)
 pytest>=7.0             # unit tests: py -3.12 -m pytest tests -q
 
+# 实盘做T工作台（quant_orchestrator/watch）运行与迁移包依赖
+fastapi>=0.110          # Web/SSE 服务
+uvicorn>=0.27           # ASGI 服务器
+openai>=1.0             # DeepSeek / 本机 Magpie OpenAI 兼容客户端
+httpx>=0.27             # HTTP 客户端
+pyarrow>=14.0           # 分时 parquet 缓存读写
+cryptography>=42.0      # 加密设置与数据迁移包（AES-256-GCM）
+
 # qlib (backtest/factor). Heavy; install explicitly and download CN data:
 #   pip install pyqlib
 #   python -m qlib.run.get_data qlib_data --target_dir ~/.qlib/qlib_data/cn_data --region cn

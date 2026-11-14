@@ -18,12 +18,12 @@ CALIB_PATH = ROOT / "data" / "ai_watch_calib.json"
 DEFAULT_THRESHOLDS = {
     "vwap_bias_buy": -0.014,       # 急跌错杀：偏离分时均线 <= 它
     "vwap_bias_sell": 0.018,       # 脉冲衰竭：偏离分时均线 >= 它
-    "rsi_oversold": 25,            # 1 分钟 RSI 低于它算急跌
-    "leader_spread_trigger": 0.020,  # 龙头带动：底仓涨幅落后龙头超过它
-    "leader_burst_speed": 0.022,   # 龙头 3 分钟急拉超过它
-    "leader_burst_chg": 0.05,      # 或龙头涨幅已超过它（冲击涨停）
-    "leader_vol_ratio": 3.0,       # 龙头 3 分钟成交量 >= 均量的几倍
-    "leader_pullback": 0.015,      # 脉冲衰竭：龙头距日内高点回落超过它
+    "rsi_oversold": 30,            # 1 分钟 RSI 低于它算急跌
+    "leader_spread_trigger": 0.012,  # 龙头带动：底仓涨幅落后龙头超过它
+    "leader_burst_speed": 0.008,   # 龙头 3 分钟急拉超过它
+    "leader_burst_chg": 0.03,      # 或龙头涨幅已超过它（强势领涨）
+    "leader_vol_ratio": 1.6,       # 龙头 3 分钟成交量 >= 近20分钟均量的几倍
+    "leader_pullback": 0.008,      # 脉冲衰竭：龙头距日内高点回落超过它
     "target_profit_rate": 0.011,   # 止盈 +1.1%
     "hard_stop_loss": 0.015,       # 止损 -1.5%
 }
@@ -56,13 +56,16 @@ DEFAULT: dict = {
     "max_ai_calls_per_day": 20,      # 所有股票合计的 AI 唤醒硬上限（PASS 也计数）
     "manual_ask_cooldown_sec": 60,   # 网页“让 AI 看一眼”的最小间隔
     "max_ai_latency_sec": 90,        # 从触发到 AI 返回超过它，信号作废，避免追价
+    "ai_run_start": "09:15",         # 仅在 A 股开盘日该时间段内自动运行 AI，避免盘外空跑 token
+    "ai_run_end": "15:30",
     "max_price_drift": 0.003,        # AI 返回时现价相对触发价的最大漂移
     "bias_quantile": 0.85,           # 校准用的极值分位
     "calib_days": 30,                # 阈值用最近多少个交易日
     "stats_days": 60,                # 历史胜率用最近多少个交易日
     "min_bars_per_day": 200,         # 少于这么多分钟的日子视为残缺（半天只有 120 根，必须丢掉）
     "assumed_notional": 20000,       # 未设置底仓股数时，成本按 2 万元名义金额估算
-    "cost_round_trip": 0.0030,       # 兼容旧配置；watch 实际使用 costs.round_trip_pct()
+    "vwap_bias_cap": 0.006,          # 低振幅保护：校准出的偏离阈值绝对值上限（None 表示不封顶）
+    "auto_amp_tp_sl": True,          # 按标的近期日振幅中位分档配比止盈止损（<3% 用 0.7%/1.0%，否则 1.1%/1.5%）
     "max_minute_age_sec": 180,       # 最后一根分钟线超过它 = 数据过期，不产生新信号
     "max_minute_ahead_sec": 90,      # 腾讯分时用下一分钟标签表示进行中的一分钟，允许这个未来偏差
     "max_quote_age_sec": 90,         # 快照超过它 = 行情过期，不产生/管理信号
@@ -72,22 +75,117 @@ DEFAULT: dict = {
     # OpenAI 兼容端点；指向 http://127.0.0.1:3425/v1 即可走本机 Magpie。
     "ai_base_url": "https://api.deepseek.com/v1",
     "ai_api_key_env": "DEEPSEEK_API_KEY",
+    "ai_max_tokens": 1200,         # 推理型模型的正式审核输出预算
+    "ai_timeout_sec": 30,          # 正式审核单次请求超时
     # 实时AI主判影子通道：独立于原规则审核，不推送、不进入正式信号状态机。
     # 每个真实行情变化都排队；队列深度公开，不静默改成1~3分钟采样。
     "live_shadow_enabled": True,
     "live_ai_model": "deepseek-chat",
+    "live_ai_prompt_mode": "full",  # full=完整事实包；trim=压缩事实包但保留完整判断协议
+    "live_ai_trim_bars": 10,
     "live_ai_bars": 45,
-    "live_ai_max_tokens": 700,
+    "live_ai_max_tokens": 1800,
     "live_ai_timeout_sec": 20,
     "live_ai_max_latency_sec": 20,
-    # 3秒行情 × 约7–10秒模型延迟：每只票要允许约3–4个请求在途，不能靠降采样。
-    "live_ai_workers": 12,
+    # 单票严格单飞（1 in-flight + 最新快照覆盖排队），同时限制总线程池大小。
+    "live_ai_workers": 6,
     "live_ai_news_ttl_sec": 900,
+    # 故障切换（A+B双轨：默认手动热切；开启后遇到429/402或连续熔断自动切去指定备用模型）
+    "ai_fallback_enabled": False,
+    "ai_fallback_base_url": "",
+    "ai_fallback_api_key_env": "",
+    "ai_fallback_model": "",
+    "ai_failover_last": None,
     "push": {"feishu_webhook": "", "wecom_webhook": "", "serverchan_key": "",
              "email_user": "", "email_auth_code": "", "email_to": "",
              "email_smtp_host": "smtp.qq.com", "email_smtp_port": 587},
     "server_port": 8765,
 }
+
+AI_CONFIG_KEYS = (
+    "model",
+    "ai_base_url",
+    "ai_api_key_env",
+    "ai_max_tokens",
+    "ai_timeout_sec",
+    "live_shadow_enabled",
+    "live_ai_model",
+    "live_ai_prompt_mode",
+    "live_ai_max_tokens",
+    "live_ai_timeout_sec",
+    "ai_fallback_enabled",
+    "ai_fallback_base_url",
+    "ai_fallback_api_key_env",
+    "ai_fallback_model",
+    "ai_failover_last",
+)
+
+
+def _clamp_int(value, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, int(float(value))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp_float(value, lo: float, hi: float, default: float) -> float:
+    try:
+        return max(lo, min(hi, float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_ai_updates(updates: dict, current: dict | None = None) -> dict:
+    """校验并规范化网页端传入的 AI 模型、参数与故障切换配置。"""
+    cur = current or DEFAULT
+    out: dict = {}
+    for key in AI_CONFIG_KEYS:
+        if key not in updates:
+            continue
+        val = updates[key]
+        if key in ("live_shadow_enabled", "ai_fallback_enabled"):
+            out[key] = bool(val) if isinstance(val, bool) else str(val).strip().lower() in ("1", "true", "yes", "on")
+        elif key in ("ai_base_url", "ai_fallback_base_url"):
+            s = str(val or "").strip().rstrip("/")
+            if s and not (s.startswith("http://") or s.startswith("https://")):
+                raise ValueError(f"{key} 必须以 http:// 或 https:// 开头")
+            if key == "ai_base_url" and not s:
+                raise ValueError("主服务地址 ai_base_url 不能为空")
+            out[key] = s
+        elif key in ("model", "live_ai_model"):
+            s = str(val or "").strip()
+            if not s:
+                raise ValueError(f"{key} 不能为空")
+            out[key] = s
+        elif key in ("ai_api_key_env", "ai_fallback_api_key_env", "ai_fallback_model"):
+            out[key] = str(val or "").strip()
+        elif key == "live_ai_prompt_mode":
+            mode = str(val or "full").strip().lower()
+            out[key] = mode if mode in ("trim", "full") else "full"
+        elif key in ("ai_max_tokens", "live_ai_max_tokens"):
+            fallback = int(cur.get(key, DEFAULT[key]))
+            out[key] = _clamp_int(val, 400, 16000, fallback)
+        elif key in ("ai_timeout_sec", "live_ai_timeout_sec"):
+            fallback = float(cur.get(key, DEFAULT[key]))
+            out[key] = _clamp_float(val, 5.0, 180.0, fallback)
+        elif key == "ai_failover_last":
+            out[key] = val if (isinstance(val, dict) or val is None) else None
+    return out
+
+
+def save_ai(cfg: dict, updates: dict, path: Path = CONFIG_PATH) -> dict:
+    """只将校验后的 AI/模型/备用配置写回配置文件并同步到内存 cfg。"""
+    clean = normalize_ai_updates(updates, cfg)
+    on_disk = json.loads(path.read_text("utf-8")) if path.exists() else copy.deepcopy(DEFAULT)
+    for k, v in clean.items():
+        if v is None:
+            on_disk.pop(k, None)
+        else:
+            on_disk[k] = v
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(on_disk, ensure_ascii=False, indent=2), "utf-8")
+    cfg.update(clean)
+    return clean
 
 
 def load(path: Path = CONFIG_PATH, calib_path: Path = CALIB_PATH) -> dict:
@@ -95,6 +193,7 @@ def load(path: Path = CONFIG_PATH, calib_path: Path = CALIB_PATH) -> dict:
     if path.exists():
         disk = json.loads(path.read_text("utf-8"))
         cfg.update(disk)
+        cfg.pop("cost_round_trip", None)
         # push 段按 key 合并：老配置文件没有新通道时，也要拿到默认字段。
         cfg["push"] = {**DEFAULT["push"], **disk.get("push", {})}
     else:

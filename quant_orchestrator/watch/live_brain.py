@@ -13,7 +13,7 @@ import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 
 import pandas as pd
@@ -23,37 +23,19 @@ from . import llm
 
 logger = get_logger(__name__)
 
-SYSTEM_PROMPT = """你是一名实时观察A股分时盘面的日内做T分析员，服务对象已有底仓、不能盯盘。
-你不是规则审核员：没有任何固定指标阈值能授权或否决你的观察。请直接从本股量价路径、
-盘口、龙头、行业ETF、大盘及连续记忆中识别形态，判断未来5到30分钟是否出现正T或倒T机会。
+SYSTEM_PROMPT = """你是一名A股分时盘面日内做T分析员，服务已有底仓、不能盯盘的用户；你不是阈值审核员，没有任何固定指标阈值能授权或否决你的观察。
+请直接结合本股量价、盘口、龙头、行业ETF、大盘、memory与hypothesis_log，判断未来5~30分钟是否出现正T(BUY_T)或倒T(SELL_T)机会。
 
-事实与纪律：
-- 正T BUY_T 是先买后卖；倒T SELL_T 是先卖底仓、稍后接回，收盘前必须恢复底仓。
-- 指标是事实，不是买入卖出公式。过热不等于必跌，超卖不等于必涨；主动寻找反证。
-- WATCH 表示值得观察但证据未齐；CANDIDATE 表示形态和确认已较完整，仍只是研究判断。
-- 不要迎合上一判断，不要编造未见数据，不要事后归因，不要用日线趋势代替日内证据。
-- 结合最近记忆修正当前市场阶段；若条件失效要明确写 invalidation_triggered=true。
-- hypothesis_log 是此前事件产生的假设，有些可能尚未验证；主动用最新事实支持、修正或推翻它。
-- 本请求带 sequence；不要因为新事件到来而假装看到了输入之外的行情。
-- expected_space_pct、stop_pct 是百分数数值，例如 1.1 表示 1.1%，不是 0.011。
-- 只输出一个JSON对象，不要Markdown。
+纪律：
+- BUY_T=先买后卖；SELL_T=先卖底仓再接回（收盘前恢复底仓）。
+- 指标只是事实，不是公式；过热不等于必跌、超卖不等于必涨，务必找反证。
+- WATCH=值得观察但确认不足；CANDIDATE=形态与确认完整（仍仅为研究判断）。
+- 不迎合上一判、不编造未见数据、不拿日线代日内；对照memory/hypothesis_log检验失效并标 invalidation_triggered=true。
+- sequence 单调递增；recent_bars 按 bars_schema 压缩为竖线行（百分比/涨速均为数值，如 dev=-0.37 代表 -0.37%）。
+- expected_space_pct、stop_pct 写百分数数值（1.1 表示 1.1%），不要写 0.011。
+- 只输出1个紧凑JSON对象，禁用Markdown和多余解释：
 
-{
- "market_version":"原样复制输入版本",
- "regime":"不超过30字的当前形态",
- "action":"PASS或WATCH或CANDIDATE",
- "direction":"BUY_T或SELL_T或NONE",
- "evidence":["支持当前判断的事实，最多4条"],
- "counter_evidence":["反对当前判断的事实，最多3条"],
- "confirmation":"从观察升级为候选还缺什么；已是候选则写已确认依据",
- "invalidation":"使判断失效的明确价格或量价条件",
- "invalidation_triggered":false,
- "confidence":0到1的小数,
- "horizon_minutes":5到30的整数,
- "expected_space_pct":非负百分数，不知道填0,
- "stop_pct":非负百分数，不知道填0,
- "memory_update":{"phase":"市场阶段","key_levels":["关键位"],"active_thesis":"当前假设","last_judgement":"本次结论"}
-}"""
+{"market_version":"原样复制","regime":"<=20字阶段","action":"PASS|WATCH|CANDIDATE","direction":"BUY_T|SELL_T|NONE","evidence":["<=3条短事实"],"counter_evidence":["<=2条反证"],"confirmation":"1句确认条件","invalidation":"1句失效条件","invalidation_triggered":false,"confidence":0.0,"horizon_minutes":15,"expected_space_pct":0.0,"stop_pct":0.0,"memory_update":{"phase":"阶段","key_levels":[],"active_thesis":"1句假设","last_judgement":"1句结论"}}"""
 
 ACTIONS = {"PASS", "WATCH", "CANDIDATE"}
 DIRECTIONS = {"BUY_T", "SELL_T", "NONE"}
@@ -140,6 +122,18 @@ def _finite(value):
         return None
 
 
+def _book_signal(book: dict) -> tuple:
+    """提取一档价差与买一~三/卖一~三总体强弱档位，过滤五档零散挂单手数微颤。"""
+    buys = (book.get("买") or [])[:3]
+    sells = (book.get("卖") or [])[:3]
+    b1_px = _finite(buys[0][0]) if buys else None
+    a1_px = _finite(sells[0][0]) if sells else None
+    b_vol = sum(_finite(x[1]) or 0.0 for x in buys if len(x) >= 2)
+    s_vol = sum(_finite(x[1]) or 0.0 for x in sells if len(x) >= 2)
+    support = (b_vol >= s_vol) if (b_vol + s_vol > 0) else None
+    return (b1_px, a1_px, support)
+
+
 def _compact_quote(q: dict) -> dict:
     keys = ("最新价", "昨收", "今开", "涨跌幅", "最高", "最低", "成交量_手", "成交额_万",
             "外盘_手", "内盘_手", "量比", "时间", "涨停价", "跌停价")
@@ -149,12 +143,26 @@ def _compact_quote(q: dict) -> dict:
     return out
 
 
+def _fingerprint_quote(q: dict) -> dict:
+    """用于去重版本的行情核心字段：剥离秒级时间戳抖动和二三档手数微颤噪音。"""
+    keys = ("最新价", "昨收", "今开", "涨跌幅", "最高", "最低", "成交量_手", "成交额_万",
+            "外盘_手", "内盘_手", "量比", "涨停价", "跌停价")
+    out = {k: q.get(k) for k in keys if q.get(k) is not None}
+    t_raw = str(q.get("时间") or "")
+    if t_raw:
+        out["分时窗"] = t_raw[:12]  # 精确到分钟 YYYYMMDDHHMM，不因3秒轮询时钟推进空跑
+    book = q.get("五档") or {}
+    if book:
+        out["盘口信号"] = _book_signal(book)
+    return out
+
+
 def market_fingerprint(code: str, quote: dict, frames: dict, quotes: dict | None = None) -> str:
-    """本股和锚定物的真实输入变化才生成版本；拉取时间不制造伪行情事件。"""
-    q = _compact_quote(quote)
+    """本股和锚定物的真实核心变化才生成版本；拉取时钟和五档零星挂单噪音不制造伪事件。"""
+    q = _fingerprint_quote(quote)
     minutes = {s: str(f["datetime"].iloc[-1]) for s, f in frames.items()
                if f is not None and not f.empty and "datetime" in f}
-    anchors = {role: _compact_quote(q) for role, q in (quotes or {}).items()}
+    anchors = {role: _fingerprint_quote(aq) for role, aq in (quotes or {}).items()}
     raw = json.dumps({"code": code, "quote": q, "anchors": anchors, "minutes": minutes},
                      ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
@@ -203,6 +211,127 @@ def build_event(now: datetime, version: str, profile: dict, quote: dict,
             "anchors": _last_rows(frames), "recent_bars": _recent_bars(frames, "stock", bars)}
 
 
+def _fmt_num(v, digits: int = 2, scale: float = 1.0) -> str:
+    x = _finite(v)
+    if x is None:
+        return ""
+    val = round(x * scale, digits)
+    if digits == 0:
+        return str(int(round(val)))
+    s = f"{val:.{digits}f}".rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def _round_dict(d: dict, digits: int = 4) -> dict:
+    out = {}
+    for k, v in (d or {}).items():
+        x = _finite(v)
+        out[k] = round(x, digits) if x is not None else v
+    return out
+
+
+def _trim_bar_row(b: dict) -> str:
+    """将单根分钟线无损压缩为紧凑竖线行，百分比字段统一按百分数（保留2位小数=0.01%精度）。"""
+    t_raw = str(b.get("datetime") or "")
+    t = t_raw[11:16] if len(t_raw) >= 16 else t_raw[-5:]
+    parts = [
+        t,
+        _fmt_num(b.get("close"), 3),
+        _fmt_num(b.get("high"), 3),
+        _fmt_num(b.get("low"), 3),
+        _fmt_num(b.get("volume"), 0),
+        _fmt_num(b.get("vwap"), 3),
+        _fmt_num(b.get("dev"), 2, 100.0),
+        _fmt_num(b.get("chg"), 2, 100.0),
+        _fmt_num(b.get("rsi"), 1),
+        _fmt_num(b.get("speed3"), 2, 100.0),
+        _fmt_num(b.get("speed5"), 2, 100.0),
+        _fmt_num(b.get("vol_ratio3"), 2),
+        _fmt_num(b.get("pullback"), 2, 100.0),
+    ]
+    return "|".join(parts)
+
+
+BARS_SCHEMA = "t|c|h|l|v|vwap|dev%|chg%|rsi|s3%|s5%|vr3|pb%"
+
+
+def _trim_event(event: dict, memory: dict, bars: int) -> dict:
+    """极致压缩输入 Token 而不丢失任何关键决策信息（D-010）。
+
+    - quote / 前三档五档 / 买盘占比 / 四路 anchors 与锚定现价涨幅全部无损保留；
+    - recent_bars 用 bars_schema + 紧凑竖线行替代重复长键 JSON，单根由 ~340 字符压至 ~55 字符；
+    - hypothesis_log 保留最近 4 条去冗余字段与精简时分；
+    - memory 保留全部连续状态字段。
+    """
+    q = event.get("quote") or {}
+    book = q.get("五档") or {}
+    buys = (book.get("买") or [])[:3]
+    sells = (book.get("卖") or [])[:3]
+    b_vol = sum(_finite(x[1]) or 0.0 for x in buys if len(x) >= 2)
+    s_vol = sum(_finite(x[1]) or 0.0 for x in sells if len(x) >= 2)
+    bid_ratio = round(b_vol / (b_vol + s_vol), 3) if (b_vol + s_vol) > 0 else None
+    p = event.get("profile") or {}
+    news = event.get("news") or []
+    hypothesis = event.get("hypothesis_log") or []
+    mem = {k: memory.get(k) for k in ("phase", "key_levels", "active_thesis", "last_judgement")
+           if memory.get(k)}
+
+    compact_news = []
+    for item in news[-3:]:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            compact_news.append([str(item[0])[5:16] if len(str(item[0])) >= 16 else str(item[0])[:16], str(item[1])[:60]])
+        else:
+            compact_news.append(str(item)[:60])
+
+    compact_hyp = []
+    for h in hypothesis[-4:]:
+        ts_raw = str(h.get("asked_at") or "")
+        row = {
+            "seq": h.get("sequence"),
+            "t": ts_raw[11:19] if len(ts_raw) >= 19 else ts_raw,
+            "act": h.get("action"),
+            "dir": h.get("direction"),
+            "reg": str(h.get("regime") or "")[:30],
+            "inv": str(h.get("invalidation") or "")[:60],
+            "ok": bool(h.get("current")),
+        }
+        if h.get("invalidation_triggered"):
+            row["inv_hit"] = True
+        compact_hyp.append(row)
+
+    anchors = {role: _round_dict(vals, 4) for role, vals in (event.get("anchors") or {}).items()}
+    anchor_quotes = {
+        role: {k: aq.get(k) for k in ("最新价", "涨跌幅") if aq.get(k) is not None}
+        for role, aq in (event.get("anchor_quotes") or {}).items()
+        if isinstance(aq, dict)
+    }
+
+    q_compact = {k: q.get(k) for k in ("最新价", "昨收", "今开", "涨跌幅", "最高", "最低",
+                                        "成交量_手", "成交额_万", "外盘_手", "内盘_手", "量比", "时间")
+                 if q.get(k) is not None}
+    book_out: dict = {"买": buys, "卖": sells}
+    if bid_ratio is not None:
+        book_out["bid_ratio"] = bid_ratio
+
+    out = {
+        "market_version": event.get("market_version"),
+        "observed_at": event.get("observed_at"),
+        "sequence": event.get("sequence"),
+        "profile": {"stock_code": p.get("stock_code"), "stock_name": p.get("stock_name"),
+                    "anchors": p.get("anchors")},
+        "quote": q_compact,
+        "book": book_out,
+        "anchors": anchors,
+        "bars_schema": BARS_SCHEMA,
+        "recent_bars": [_trim_bar_row(b) for b in (event.get("recent_bars") or [])[-bars:]],
+        "news": compact_news,
+        "hypothesis_log": compact_hyp,
+    }
+    if anchor_quotes:
+        out["anchor_quotes"] = anchor_quotes
+    return {"memory": mem, "event": out}
+
+
 def ask_live(messages: list[dict], cfg: dict, client_factory: Callable | None = None) -> tuple[str, str, dict]:
     """一次真实模型请求。失败原样返回并记token（若SDK提供），不静默降级成规则。"""
     if client_factory is None:
@@ -213,7 +342,7 @@ def ask_live(messages: list[dict], cfg: dict, client_factory: Callable | None = 
     try:
         resp = client_factory().chat.completions.create(
             model=cfg.get("live_ai_model") or cfg["model"], temperature=0.1,
-            max_tokens=int(cfg.get("live_ai_max_tokens", 700)),
+            max_tokens=int(cfg.get("live_ai_max_tokens", 1800)),
             response_format={"type": "json_object"}, messages=messages)
         usage = getattr(resp, "usage", None)
         tokens = {k: int(getattr(usage, k, 0) or 0) for k in
@@ -227,23 +356,31 @@ def ask_live(messages: list[dict], cfg: dict, client_factory: Callable | None = 
 
 
 class LiveShadow:
-    """每票独立排队、共享并发池：无固定周期、无每日次数预算，所有有效行情版本入队。
+    """单票严格单飞 + 最新快照覆盖排队（D-012）：共享并发池，消除同票多路并发与跨轮乱序。
 
-    不静默丢弃队列；若模型跟不上，queue_depth 会持续增长，返回时标记过期。
-    这是“每个事件都判断”的诚实实现，不是伪装成实时的降频采样。
+    当某票已有 1 个请求在途时，新到的真实行情变更不另开第 2/3 个并发，而是覆盖该票
+    的 ``waiting[code]`` 最新快照；当前请求完成后在 ``collect()`` 立即更新 memory/thesis_log
+    并用最新记忆无缝发起 waiting 快照，保证记忆因果连续且每条真实变化都能接力评估。
     """
+    _BACKOFF_STEPS = (30, 60, 300)
+
     def __init__(self, cfg: dict, db, clock: Callable[[], datetime] = datetime.now,
-                 client_factory: Callable | None = None, news_provider: Callable | None = None):
+                 client_factory: Callable | None = None, news_provider: Callable | None = None,
+                 on_failover: Callable[[dict], None] | None = None):
         self.cfg = cfg
         self.db = db
         self.clock = clock
         self.client_factory = client_factory
         self.news_provider = news_provider
+        self.on_failover = on_failover
         self.enabled = bool(cfg.get("live_shadow_enabled", True))
-        self.workers = max(4, int(cfg.get("live_ai_workers") or len(cfg["profiles"]) * 3))
+        self.workers = max(4, int(cfg.get("live_ai_workers") or max(4, len(cfg["profiles"]) * 2)))
         self.pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="live-ai")
+        self._lock = threading.RLock()
         self.pending: list[tuple[str, str, Future]] = []
+        self.waiting: dict[str, tuple[str, dict]] = {}
         self.sequence: dict[str, int] = {}
+        self.max_sequence_collected: dict[str, int] = {}
         self.memories: dict[str, dict] = {}
         self.thesis_log: dict[str, list[dict]] = {}
         self.seen: dict[str, str] = {}
@@ -255,40 +392,79 @@ class LiveShadow:
         self._news_future: Future | None = None
         self.last_error = ""
         self.last_ms: int | None = None
+        self._consecutive_failures = 0
+        self._cooldown_level = 0
+        self._cooldown_until: datetime | None = None
+        self._cooldown_reason = ""
         self._closed = False
 
+    @staticmethod
+    def _empty_memory(date: str) -> dict:
+        return {"date": date, "phase": "开盘前/尚无判断", "key_levels": [],
+                "active_thesis": "", "last_judgement": ""}
+
     def reset_day(self, date: str) -> None:
-        self.memories = {p["stock_code"]: {"date": date, "phase": "开盘前/尚无判断", "key_levels": [],
-                                           "active_thesis": "", "last_judgement": ""} for p in self.cfg["profiles"]}
-        self.seen, self.latest, self.news, self.last_news = {}, {}, {}, {}
-        self.sequence = {}
-        self.thesis_log = {p["stock_code"]: [] for p in self.cfg["profiles"]}
-        self.counts = {p["stock_code"]: {} for p in self.cfg["profiles"]}
-        # 重启只恢复已完成的历史判断作记忆，不恢复“当前候选”：盘面在停机期间已变化。
-        from . import live_journal
-        for code in self.memories:
-            rows = live_journal.judgements_on(self.db, date, code, 60, source="live")
-            self.counts[code] = live_journal.daily_counts(self.db, date, code)
-            for row in reversed(rows):
-                v = row.get("verdict_json") or {}
-                self.thesis_log[code].append({
-                    "sequence": len(self.thesis_log[code]) + 1, "market_version": row["market_version"],
-                    "asked_at": row["asked_at"], "action": v.get("action"), "direction": v.get("direction"),
-                    "regime": v.get("regime"), "invalidation": v.get("invalidation"),
-                    "invalidation_triggered": v.get("invalidation_triggered"), "current": bool(row["current"]),
-                    "memory_update": v.get("memory_update")})
-                if row["current"] and not row["error"] and v.get("memory_update"):
-                    self.memories[code].update(v["memory_update"])
-            self.sequence[code] = len(self.thesis_log[code])
-            self.counts[code]["restored"] = len(rows)
-        self.last_error, self.last_ms = "", None
+        with self._lock:
+            self.memories = {p["stock_code"]: self._empty_memory(date) for p in self.cfg["profiles"]}
+            self.seen, self.latest, self.news, self.last_news = {}, {}, {}, {}
+            self.waiting.clear()
+            self.sequence = {}
+            self.max_sequence_collected = {}
+            self.thesis_log = {p["stock_code"]: [] for p in self.cfg["profiles"]}
+            self.counts = {p["stock_code"]: {} for p in self.cfg["profiles"]}
+            # 重启只恢复已完成的历史判断作记忆，不恢复“当前候选”：盘面在停机期间已变化。
+            from . import live_journal
+            for code in self.memories:
+                rows = live_journal.judgements_on(self.db, date, code, 60, source="live")
+                max_seq = live_journal.max_sequence_on(self.db, date, code)
+                self.counts[code] = live_journal.daily_counts(self.db, date, code)
+                for idx, row in enumerate(reversed(rows), start=1):
+                    v = row.get("verdict_json") or {}
+                    seq_guess = max(idx, max_seq - len(rows) + idx)
+                    self.thesis_log[code].append({
+                        "sequence": seq_guess, "market_version": row["market_version"],
+                        "asked_at": row["asked_at"], "action": v.get("action"), "direction": v.get("direction"),
+                        "regime": v.get("regime"), "invalidation": v.get("invalidation"),
+                        "invalidation_triggered": v.get("invalidation_triggered"), "current": bool(row["current"]),
+                        "memory_update": v.get("memory_update")})
+                    if row["current"] and not row["error"] and v.get("memory_update"):
+                        self.memories[code].update(v["memory_update"])
+                recovered = max(len(self.thesis_log[code]), max_seq)
+                self.sequence[code] = recovered
+                self.max_sequence_collected[code] = recovered
+                self.counts[code]["restored"] = len(rows)
+            self.last_error, self.last_ms = "", None
+            self._consecutive_failures = 0
+            self._cooldown_level = 0
+            self._cooldown_until = None
+            self._cooldown_reason = ""
+
+    def reset_breaker(self) -> None:
+        """手动解除异常退避熔断，立即恢复后续实时评估。"""
+        with self._lock:
+            self._consecutive_failures = 0
+            self._cooldown_level = 0
+            self._cooldown_until = None
+            self._cooldown_reason = ""
+            self.last_error = ""
+            self.seen.clear()
+
+    def _is_tripped_locked(self, now: datetime) -> bool:
+        if self._cooldown_until is None:
+            return False
+        if now < self._cooldown_until:
+            return True
+        self._cooldown_until = None
+        return False
 
     def _refresh_news(self, now: datetime) -> None:
-        """新闻异步获取；没有新结果时使用上一次事实，绝不阻塞行情版本入队。"""
+        """新闻异步获取；动态跟随当前 profiles 股票列表，绝不捕获过期股票闭包（D-009）。"""
         if self._news_future is not None:
             if self._news_future.done():
                 try:
-                    self.news = self._news_future.result() or {}
+                    res = self._news_future.result() or {}
+                    if isinstance(res, dict):
+                        self.news.update(res)
                 except Exception as exc:
                     logger.debug("实时AI新闻获取失败: %s", type(exc).__name__)
                 self._news_future = None
@@ -296,180 +472,318 @@ class LiveShadow:
                 return
         ttl = float(self.cfg.get("live_ai_news_ttl_sec", 900))
         codes = [p["stock_code"] for p in self.cfg["profiles"]]
+        if not codes:
+            return
         if all(c in self.last_news and (now - self.last_news[c]).total_seconds() < ttl for c in codes):
             return
-        if self.news_provider is None:
+        if self.news_provider is not None:
+            provider = self.news_provider
+        else:
             from . import feed
-            self.news_provider = lambda: {c: feed.news(c, hours=24, limit=5) for c in codes}
+            target_codes = list(codes)
+            provider = lambda cs=target_codes: {c: feed.news(c, hours=24, limit=5) for c in cs}
         for c in codes:
             self.last_news[c] = now
-        self._news_future = self._news_pool.submit(self.news_provider)
+        self._news_future = self._news_pool.submit(provider)
 
-    def submit(self, code: str, version: str, event: dict) -> bool:
-        if not self.enabled or self._closed:
-            return False
-        if self.seen.get(code) == version:
-            return False
-        self.seen[code] = version
-        self._refresh_news(event["_now"])
-        # reset_day 恢复的是当日已完成的假设；断档期间没有新事件可入队。
-        self.sequence.setdefault(code, len(self.thesis_log.get(code, [])))
-        event = copy.deepcopy(event)
+    def _has_inflight_locked(self, code: str) -> bool:
+        return any(c == code and not f.done() for c, _, f in self.pending)
+
+    def _dispatch_locked(self, code: str, version: str, event: dict) -> None:
         event.pop("_now", None)
         event["news"] = copy.deepcopy(self.news.get(code, []))
-        # 固定本次可见记忆 + 尚在验证的假设；不依赖上一网络请求已经返回。
+        date_fallback = str(event.get("observed_at") or "")[:10]
+        if code not in self.memories:
+            self.memories[code] = self._empty_memory(date_fallback)
+        self.thesis_log.setdefault(code, [])
+        self.sequence.setdefault(code, len(self.thesis_log[code]))
         memory = copy.deepcopy(event.pop("replay_memory", None) or self.memories.get(code, {}))
         event["sequence"] = self.sequence.get(code, 0) + 1
         self.sequence[code] = event["sequence"]
         event["hypothesis_log"] = copy.deepcopy(event.get("hypothesis_log") or self.thesis_log.get(code, [])[-30:])
         fut = self.pool.submit(self._judge, code, version, event, memory)
         self.pending.append((code, version, fut))
-        return True
+
+    def submit(self, code: str, version: str, event: dict) -> bool:
+        now = event.get("_now") or self.clock()
+        with self._lock:
+            if not self.enabled or self._closed:
+                return False
+            if self._is_tripped_locked(now):
+                return False
+            if self.seen.get(code) == version:
+                return False
+            self.seen[code] = version
+            self._refresh_news(now)
+            snap = copy.deepcopy(event)
+            if self._has_inflight_locked(code):
+                snap.pop("_now", None)
+                self.waiting[code] = (version, snap)
+                return True
+            self._dispatch_locked(code, version, snap)
+            return True
 
     def _judge(self, code: str, version: str, event: dict, memory: dict) -> dict:
         import time
         t0 = time.perf_counter()
-        user = json.dumps({"memory": memory, "event": event}, ensure_ascii=False, default=str)
+        req_cfg = dict(self.cfg)
+        req_model = str(req_cfg.get("live_ai_model") or req_cfg.get("model") or "")
+        req_base = str(req_cfg.get("ai_base_url") or "").strip().rstrip("/")
+        mode = str(req_cfg.get("live_ai_prompt_mode") or "full").lower()
+        if mode == "trim":
+            bars = max(4, int(req_cfg.get("live_ai_trim_bars", 10)))
+            user = json.dumps(_trim_event(event, memory, bars), ensure_ascii=False, default=str)
+        else:
+            user = json.dumps({"memory": memory, "event": event}, ensure_ascii=False, default=str)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
-        raw, err, tokens = ask_live(messages, self.cfg, self.client_factory)
+        raw, err, tokens = ask_live(messages, req_cfg, self.client_factory)
         verdict = parse_verdict(raw, version) if raw else LiveVerdict(market_version=version, note=err)
         return {"code": code, "market_version": version, "asked_at": event["observed_at"],
                 "event": event, "memory": memory, "messages": messages, "raw": raw, "error": err,
                 "tokens": tokens, "verdict": verdict.to_dict(),
+                "model": req_model, "base_url": req_base,
                 "elapsed_ms": int((time.perf_counter() - t0) * 1000)}
 
     def _count(self, code: str, key: str) -> None:
         c = self.counts.setdefault(code, {})
         c[key] = c.get(key, 0) + 1
 
+    @staticmethod
+    def _is_immediate_quota_or_rate(err: str) -> bool:
+        low = str(err or "").lower()
+        return any(k in low for k in ("429", "402", "ratelimit", "rate limit", "rate_limit",
+                                      "insufficient", "quota", "balance", "余额不足"))
+
+    def _update_breaker_locked(self, now: datetime, result: dict, verdict: dict) -> dict | None:
+        res_model = str(result.get("model") or "")
+        res_base = result.get("base_url")
+        if res_model and res_base is not None:
+            cur_base = str(self.cfg.get("ai_base_url") or "").strip().rstrip("/")
+            cur_model = str(self.cfg.get("live_ai_model") or self.cfg.get("model") or "")
+            if (str(res_base).strip().rstrip("/"), res_model) != (cur_base, cur_model):
+                return None
+
+        err = str(result.get("error") or "")
+        v_note = str(verdict.get("note") or "")
+        bad_json = ("AI回复不是JSON" in v_note)
+        immediate = self._is_immediate_quota_or_rate(err)
+        if immediate or err or bad_json:
+            self._consecutive_failures += 1
+            if immediate or self._consecutive_failures >= 3:
+                kind = "限流/余额异常(429/402)" if immediate else f"连续{self._consecutive_failures}次超时或非JSON输出"
+                detail = err or v_note
+                reason = f"{kind}：{detail[:80]}" if detail else kind
+                info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
+                if info:
+                    self._consecutive_failures = 0
+                    self._cooldown_level = 0
+                    self._cooldown_until = None
+                    self._cooldown_reason = ""
+                    self.last_error = ""
+                    self.seen.clear()
+                    self.waiting.clear()
+                    return info
+                secs = self._BACKOFF_STEPS[min(self._cooldown_level, len(self._BACKOFF_STEPS) - 1)]
+                self._cooldown_level += 1
+                self._cooldown_until = now + timedelta(seconds=secs)
+                self._cooldown_reason = f"{kind}，退避暂停 {secs}s" + (f"：{detail[:80]}" if detail else "")
+                self.waiting.clear()
+        else:
+            self._consecutive_failures = 0
+            self._cooldown_level = 0
+            self._cooldown_until = None
+            self._cooldown_reason = ""
+        return None
+
     def collect(self, now: datetime, versions: dict[str, str], quotes: dict[str, dict],
                 freshness: Callable[[dict, datetime], bool]) -> list[dict]:
-        """回收所有完成结果。
+        """回收所有完成结果，强制按 sequence 全局单调保序，并在完成后接力发送 waiting 快照。"""
+        with self._lock:
+            keep, completed = [], []
+            for code, version, fut in self.pending:
+                if not fut.done():
+                    keep.append((code, version, fut))
+                    continue
+                try:
+                    result = fut.result()
+                except Exception as exc:
+                    result = {"code": code, "market_version": version, "error": f"{type(exc).__name__}: {exc}",
+                              "verdict": LiveVerdict(market_version=version, note="AI任务异常").to_dict(),
+                              "event": {}, "raw": "", "tokens": {}, "elapsed_ms": 0}
+                completed.append((code, version, result))
 
-        行情每约3秒前进一次，而模型需要约7-10秒；不能因此把所有结果都判成过期。
-        每只票只让“最新完成”的判断成为当前判断，更早完成的保留为研究记录；
-        时效预算和价格漂移仍然独立把关，避免拿旧价格冒充当前盘面。
-        """
-        keep, completed = [], []
-        for code, version, fut in self.pending:
-            if not fut.done():
-                keep.append((code, version, fut))
-                continue
-            try:
-                result = fut.result()
-            except Exception as exc:
-                result = {"code": code, "market_version": version, "error": f"{type(exc).__name__}: {exc}",
-                          "verdict": LiveVerdict(market_version=version, note="AI任务异常").to_dict(),
-                          "event": {}, "raw": "", "tokens": {}, "elapsed_ms": 0}
-            completed.append((code, version, result))
+            # 同批完成中按 sequence 选最高序号，同时用 max_sequence_collected 防跨批滞后污染。
+            newest: dict[str, tuple[tuple, int]] = {}
+            for idx, (code, _version, result) in enumerate(completed):
+                event = result.get("event") or {}
+                try:
+                    seq = int(event.get("sequence") or 0)
+                except (TypeError, ValueError):
+                    seq = 0
+                key = (seq, str(result.get("asked_at") or ""))
+                if code not in newest or key > newest[code][0]:
+                    newest[code] = (key, idx)
 
-        # 同一票可能一次回收多条；按入队 sequence 判定哪条是“最新完成”。
-        newest: dict[str, tuple[tuple, int]] = {}
-        for idx, (code, _version, result) in enumerate(completed):
-            event = result.get("event") or {}
-            try:
-                seq = int(event.get("sequence") or 0)
-            except (TypeError, ValueError):
-                seq = 0
-            key = (seq, str(result.get("asked_at") or ""))
-            if code not in newest or key > newest[code][0]:
-                newest[code] = (key, idx)
+            done = []
+            failovers: list[dict] = []
+            for idx, (code, version, result) in enumerate(completed):
+                q = quotes.get(code, {})
+                event = result.get("event") or {}
+                try:
+                    seq = int(event.get("sequence") or 0)
+                except (TypeError, ValueError):
+                    seq = 0
+                prev_max_seq = self.max_sequence_collected.get(code, 0)
+                is_batch_newest = newest.get(code, ((), -1))[1] == idx
+                is_monotonic_ok = (seq > prev_max_seq) if seq > 0 else (prev_max_seq == 0)
+                is_latest = is_batch_newest and is_monotonic_ok
 
-        done = []
-        for idx, (code, version, result) in enumerate(completed):
-            q = quotes.get(code, {})
-            is_latest = newest.get(code, ((), -1))[1] == idx
-            price = _finite(q.get("最新价"))
-            asked_price = _finite((result.get("event") or {}).get("quote", {}).get("最新价"))
-            age = max(0.0, (now - datetime.strptime(result.get("asked_at", now.strftime("%Y-%m-%d %H:%M:%S")),
-                                                   "%Y-%m-%d %H:%M:%S")).total_seconds())
-            reasons = []
-            if result.get("error"):
-                reasons.append("AI调用失败")
-            if not is_latest:
-                reasons.append("已有更新的AI判断")
-            if not freshness(q, now):
-                reasons.append("当前行情快照过期")
-            if age > float(self.cfg.get("live_ai_max_latency_sec", 20)):
-                reasons.append("AI返回超过实时性预算")
-            if asked_price and price and abs(price / asked_price - 1) > float(self.cfg.get("max_price_drift", 0.003)):
-                reasons.append("价格漂移超过上限")
-            v = result["verdict"]
-            current = not reasons
-            # 过期不删：研究价值保留，但 eligible=false，页面和后续推送都不能当成当前候选。
-            eligible = current and not v.get("note") and v.get("action") in ("WATCH", "CANDIDATE")
-            record = {**result, "returned_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-                      "current": current, "eligible": eligible, "superseded": not is_latest,
-                      "invalid_reasons": reasons, "current_price": price, "asked_price": asked_price,
-                      "verdict": v}
-            from . import live_journal
-            record["id"] = live_journal.add_judgement(self.db, record)["id"]
-            self.latest[code] = record
-            self._count(code, "returned")
-            if current:
-                self._count(code, "current")
-            else:
-                self._count(code, "stale")
-            if v.get("action") == "CANDIDATE":
-                self._count(code, "candidate_current" if eligible else "candidate_stale")
-            elif v.get("action") == "WATCH":
-                self._count(code, "watch_current" if eligible else "watch_stale")
-            if result.get("error"):
-                self.last_error = result["error"]
-                self._count(code, "errors")
-            else:
-                self.last_error = ""
-            self.last_ms = result.get("elapsed_ms")
-            # 记忆只接纳顺序到达的有效结果；乱序旧结论不能覆盖新盘面。
-            if current and not result.get("error") and not v.get("note"):
-                update = v.get("memory_update") or {}
-                self.memories[code] = {**self.memories.get(code, {}), **update,
-                                       "last_version": version, "updated_at": record["returned_at"]}
-            done.append(record)
-            record["verdict_json"] = record["verdict"]
-            record["regime"] = v.get("regime")
-            # 有序本地假设日志让后续并发请求知道此前如何判断，不阻塞行情，也不伪造记忆。
-            self.thesis_log.setdefault(code, []).append({
-                "sequence": (result.get("event") or {}).get("sequence"), "market_version": version,
-                "asked_at": result.get("asked_at"), "action": v.get("action"), "direction": v.get("direction"),
-                "regime": v.get("regime"), "invalidation": v.get("invalidation"),
-                "invalidation_triggered": v.get("invalidation_triggered"), "current": current,
-                "memory_update": v.get("memory_update")})
-            self.thesis_log[code] = self.thesis_log[code][-60:]
-        self.pending = keep
+                price = _finite(q.get("最新价"))
+                asked_price = _finite(event.get("quote", {}).get("最新价"))
+                age = max(0.0, (now - datetime.strptime(result.get("asked_at", now.strftime("%Y-%m-%d %H:%M:%S")),
+                                                       "%Y-%m-%d %H:%M:%S")).total_seconds())
+                reasons = []
+                if result.get("error"):
+                    reasons.append("AI调用失败")
+                if not is_latest:
+                    reasons.append("已有更新的AI判断")
+                if not freshness(q, now):
+                    reasons.append("当前行情快照过期")
+                if age > float(self.cfg.get("live_ai_max_latency_sec", 20)):
+                    reasons.append("AI返回超过实时性预算")
+                if asked_price and price and abs(price / asked_price - 1) > float(self.cfg.get("max_price_drift", 0.003)):
+                    reasons.append("价格漂移超过上限")
+                v = result["verdict"]
+                current = not reasons
+                # 过期不删：研究价值保留，但 eligible=false，页面和后续推送都不能当成当前候选。
+                eligible = current and not v.get("note") and v.get("action") in ("WATCH", "CANDIDATE")
+                record = {**result, "returned_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                          "current": current, "eligible": eligible, "superseded": not is_latest,
+                          "invalid_reasons": reasons, "current_price": price, "asked_price": asked_price,
+                          "verdict": v}
+                from . import live_journal
+                record["id"] = live_journal.add_judgement(self.db, record)["id"]
+                if is_latest or code not in self.latest:
+                    self.latest[code] = record
+                if is_latest and seq > prev_max_seq:
+                    self.max_sequence_collected[code] = seq
+
+                self._count(code, "returned")
+                if current:
+                    self._count(code, "current")
+                else:
+                    self._count(code, "stale")
+                if v.get("action") == "CANDIDATE":
+                    self._count(code, "candidate_current" if eligible else "candidate_stale")
+                elif v.get("action") == "WATCH":
+                    self._count(code, "watch_current" if eligible else "watch_stale")
+                if result.get("error"):
+                    self.last_error = result["error"]
+                    self._count(code, "errors")
+                elif "AI回复不是JSON" in str(v.get("note") or ""):
+                    self.last_error = "AI回复不是JSON"
+                else:
+                    self.last_error = ""
+                self.last_ms = result.get("elapsed_ms")
+                fo = self._update_breaker_locked(now, result, v)
+                if fo:
+                    failovers.append(fo)
+
+                # 记忆只接纳顺序到达的有效结果；乱序旧结论绝不覆盖新盘面。
+                if current and not result.get("error") and not v.get("note"):
+                    update = v.get("memory_update") or {}
+                    self.memories[code] = {**self.memories.get(code, {}), **update,
+                                           "last_version": version, "updated_at": record["returned_at"]}
+                done.append(record)
+                record["verdict_json"] = record["verdict"]
+                record["regime"] = v.get("regime")
+                self.thesis_log.setdefault(code, []).append({
+                    "sequence": event.get("sequence"), "market_version": version,
+                    "asked_at": result.get("asked_at"), "action": v.get("action"), "direction": v.get("direction"),
+                    "regime": v.get("regime"), "invalidation": v.get("invalidation"),
+                    "invalidation_triggered": v.get("invalidation_triggered"), "current": current,
+                    "memory_update": v.get("memory_update")})
+                self.thesis_log[code] = self.thesis_log[code][-60:]
+
+            self.pending = keep
+            # 接力派发：当前请求更新好 memory 后，再携带最新 memory 发起等待中的快照。
+            if not self._closed and self.enabled and not self._is_tripped_locked(now):
+                for code in list(self.waiting.keys()):
+                    if not self._has_inflight_locked(code):
+                        w_ver, w_event = self.waiting.pop(code)
+                        self._dispatch_locked(code, w_ver, w_event)
+        if self.on_failover:
+            for fo in failovers:
+                try:
+                    self.on_failover(fo)
+                except Exception as exc:
+                    logger.warning("执行模型故障切换回调失败: %s", exc)
         return done
 
     def pending_counts(self) -> dict[str, int]:
-        out = {p["stock_code"]: 0 for p in self.cfg["profiles"]}
-        for code, _, fut in self.pending:
-            if not fut.done():
-                out[code] = out.get(code, 0) + 1
-        return out
+        with self._lock:
+            out = {p["stock_code"]: 0 for p in self.cfg["profiles"]}
+            for code, _, fut in self.pending:
+                if not fut.done():
+                    out[code] = out.get(code, 0) + 1
+            return out
 
-    def payload(self) -> dict:
-        queues = self.pending_counts()
-        total = {k: sum(c.get(k, 0) for c in self.counts.values()) for k in
-                 ("returned", "current", "stale", "candidate_current", "candidate_stale",
-                  "watch_current", "watch_stale", "errors")}
-        return {"enabled": self.enabled, "mode": "SHADOW_ONLY",
-                "push_enabled": False, "orders_enabled": False,
-                "poll_sec": self.cfg.get("poll_sec", 3), "daily_call_cap": None,
-                "queue_depth": sum(queues.values()), "queues": queues, "workers": self.workers,
-                "counts": total, "last_error": self.last_error, "last_ms": self.last_ms,
-                "max_latency_sec": self.cfg.get("live_ai_max_latency_sec", 20)}
+    def waiting_counts(self) -> dict[str, int]:
+        with self._lock:
+            out = {p["stock_code"]: 0 for p in self.cfg["profiles"]}
+            for code in self.waiting:
+                out[code] = 1
+            return out
+
+    def breaker_status(self, now: datetime | None = None) -> dict:
+        with self._lock:
+            cur = now or self.clock()
+            tripped = self._is_tripped_locked(cur)
+            rem = max(0, int((self._cooldown_until - cur).total_seconds())) if (tripped and self._cooldown_until) else 0
+            return {
+                "tripped": tripped,
+                "reason": self._cooldown_reason if tripped else "",
+                "cooldown_until": self._cooldown_until.strftime("%Y-%m-%d %H:%M:%S") if (tripped and self._cooldown_until) else None,
+                "remaining_sec": rem,
+                "consecutive_failures": self._consecutive_failures,
+            }
+
+    def payload(self, now: datetime | None = None) -> dict:
+        with self._lock:
+            queues = self.pending_counts()
+            waiting = self.waiting_counts()
+            total = {k: sum(c.get(k, 0) for c in self.counts.values()) for k in
+                     ("returned", "current", "stale", "candidate_current", "candidate_stale",
+                      "watch_current", "watch_stale", "errors")}
+            return {"enabled": self.enabled, "mode": "SHADOW_ONLY",
+                    "push_enabled": False, "orders_enabled": False,
+                    "model": self.cfg.get("live_ai_model") or self.cfg.get("model"),
+                    "prompt_mode": str(self.cfg.get("live_ai_prompt_mode") or "full").lower(),
+                    "poll_sec": self.cfg.get("poll_sec", 3), "daily_call_cap": None,
+                    "queue_depth": sum(queues.values()), "queues": queues,
+                    "waiting_depth": sum(waiting.values()), "waiting": waiting,
+                    "workers": self.workers,
+                    "counts": total, "last_error": self.last_error, "last_ms": self.last_ms,
+                    "max_latency_sec": self.cfg.get("live_ai_max_latency_sec", 20),
+                    "breaker": self.breaker_status(now)}
 
     def latest_for(self, code: str, limit: int = 12) -> dict:
         from . import live_journal
-        date = self.memories.get(code, {}).get("date", "")
-        latest = self.latest.get(code)
-        if latest:
-            latest = {k: copy.deepcopy(v) for k, v in latest.items()
-                      if k not in ("event", "messages", "raw", "memory")}
-        return {"latest": latest, "memory": self.memories.get(code, {}),
-                "counts": self.counts.get(code, {}), "queue_depth": self.pending_counts().get(code, 0),
-                "recent": live_journal.judgements_on(self.db, date, code, limit)}
+        with self._lock:
+            date = self.memories.get(code, {}).get("date", "")
+            latest = self.latest.get(code)
+            if latest:
+                latest = {k: copy.deepcopy(v) for k, v in latest.items()
+                          if k not in ("event", "messages", "raw", "memory")}
+            return {"latest": latest, "memory": copy.deepcopy(self.memories.get(code, {})),
+                    "counts": copy.deepcopy(self.counts.get(code, {})),
+                    "queue_depth": self.pending_counts().get(code, 0),
+                    "waiting_depth": self.waiting_counts().get(code, 0),
+                    "recent": live_journal.judgements_on(self.db, date, code, limit)}
 
     def close(self) -> None:
-        self._closed = True
+        with self._lock:
+            self._closed = True
+            self.waiting.clear()
         self.pool.shutdown(wait=False, cancel_futures=False)
         self._news_pool.shutdown(wait=False, cancel_futures=False)

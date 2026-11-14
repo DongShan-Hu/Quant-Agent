@@ -46,6 +46,11 @@ data/*.json
 data/*.log
 data/*.qo.log
 data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/*.bak*
+data/*.before_import*
+*.qowatch
 mlruns/
 _diag_backfill.py
 _run_backfill.py

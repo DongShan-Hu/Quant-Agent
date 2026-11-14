@@ -43,8 +43,8 @@ Quant Agent 是一套基于 **LLM 多智能体辩论** 的量化交易决策辅�
 | 📊 量化验证 | v1快速回测 + v2(qlib正规回测) + Factor IC，三重交叉验证 |
 | 📈 可视化看板 | K线4合1(蜡烛图+MA+BOLL+MACD+RSI)、回测净值曲线、多空辩论卡片、实时资金流 |
 | 🔮 模拟盘 | 虚拟账户（100万初始资金），日线策略(规则/LLM) + 盘中AI做T |
-| 🧠 实时AI主判（影子） | 每个有效行情版本（约3秒数据源上限）直接交给 DeepSeek，带连续记忆、支持证据、反证和失效条件；只记录，不推送、不下单 |
-| 🎯 原规则AI审核（对照） | 三个硬算子触发后才唤醒 DeepSeek 风控，置信度 < 75 强制 PASS；保留推送 + 人工确认状态机 |
+| 🧠 实时AI主判（影子） | 每个有效行情版本（约3秒数据源上限）直接交给 AI（正常为 Magpie 的 WorkBuddy AI 默认混元通道；额度不足时可切 Magpie 的其他模型），带连续记忆、支持证据、反证和失效条件；只记录，不推送、不下单 |
+| 🎯 原规则AI审核（对照） | 三个硬算子触发后才唤醒 AI 风控（正常混元，可切 Magpie 模型），置信度 < 75 强制 PASS；保留推送 + 人工确认状态机 |
 | 📨 多渠道提醒 | 飞书 / 企业微信 / Server酱 / QQ邮箱 SMTP；凭证只写入本地 `data/ai_watch.json` |
 | 🗃️ 实时行情 | 腾讯行情(量比/换手/五档/内外盘/VWAP)，主域名异常时自动回退备用域名 |
 | 📱 Streamlit看板 | 双Tab：决策驾驶舱 + 模拟盘（实时盘面自动刷新） |
@@ -106,7 +106,7 @@ py -3.12 -m streamlit run quant_orchestrator/app.py
 
 **两条通道，职责分开：**
 
-1. **实时 AI 主判（影子）**：本股价格、五档、龙头/ETF/大盘和分钟路径每发生一次真实变化，就生成一个 `market_version` 入队交给 DeepSeek。模型先识别形态，输出 `PASS / WATCH / CANDIDATE`、方向、证据、反证、确认条件、失效条件、观察周期和记忆更新。它不经过三个硬算子，也没有每日 AI 次数上限。
+1. **实时 AI 主判（影子）**：本股价格、五档、龙头/ETF/大盘和分钟路径每发生一次真实变化，就生成一个 `market_version` 入队交给 AI。模型先识别形态，输出 `PASS / WATCH / CANDIDATE`、方向、证据、反证、确认条件、失效条件、观察周期和记忆更新。它不经过三个硬算子，也没有每日 AI 次数上限。
 2. **原规则 AI 审核（对照）**：三个硬算子（急跌错杀 / 龙头补涨 / 脉冲衰竭）触发后才调用 AI 风控，置信度 < 75 强制 PASS。批准后才会进入推送和人工确认状态机。
 
 影子通道的隔离边界：
@@ -114,9 +114,11 @@ py -3.12 -m streamlit run quant_orchestrator/app.py
 - 写入独立表 `live_ai_judgements`，不写正式 `signals`
 - `shadow_only=1`、`pushed=0`，**永不推送、永不下单**
 - 每个结果绑定行情版本；模型返回慢于 20 秒或盘口已变化时，只保留为研究记录，不能冒充当前判断
-- 默认走 DeepSeek 云端；把 `ai_base_url` 指向本机 Magpie 网关 `http://127.0.0.1:3425/v1`，即可使用 Magpie 已接入的 DeepSeek，无需真实 API Key
+- 默认走 DeepSeek 云端；把 `ai_base_url` 指向本机 Magpie 网关 `http://127.0.0.1:3425/v1`，即可使用 Magpie 已接入的混元/DeepSeek/Codex 等，无需真实 API Key
+- 正常本地配置使用 `workbuddy-ai/default-model`，并设 `live_ai_prompt_mode=trim`：只把送入模型的行情压到最近 10 根分钟线、4 条假设和前三档盘口，采样仍是每 3 秒，不降频，也不改硬算子。切回完整事实包把该值改为 `full`
+- 混元额度不足时，可把正式和影子都临时切到 `codex/gpt-6-luna`（已验证完整 JSON）；影子 24 并发、每次约 14–16 秒，需盯队列深度。若只想保守运行，也可以只切正式、设 `live_shadow_enabled=false` 暂停影子
 - 启动时恢复当天已完成的记忆，不恢复停机前的“当前候选”
-- 默认 12 个并发请求；队列深度和过期数量直接显示在驾驶舱，不静默降低采样频率
+- 并发数可配（本地 24，默认 12）；队列深度和过期数量直接显示在驾驶舱，不静默降低采样频率
 
 推送支持飞书、企业微信、Server酱和 QQ 邮箱 SMTP。QQ 邮箱填写的是 SMTP **授权码**，不是登录密码；凭证只保存在本地 `data/ai_watch.json`。
 
@@ -125,6 +127,13 @@ py -3.12 -m streamlit run quant_orchestrator/app.py
 ```powershell
 py -3.12 -m quant_orchestrator.watch shadow-report
 py -3.12 -m quant_orchestrator.watch.replay grade --date 2026-11-12
+```
+
+换电脑迁移全部设置、`.env` 与一致数据库热备份（AES-256-GCM 加密，不污染 Git）：
+
+```powershell
+py -3.12 -m quant_orchestrator.watch export-bundle --out watch-state.qowatch
+py -3.12 -m quant_orchestrator.watch import-bundle watch-state.qowatch
 ```
 
 ## 项目结构

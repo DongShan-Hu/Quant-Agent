@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
+from . import costs, settings
 from .settings import ROOT
 
 DB_PATH = ROOT / "data" / "ai_watch.db"
@@ -32,17 +33,21 @@ CREATE TABLE IF NOT EXISTS signals (
     fill_price REAL, fill_at TEXT, close_price REAL, close_at TEXT,
     v_result TEXT, v_net REAL, v_minutes REAL, graded INTEGER DEFAULT 0,
     cost_pct REAL, notional REAL, shares INTEGER,
-    ai_state TEXT, asked_at TEXT, ai_ms INTEGER);
+    ai_state TEXT, asked_at TEXT, ai_ms INTEGER, model TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_sig ON signals(date, code);
 CREATE INDEX IF NOT EXISTS idx_sig_graded ON signals(approved, graded, date);
 CREATE TABLE IF NOT EXISTS push_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, title TEXT, channel TEXT, ok INTEGER, error TEXT, ms INTEGER);
+CREATE TABLE IF NOT EXISTS auction_points (
+    date TEXT NOT NULL, code TEXT NOT NULL, hm INTEGER NOT NULL,
+    price REAL NOT NULL, chg REAL, volume REAL DEFAULT 0, phase TEXT NOT NULL,
+    PRIMARY KEY(date, code, hm));
 """
 
 # 旧库是 CREATE TABLE IF NOT EXISTS 建出来的，不会自动加列；启动时补一次。
 _MIGRATIONS = {
     "cost_pct": "REAL", "notional": "REAL", "shares": "INTEGER",
-    "ai_state": "TEXT", "asked_at": "TEXT", "ai_ms": "INTEGER",
+    "ai_state": "TEXT", "asked_at": "TEXT", "ai_ms": "INTEGER", "model": "TEXT",
 }
 
 
@@ -57,8 +62,14 @@ def _migrate(c: sqlite3.Connection) -> None:
 def conn(path: Path | None = None) -> sqlite3.Connection:
     path = path or DB_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(path), check_same_thread=False)
+    c = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
     c.row_factory = sqlite3.Row
+    try:
+        c.execute("PRAGMA busy_timeout=10000")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.DatabaseError:
+        pass
     c.executescript(SCHEMA)
     _migrate(c)
     from .live_journal import init as init_live
@@ -71,6 +82,31 @@ def add_snapshots(c: sqlite3.Connection, ts: str, rows: list[tuple]) -> None:
         c.executemany("INSERT INTO snapshots(ts, code, price, chg, volume, amount) VALUES (?,?,?,?,?,?)",
                       [(ts, *r) for r in rows])
         c.commit()
+
+
+def upsert_auction_point(c: sqlite3.Connection, date: str, code: str, hm_val: int,
+                         price: float, chg: float | None, volume: float, phase: str) -> None:
+    """持久化早盘/尾盘集合竞价分钟点，供当天重启或回看复原。"""
+    with LOCK:
+        c.execute(
+            "INSERT INTO auction_points(date, code, hm, price, chg, volume, phase) VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(date, code, hm) DO UPDATE SET price=excluded.price, chg=excluded.chg, "
+            "volume=excluded.volume, phase=excluded.phase",
+            (date, code, int(hm_val), float(price), chg, float(volume or 0.0), str(phase)),
+        )
+        c.commit()
+
+
+def auction_on(c: sqlite3.Connection, date: str, code: str) -> list[dict]:
+    """按分钟升序读取指定日期和标的的集合竞价记录。"""
+    if not date:
+        return []
+    with LOCK:
+        rows = c.execute(
+            "SELECT hm, price, chg, volume, phase FROM auction_points WHERE date=? AND code=? ORDER BY hm",
+            (date, code),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def add_signal(c: sqlite3.Connection, **kw) -> int:
@@ -104,6 +140,47 @@ def signals_on(c: sqlite3.Connection, date: str, code: str | None = None,
         args.append(int(approved))
     with LOCK:
         return [dict(r) for r in c.execute(q + " ORDER BY ts", args)]
+
+
+def unclosed_positions_before(c: sqlite3.Connection, date: str, code: str | None = None) -> list[dict]:
+    """查询早于 date 仍处于 IN_POSITION（已成交未了结）的隔夜遗留做 T 单（D-007）。"""
+    q = "SELECT * FROM signals WHERE date<? AND approved=1 AND fill_price IS NOT NULL AND state='IN_POSITION'"
+    args: list = [date]
+    if code:
+        q += " AND code=?"
+        args.append(code)
+    with LOCK:
+        return [dict(r) for r in c.execute(q + " ORDER BY date DESC, id DESC", args)]
+
+
+def ai_history_dates(c: sqlite3.Connection, limit: int = 30) -> list[str]:
+    """返回存在正式审核或实时影子 AI 分析的历史日期列表（倒序）。"""
+    sql = """
+        SELECT DISTINCT date FROM (
+            SELECT date FROM signals WHERE date <> ''
+            UNION
+            SELECT date FROM live_ai_judgements WHERE date <> '' AND source='live'
+        )
+        ORDER BY date DESC LIMIT ?
+    """
+    with LOCK:
+        return [r[0] for r in c.execute(sql, (int(limit),))]
+
+
+def signals_history(c: sqlite3.Connection, date: str, code: str | None = None,
+                    limit: int = 120) -> list[dict]:
+    """读取指定日期的正式规则 AI 审核记录（含批准与 PASS，裁掉大块原始上下文）。"""
+    cols = ("id, ts, date, code, name, op, side, price, target, stop, valid_until, "
+            "ai_action, ai_score, ai_reason, ai_note, ai_error, approved, state, "
+            "fill_price, close_price, v_result, v_net, v_minutes, graded, ai_ms, model")
+    q, args = f"SELECT {cols} FROM signals WHERE date=?", [date]
+    if code:
+        q += " AND code=?"
+        args.append(code)
+    q += " ORDER BY id DESC LIMIT ?"
+    args.append(int(limit))
+    with LOCK:
+        return [dict(r) for r in c.execute(q, args)]
 
 
 def ungraded(c: sqlite3.Connection, before: str | None = None, limit: int = 200) -> list[dict]:
@@ -171,11 +248,18 @@ def report(c: sqlite3.Connection, since: str | None = None) -> str:
     out = [f"{days[0]} ~ {days[-1]}，{len(days)} 个交易日；规则唤醒 AI {wakes[0]} 次，AI 批准 {wakes[1]} 次，"
            f"已对账 {len(rows)} 条，未对账 {ungraded_n} 条",
            f"系统信号（按触发价虚拟成交）：{_line(rows)}"]
-    real = [dict(r, real_net=((r["close_price"] / r["fill_price"] - 1) if r["side"] == "BUY_T"
-                              else (1 - r["close_price"] / r["fill_price"])))
-            for r in rows if r["fill_price"] and r["close_price"]]
+    real = []
+    for r in rows:
+        if r.get("fill_price") and r.get("close_price"):
+            gross = (r["close_price"] / r["fill_price"] - 1) if r["side"] == "BUY_T" else (1 - r["close_price"] / r["fill_price"])
+            cost_used = float(r["cost_pct"]) if r.get("cost_pct") is not None else costs.round_trip_pct(
+                settings.DEFAULT, r["fill_price"], r.get("shares")
+            )
+            real.append(dict(r, real_gross=gross, real_net=gross - cost_used, cost_used=cost_used))
     if real:
-        out.append(f"你实际操作（按你填的成交价，未扣费）：{len(real)} 次，平均 {sum(r['real_net'] for r in real) / len(real):+.2%}")
+        avg_net = sum(r["real_net"] for r in real) / len(real)
+        avg_gross = sum(r["real_gross"] for r in real) / len(real)
+        out.append(f"你实际操作（按你填的成交价，已扣往返成本）：{len(real)} 次，净均益 {avg_net:+.2%}（毛均益 {avg_gross:+.2%}）")
     for key, label in (("op", "分算子"), ("name", "分股票")):
         out.append(f"\n{label}：")
         for v in sorted({r[key] for r in rows}):

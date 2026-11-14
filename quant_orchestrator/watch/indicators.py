@@ -9,7 +9,7 @@
     speed3/5  3/5 分钟涨速
     vol_ratio3 最近 3 分钟成交量 / 此前每分钟均量×3
     pullback  距日内最高回落
-    ma20_5m   5 分钟 MA20（按 5 分钟采样、跨日）
+    ma20_5m   5 分钟 MA20（当日内按 5 分钟采样、不跨日）
     cross_up_vwap / cross_up_ma  刚向上突破分时均线 / 5 分钟 MA20
     stabilized 不再创新低（本分钟没有继续下跌，且不低于此前 3 分钟最低）
 """
@@ -52,15 +52,15 @@ def add(df: pd.DataFrame, is_index: bool = False, prev_close_today: float | None
     for n in (3, 5):
         df[f"speed{n}"] = df["close"] / g["close"].shift(n) - 1
     vol3 = g["volume"].transform(lambda s: s.rolling(3).sum())
-    before = g["volume"].transform(lambda s: s.shift(3).expanding().mean())
+    before = g["volume"].transform(lambda s: s.shift(3).rolling(20, min_periods=3).mean())
     df["vol_ratio3"] = vol3 / (3 * before.where(before > 0))
 
     df["day_high"] = g["high"].cummax()
     df["day_low"] = g["low"].cummin()
     df["pullback"] = df["close"] / df["day_high"] - 1
 
-    # 5 分钟 MA20：每 5 分钟取一个点、取最近 20 个，跨日连续（盘中没有 5 分钟 K 线也能算）
-    df["ma20_5m"] = sum(df["close"].shift(5 * k) for k in range(20)) / 20
+    # 5 分钟 MA20：仅当日内每 5 分钟取一个点、取最近 20 个，避免隔夜跳空扭曲均线
+    df["ma20_5m"] = g["close"].transform(lambda s: sum(s.shift(5 * k) for k in range(20)) / 20)
 
     g2 = df.groupby("day", sort=False)
     prev_c, prev_v, prev_m = g2["close"].shift(1), g2["vwap"].shift(1), g2["ma20_5m"].shift(1)

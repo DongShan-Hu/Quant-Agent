@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 import copy
+import math
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 
@@ -23,6 +25,86 @@ from . import brain, costs, feed, history, indicators, journal, live_brain, live
 from .settings import hm, symbols_of
 
 logger = get_logger(__name__)
+
+
+def _num(v, ndigits: int = 4) -> float | None:
+    """安全转为有限浮点数；NaN/Inf 一律转 None 避免污染 JSON。"""
+    if v is None or pd.isna(v):
+        return None
+    f = float(v)
+    return round(f, ndigits) if math.isfinite(f) else None
+
+
+def _pct(v, ndigits: int = 3) -> float | None:
+    """把小数比率转为百分数（0.0123 -> 1.23）。"""
+    if v is None or pd.isna(v):
+        return None
+    f = float(v) * 100.0
+    return round(f, ndigits) if math.isfinite(f) else None
+
+
+def _time_phase(t_hm: int) -> str:
+    """分时时段标记：pre(09:15-09:29 早盘竞价) / open(09:30 开盘撮合) / cont(盘中) / close(14:57-15:00 尾盘竞价)。"""
+    if t_hm < 930:
+        return "pre"
+    if t_hm == 930:
+        return "open"
+    if t_hm >= 1457:
+        return "close"
+    return "cont"
+
+
+def _chart_points(a: pd.DataFrame, prev_close: float) -> list[dict]:
+    """生成前端分时图序列：保留价格线并补齐涨跌幅%/偏离/指标/三锚对比与竞价时段标识。"""
+    base = _num(prev_close, 6) or 0.0
+    n = len(a)
+    col = lambda name: a[name] if name in a else [None] * n
+    up_s = a["close"].diff().fillna(0) >= 0
+    out: list[dict] = []
+    for t, c, v, vo, u, ma, chg, dev, pb, rsi, s3, lc, lpb, lvr, ec, es3, ic in zip(
+        a["datetime"], a["close"], col("vwap"), col("volume"), up_s,
+        col("ma20_5m"), col("chg"), col("dev"), col("pullback"), col("rsi"), col("speed3"),
+        col("l_chg"), col("l_pullback"), col("l_vol_ratio3"), col("e_chg"), col("e_speed3"), col("i_chg"),
+    ):
+        ts = pd.Timestamp(t)
+        cf = _num(c, 6)
+        vf = _num(v, 6)
+        chgf = _num(chg, 8)
+        devf = _num(dev, 8)
+        maf = _num(ma, 6)
+        vc = None
+        if chgf is not None and devf is not None and (1.0 + devf) != 0:
+            vc = _pct((1.0 + chgf) / (1.0 + devf) - 1.0)
+        elif vf is not None and base:
+            vc = _pct(vf / base - 1.0)
+        mac = _pct((maf / cf) * (1.0 + chgf) - 1.0) if (maf is not None and cf and chgf is not None) else None
+        out.append({
+            # 图表库按 UTC 显示时间：把北京时间直接当 UTC 秒数传过去，坐标轴上就是本地时间
+            "t": int((ts - pd.Timestamp("1970-01-01")).total_seconds()),
+            "p": cf if cf is not None else 0.0,
+            "v": vf,
+            "vol": float(vo) if vo is not None and not pd.isna(vo) else 0.0,
+            "up": bool(u),
+            "phase": _time_phase(int(ts.hour) * 100 + int(ts.minute)),
+            "l": _num(base * (1 + lc), 6) if (base and lc is not None and not pd.isna(lc)) else None,
+            "e": _num(base * (1 + ec), 6) if (base and ec is not None and not pd.isna(ec)) else None,
+            "i": _num(base * (1 + ic), 6) if (base and ic is not None and not pd.isna(ic)) else None,
+            "ma": _num(maf, 4),
+            "chg": _pct(chgf),
+            "vc": vc,
+            "mac": mac,
+            "dev": _pct(devf),
+            "pb": _pct(pb),
+            "rsi": _num(rsi, 1),
+            "s3": _pct(s3),
+            "lc": _pct(lc),
+            "lpb": _pct(lpb),
+            "lvr": _num(lvr, 2),
+            "ec": _pct(ec),
+            "es3": _pct(es3),
+            "ic": _pct(ic),
+        })
+    return out
 
 
 def _phase(t: int) -> str:
@@ -35,6 +117,91 @@ def _phase(t: int) -> str:
     if t < 1300:
         return "午休"
     return "已收盘"
+
+
+def _hm_ts(date_str: str, hm: int) -> int:
+    h, m = divmod(int(hm), 100)
+    ts = pd.Timestamp(f"{date_str} {h:02d}:{m:02d}:00")
+    return int((ts - pd.Timestamp("1970-01-01")).total_seconds())
+
+
+def _auction_quote_sample(q: dict, t_hm: int) -> tuple[float, float | None, float, str] | None:
+    """从实时盘口快照抽取集合竞价虚拟撮合价（09:15-09:29 早盘 / 14:57-14:59 尾盘）。
+
+    优先使用买一=卖一等值虚拟匹配价；09:25-09:29 无等值撮合时回退到今开/最新价。
+    为避免累计成交量拉爆右侧分钟柱状图缩放，虚拟撮合采样统一记 volume=0（实盘成交量以 09:30/15:00 分钟 bar 为准）。
+    """
+    if not isinstance(q, dict) or not q:
+        return None
+    if 915 <= t_hm < 930:
+        phase = "pre"
+    elif 1457 <= t_hm < 1500:
+        phase = "close"
+    else:
+        return None
+    try:
+        prev_close = float(q.get("昨收") or 0)
+        latest = float(q.get("最新价") or 0)
+        open_px = float(q.get("今开") or 0)
+    except (TypeError, ValueError):
+        return None
+    book = q.get("五档") or {}
+    bid1 = ask1 = 0.0
+    try:
+        bids = book.get("买") or []
+        asks = book.get("卖") or []
+        if bids:
+            bid1 = float(bids[0][0] or 0)
+        if asks:
+            ask1 = float(asks[0][0] or 0)
+    except (TypeError, ValueError, IndexError):
+        bid1 = ask1 = 0.0
+
+    px = 0.0
+    if bid1 > 0 and ask1 > 0 and abs(bid1 - ask1) < 1e-6:
+        px = bid1
+    elif phase == "pre":
+        px = open_px if t_hm >= 925 and open_px > 0 else latest
+    else:
+        px = latest
+
+    if px <= 0:
+        return None
+    chg = round((px / prev_close - 1.0) * 100.0, 2) if prev_close > 0 else None
+    return (round(px, 4), chg, 0.0, phase)
+
+
+def _auction_chart_point(date_str: str, row: dict, prev_chg: float | None = None) -> dict:
+    hm = int(row["hm"])
+    chg = row.get("chg")
+    chg_val = _num(chg, 2)
+    vol = float(row.get("volume") or 0.0)
+    up = True if chg_val is None else (chg_val >= prev_chg if prev_chg is not None else chg_val >= 0)
+    return {
+        "t": _hm_ts(date_str, hm),
+        "p": _num(row.get("price"), 4) or 0.0,
+        "v": None,
+        "vol": vol,
+        "up": up,
+        "phase": row.get("phase") or _time_phase(hm),
+        "l": None,
+        "e": None,
+        "i": None,
+        "ma": None,
+        "chg": chg_val,
+        "vc": None,
+        "mac": None,
+        "dev": None,
+        "pb": None,
+        "rsi": None,
+        "s3": None,
+        "lc": None,
+        "lpb": None,
+        "lvr": None,
+        "ec": None,
+        "es3": None,
+        "ic": None,
+    }
 
 
 def bid_support(q: dict) -> bool | None:
@@ -92,7 +259,11 @@ class Runtime:
         self.fired: list[str] = []
         self.row: dict = {}
         self.chart: list[dict] = []
+        self.chart_preview = False
+        self.preview_date: str | None = None
         self.stale = True
+        self.calibrating = False
+        self.overnight_positions: list[dict] = []
         self.timeline: list[str] = []
 
     def log(self, now: datetime, text: str) -> None:
@@ -101,9 +272,10 @@ class Runtime:
 
 
 class Engine:
-    def __init__(self, cfg: dict, db=None):
+    def __init__(self, cfg: dict, db=None, allow_preview_minutes: bool = False):
         self.cfg = cfg
         self.db = db or journal.conn()
+        self.allow_preview_minutes = bool(allow_preview_minutes)
         self.lock = threading.RLock()
         self.rt = {p["stock_code"]: Runtime(p) for p in cfg["profiles"]}
         self.quotes: dict[str, dict] = {}
@@ -129,65 +301,211 @@ class Engine:
         self.outbox: list[tuple[datetime, dict, str | None, int | None]] = []
         self._in_tick = False
         # 影子AI与正式规则通道隔离：独立队列、独立日志、独立计数，永不推送或下单。
-        self.live_shadow = live_brain.LiveShadow(cfg, self.db)
+        self.live_shadow = live_brain.LiveShadow(cfg, self.db, on_failover=self._handle_ai_failover)
         self.live_versions: dict[str, str] = {}
+        # 盘中高频快照记录每分钟真高低点，弥补腾讯分钟线只有 close 导致的回落失真。
+        self.bar_hl: dict[tuple[str, str], dict[int, list[float]]] = {}
+        self.live_extrema: dict[tuple[str, str], list[float]] = {}
+        # 集合竞价采集序列（09:15-09:29 早盘竞价 & 14:57-14:59 尾盘竞价匹配参考，不混入三算子 frames）
+        self.auction_bars: dict[tuple[str, str], dict[int, dict]] = {}
+        self._preview_tx_days: set[str] = set()
+        self._preview_tx_cache: dict[tuple[str, str], pd.DataFrame] = {}
+        self._watch_config_path: Path | None = None
+        self._config_mtime: float | None = None
+        self._last_config_check = 0.0
+        self._calib_pool = ThreadPoolExecutor(max_workers=1)
+        self._calib_futures: dict[str, Future] = {}
+        cal_cfg = cfg.get("trade_cal_path")
+        self.trade_cal_path: Path | None = Path(cal_cfg) if cal_cfg else None
+        self._clock_override: datetime | None = None
 
     # ------------------------------------------------------------------ #
     # 数据
     # ------------------------------------------------------------------ #
     def new_day(self, date: str) -> None:
-        self.date, self.trading_day, self.eod_done = date, None, None
-        self.eod_digest_sent = None
-        self.eod_failures = 0
-        self.eod_attempt = 0.0
-        self.frames = {}
-        self.outbox = []
-        self.live_versions = {}
-        self.live_shadow.reset_day(date)
+        with self.lock:
+            self.date, self.trading_day, self.eod_done = date, None, None
+            self.eod_digest_sent = None
+            self.eod_failures = 0
+            self.eod_attempt = 0.0
+            self.frames = {}
+            self.outbox = []
+            self.live_versions = {}
+            self.bar_hl = {k: v for k, v in self.bar_hl.items() if k[1] >= date}
+            self.live_extrema = {k: v for k, v in self.live_extrema.items() if k[1] >= date}
+            self.auction_bars = {k: v for k, v in self.auction_bars.items() if k[1] >= date}
+            self.live_shadow.reset_day(date)
+            now_dt = self._clock_override or datetime.now()
+            for r in self.rt.values():
+                r.reset()
+                # 检测前序交易日仍处于 IN_POSITION 的做T单（D-007：严禁静默清零忘记平仓）
+                prev_open = journal.unclosed_positions_before(self.db, date, r.code)
+                if prev_open:
+                    r.overnight_positions = [
+                        {"id": s["id"], "date": s["date"], "side": s["side"], "op": s.get("op"),
+                         "fill": float(s["fill_price"]), "shares": s.get("shares"),
+                         "target": s.get("target"), "stop": s.get("stop")}
+                        for s in prev_open
+                    ]
+                    first = prev_open[0]
+                    side_cn = "正T" if first["side"] == "BUY_T" else "倒T"
+                    r.log(now_dt, f"⚠️ 隔夜未平{side_cn}遗留（{len(prev_open)}笔，{first['date']} @ {float(first['fill_price']):.2f}）："
+                                  f"请先核对实盘持仓并点击了结，勿静默遗忘")
+                # 重启后把今天已经发生的次数恢复回来（每天最多 1 次实做 / 3 次信号）
+                today = journal.signals_on(self.db, date, r.code, approved=True)
+                r.signal_count = len(today)
+                r.t_count = sum(1 for s in today if s["fill_price"])
+                # 进程重启不能丢掉正在持仓的止盈止损，也不能把待确认信号变成孤儿。
+                open_pos = [s for s in today if s["fill_price"] and s["state"] == "IN_POSITION"]
+                open_pending = [s for s in today if s["state"] == "PENDING" and not s["fill_price"]]
+                if open_pos:
+                    s = open_pos[-1]
+                    r.position = {"id": s["id"], "side": s["side"], "op": s.get("op"),
+                                  "fill": float(s["fill_price"]), "shares": s["shares"],
+                                  "target": s["target"], "stop": s["stop"], "cost_pct": s["cost_pct"]}
+                    r.state = "IN_POSITION"
+                elif open_pending:
+                    s = open_pending[-1]
+                    if s["price"] and s["target"] and s["stop"]:
+                        try:
+                            expires_dt = datetime.strptime(s["valid_until"], "%Y-%m-%d %H:%M:%S")
+                        except (TypeError, ValueError):
+                            expires_dt = None
+                        r.pending = {
+                            "id": s["id"], "side": s["side"], "op": s["op"], "price": s["price"],
+                            "target": s["target"], "stop": s["stop"],
+                            "expires": expires_dt.strftime("%H:%M:%S") if expires_dt else "99:99:99",
+                            "expires_dt": expires_dt,
+                            "tp": abs(s["target"] / s["price"] - 1),
+                            "sl": abs(s["stop"] / s["price"] - 1)}
+                        r.state = "PENDING"
+            # AI 预算按“所有唤醒”恢复，包括 PASS 和失败；否则重启就能绕过上限。
+            self.ai_calls = len(journal.signals_on(self.db, date))
+            for s in settings.all_symbols(self.cfg):
+                df = history.load_store(s)
+                if df is not None:
+                    d = df[df["datetime"].dt.strftime("%Y-%m-%d") < date]
+                    keep = sorted(d["datetime"].dt.date.unique())[-2:]
+                    self.prev_days[s] = d[d["datetime"].dt.date.isin(keep)]
+                saved_auc = journal.auction_on(self.db, date, s)
+                if saved_auc:
+                    self.auction_bars[(s, date)] = {int(row["hm"]): row for row in saved_auc}
+            # 上次进程在收盘对账前退出：启动时把之前没对完的信号补上。
+            try:
+                for old_date in journal.ungraded_dates(self.db, before=date, limit=5):
+                    self.grade_date(old_date)
+            except Exception as exc:
+                logger.warning("启动补对账失败（下次收盘再试）: %s", exc)
+            self._seed_preview_charts()
+
+    def _seed_preview_charts(self) -> None:
+        """盘前/休市无当日实时分时时，用最近一个完整交易日历史分时填充可视化预看曲线（只看图，不触发规则/AI）。"""
+        pending_r: list[tuple[Runtime, str]] = []
+        fetch_targets: dict[str, str] = {}
         for r in self.rt.values():
-            r.reset()
-            # 重启后把今天已经发生的次数恢复回来（每天最多 1 次实做 / 3 次信号）
-            today = journal.signals_on(self.db, date, r.code, approved=True)
-            r.signal_count = len(today)
-            r.t_count = sum(1 for s in today if s["fill_price"])
-            # 进程重启不能丢掉正在持仓的止盈止损，也不能把待确认信号变成孤儿。
-            open_pos = [s for s in today if s["fill_price"] and s["state"] == "IN_POSITION"]
-            open_pending = [s for s in today if s["state"] == "PENDING" and not s["fill_price"]]
-            if open_pos:
-                s = open_pos[-1]
-                r.position = {"id": s["id"], "side": s["side"], "fill": float(s["fill_price"]),
-                              "shares": s["shares"], "target": s["target"], "stop": s["stop"],
-                              "cost_pct": s["cost_pct"]}
-                r.state = "IN_POSITION"
-            elif open_pending:
-                s = open_pending[-1]
-                if s["price"] and s["target"] and s["stop"]:
+            if r.chart:
+                continue
+            raw_stock = self.prev_days.get(r.code)
+            if raw_stock is None or raw_stock.empty:
+                continue
+            if any(self.prev_days.get(r.syms[role]) is None or self.prev_days.get(r.syms[role]).empty
+                   for role in ("stock", "leader", "etf", "index")):
+                continue
+            latest_day_str = str(raw_stock["datetime"].dt.strftime("%Y-%m-%d").max())
+            day_count = int((raw_stock["datetime"].dt.strftime("%Y-%m-%d") == latest_day_str).sum())
+            pending_r.append((r, latest_day_str))
+            # 本地 parquet（新浪源）通常缺 09:30 开盘与 14:58-14:59 尾盘竞价（共 238 根）；
+            # 若开启线上预览补全且本地不足 240 根，则并发抓一次腾讯分钟线还原完整 242 根同花顺视角。
+            if self.allow_preview_minutes and day_count < 240:
+                for role in ("stock", "leader", "etf", "index"):
+                    sym = r.syms[role]
+                    if (sym, latest_day_str) not in self._preview_tx_cache and f"{sym}:{latest_day_str}" not in self._preview_tx_days:
+                        fetch_targets.setdefault(sym, latest_day_str)
+
+        if fetch_targets:
+            futs = {self.fetch_pool.submit(feed.minutes, sym): (sym, day_str)
+                    for sym, day_str in fetch_targets.items()}
+            for fut, (sym, day_str) in futs.items():
+                try:
+                    tdf = fut.result(timeout=8)
+                except Exception as exc:
+                    logger.debug("历史预览补全腾讯分钟线跳过 %s: %s", sym, exc)
+                    continue
+                self._preview_tx_days.add(f"{sym}:{day_str}")
+                if tdf is None or tdf.empty:
+                    continue
+                raw_date = str(tdf.attrs.get("date") or "").replace("-", "")
+                tx_day_str = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 else ""
+                if tx_day_str == day_str and len(tdf) >= 240:
                     try:
-                        expires_dt = datetime.strptime(s["valid_until"], "%Y-%m-%d %H:%M:%S")
-                    except (TypeError, ValueError):
-                        expires_dt = None
-                    r.pending = {
-                        "id": s["id"], "side": s["side"], "op": s["op"], "price": s["price"],
-                        "target": s["target"], "stop": s["stop"],
-                        "expires": expires_dt.strftime("%H:%M:%S") if expires_dt else "99:99:99",
-                        "expires_dt": expires_dt,
-                        "tp": abs(s["target"] / s["price"] - 1),
-                        "sl": abs(s["stop"] / s["price"] - 1)}
-                    r.state = "PENDING"
-        # AI 预算按“所有唤醒”恢复，包括 PASS 和失败；否则重启就能绕过上限。
-        self.ai_calls = len(journal.signals_on(self.db, date))
-        for s in settings.all_symbols(self.cfg):
-            df = history.load_store(s)
-            if df is not None:
-                d = df[df["datetime"].dt.strftime("%Y-%m-%d") < date]
-                keep = sorted(d["datetime"].dt.date.unique())[-2:]
-                self.prev_days[s] = d[d["datetime"].dt.date.isin(keep)]
-        # 上次进程在收盘对账前退出：启动时把之前没对完的信号补上。
-        try:
-            for old_date in journal.ungraded_dates(self.db, before=date, limit=5):
-                self.grade_date(old_date)
-        except Exception as exc:
-            logger.warning("启动补对账失败（下次收盘再试）: %s", exc)
+                        self._preview_tx_cache[(sym, day_str)] = indicators.from_tencent(tdf, day_str)
+                    except Exception as exc:
+                        logger.debug("腾讯分钟线转换预览帧跳过 %s: %s", sym, exc)
+
+        for r, latest_day_hint in pending_r:
+            try:
+                raws = []
+                for role in ("stock", "leader", "etf", "index"):
+                    sym = r.syms[role]
+                    orig = self.prev_days[sym]
+                    tx_day = self._preview_tx_cache.get((sym, latest_day_hint))
+                    if tx_day is not None and not tx_day.empty:
+                        prior_only = orig[orig["datetime"].dt.strftime("%Y-%m-%d") < latest_day_hint]
+                        keep_cols = [c for c in tx_day.columns if c in prior_only.columns]
+                        raws.append(pd.concat([prior_only[keep_cols], tx_day[keep_cols]], ignore_index=True))
+                    else:
+                        raws.append(orig)
+                inds = [indicators.add(df, is_index=(role == "index"))
+                        for df, role in zip(raws, ("stock", "leader", "etf", "index"))]
+                a = rules.align(*inds)
+                if a.empty:
+                    continue
+                latest_day = a["day"].max()
+                day_a = a[a["day"] == latest_day]
+                if day_a.empty:
+                    continue
+                prior = inds[0][inds[0]["day"] < latest_day]
+                prev_close = _num(prior["close"].iloc[-1], 6) if len(prior) else (_num(day_a["close"].iloc[0], 6) or 0.0)
+                base_pts = _chart_points(day_a, prev_close or 0.0)
+                # 若指数或参考标的个别竞价分钟缺 bar 被内连接筛掉，从个股指标中补回开盘/尾盘竞价分钟点
+                stock_day = inds[0][inds[0]["day"] == latest_day]
+                if len(stock_day) > len(base_pts):
+                    by_t = {int(pt["t"]): pt for pt in base_pts}
+                    prev_p = float(prev_close or 0.0)
+                    for _, srow in stock_day.iterrows():
+                        ts = srow["datetime"]
+                        t_sec = int((ts - pd.Timestamp("1970-01-01")).total_seconds())
+                        hm = int(ts.hour) * 100 + int(ts.minute)
+                        cf = _num(srow.get("close"), 4)
+                        if t_sec not in by_t and cf and (hm == 930 or hm >= 1457):
+                            vf = _num(srow.get("vwap"), 4)
+                            maf = _num(srow.get("ma20_5m"), 4)
+                            vo = float(srow.get("volume") or 0.0)
+                            base = float(prev_close or cf or 0.0)
+                            chg = round((cf / base - 1.0) * 100.0, 2) if base else None
+                            vc = round((vf / base - 1.0) * 100.0, 2) if (base and vf) else None
+                            mac = round((maf / base - 1.0) * 100.0, 2) if (base and maf) else None
+                            dev = round((cf / vf - 1.0) * 100.0, 2) if vf else None
+                            by_t[t_sec] = {
+                                "t": t_sec, "p": cf, "v": vf, "vol": vo,
+                                "up": bool(cf >= prev_p), "phase": _time_phase(hm),
+                                "l": None, "e": None, "i": None, "ma": maf,
+                                "chg": chg, "vc": vc, "mac": mac, "dev": dev,
+                                "pb": None, "rsi": None, "s3": None, "lc": None,
+                                "lpb": None, "lvr": None, "ec": None, "es3": None, "ic": None,
+                            }
+                        if cf:
+                            prev_p = cf
+                    base_pts = [by_t[k] for k in sorted(by_t)]
+                r.chart = base_pts
+                r.chart_preview = True
+                r.preview_date = str(latest_day)
+                if r.preview_date and (r.code, r.preview_date) not in self.auction_bars:
+                    saved_auc = journal.auction_on(self.db, r.preview_date, r.code)
+                    if saved_auc:
+                        self.auction_bars[(r.code, r.preview_date)] = {int(row["hm"]): row for row in saved_auc}
+            except Exception as exc:
+                logger.debug("历史预览分时生成跳过 %s: %s", r.code, exc)
 
     def fetch_quotes(self) -> dict[str, dict]:
         """网络请求，必须在引擎锁外调用。"""
@@ -199,6 +517,8 @@ class Engine:
             return
         self.quotes.update(q)
         self.last_quote = time.time()
+        for sym, item in q.items():
+            self._record_quote_hl(sym, item, now)
         dates = [feed.quote_date(x) for x in q.values()]
         t = hm(now.strftime("%H:%M"))
         if any(d == self.date for d in dates):
@@ -208,6 +528,91 @@ class Engine:
             if parsed and all(d != self.date for d in parsed):
                 # 09:35 后仍然只有昨天的时间戳，才认定休市；盘前缺失一律保持未知。
                 self.trading_day = False
+
+    def _record_quote_hl(self, sym: str, q: dict, now: datetime) -> None:
+        if not self.date or not isinstance(q, dict) or not q:
+            return
+        q_date = feed.quote_date(q)
+        if q_date and q_date != self.date:
+            return
+        try:
+            px = float(q.get("最新价") or 0)
+            q_hi = float(q.get("最高") or 0)
+            q_lo = float(q.get("最低") or 0)
+        except (TypeError, ValueError):
+            return
+        ts = feed.quote_ts(q) or now
+        if ts.strftime("%Y-%m-%d") != self.date:
+            return
+        b_hm = ts.hour * 100 + ts.minute
+        key = (sym, self.date)
+        if q_hi > 0:
+            ext = self.live_extrema.setdefault(key, [0.0, 0.0])
+            ext[0] = max(ext[0], q_hi)
+            if q_lo > 0:
+                ext[1] = q_lo if ext[1] <= 0 else min(ext[1], q_lo)
+        if px > 0:
+            bars = self.bar_hl.setdefault(key, {})
+            hi, lo = bars.get(b_hm, (px, px))
+            bars[b_hm] = [max(hi, px), min(lo, px)]
+        sample = _auction_quote_sample(q, b_hm)
+        if sample is not None:
+            auc_px, auc_chg, auc_vol, auc_phase = sample
+            bucket = self.auction_bars.setdefault(key, {})
+            prev_row = bucket.get(b_hm)
+            row = {
+                "hm": b_hm,
+                "price": auc_px,
+                "chg": auc_chg,
+                "volume": auc_vol,
+                "phase": auc_phase,
+            }
+            if prev_row != row:
+                bucket[b_hm] = row
+                try:
+                    journal.upsert_auction_point(
+                        self.db, self.date, sym, b_hm, auc_px, auc_chg, auc_vol, auc_phase
+                    )
+                except Exception as exc:
+                    logger.debug("集合竞价采样落库跳过 %s %s: %s", sym, b_hm, exc)
+
+    def _merge_auction_points(self, base_chart: list[dict], code: str, date_str: str,
+                              allow_live_close: bool = False) -> list[dict]:
+        auc = self.auction_bars.get((code, date_str)) or {}
+        if not auc or not date_str:
+            return list(base_chart)
+        by_t = {int(pt["t"]): pt for pt in base_chart}
+        ts_1500 = _hm_ts(date_str, 1500)
+        can_live_close = allow_live_close and (not base_chart or int(base_chart[-1]["t"]) < ts_1500)
+        prev_chg: float | None = None
+        for hm in sorted(auc):
+            row = auc[hm]
+            ph = row.get("phase") or _time_phase(hm)
+            if ph == "close" and not can_live_close:
+                continue
+            t_sec = _hm_ts(date_str, hm)
+            if t_sec in by_t:
+                prev_chg = by_t[t_sec].get("chg")
+                continue
+            pt = _auction_chart_point(date_str, row, prev_chg=prev_chg)
+            by_t[t_sec] = pt
+            if pt.get("chg") is not None:
+                prev_chg = float(pt["chg"])
+        return [by_t[t] for t in sorted(by_t)]
+
+    def _compose_payload_chart(self, r: Runtime) -> tuple[list[dict], bool, str | None]:
+        if r.chart_preview or not r.chart:
+            today_auc = self.auction_bars.get((r.code, self.date or "")) or {}
+            has_today_pre = any((row.get("phase") or _time_phase(hm)) == "pre" for hm, row in today_auc.items())
+            if has_today_pre and self.date:
+                live_pre = self._merge_auction_points([], r.code, self.date, allow_live_close=False)
+                return live_pre, False, None
+            if r.preview_date:
+                merged = self._merge_auction_points(r.chart, r.code, r.preview_date, allow_live_close=False)
+                return merged, bool(r.chart_preview and merged), r.preview_date
+            return list(r.chart), bool(r.chart_preview), r.preview_date
+        merged = self._merge_auction_points(r.chart, r.code, self.date or "", allow_live_close=True)
+        return merged, False, None
 
     def refresh_quotes(self, now: datetime | None = None) -> None:
         """兼容旧调用：拉取并应用（网络部分仍在调用方线程）。"""
@@ -235,6 +640,30 @@ class Engine:
                 logger.warning("%s 分时返回的是 %s，不是今天 %s，丢弃", s, actual, self.date)
                 continue
             today = indicators.from_tencent(m, self.date)
+            for col in ("high", "low"):
+                if col not in today.columns:
+                    today[col] = today["close"]
+            if self.date and len(today):
+                key = (s, self.date)
+                bars = self.bar_hl.get(key)
+                if bars:
+                    hi_idx = today.columns.get_loc("high")
+                    lo_idx = today.columns.get_loc("low")
+                    hms = today["datetime"].dt.hour * 100 + today["datetime"].dt.minute
+                    for i, b_hm in enumerate(hms):
+                        hl = bars.get(int(b_hm))
+                        if hl is not None:
+                            today.iat[i, hi_idx] = max(float(today.iat[i, hi_idx]), hl[0])
+                            today.iat[i, lo_idx] = min(float(today.iat[i, lo_idx]), hl[1])
+                ext = self.live_extrema.get(key)
+                if ext:
+                    last_i = len(today) - 1
+                    if ext[0] > 0:
+                        hi_idx = today.columns.get_loc("high")
+                        today.iat[last_i, hi_idx] = max(float(today.iat[last_i, hi_idx]), ext[0])
+                    if ext[1] > 0:
+                        lo_idx = today.columns.get_loc("low")
+                        today.iat[last_i, lo_idx] = min(float(today.iat[last_i, lo_idx]), ext[1])
             prev = self.prev_days.get(s)
             df = pd.concat([prev, today]) if prev is not None and len(prev) else today
             q = self.quotes.get(s, {})
@@ -275,15 +704,41 @@ class Engine:
         return ts.date() == now.date() and -30 <= age <= float(self.cfg.get("max_quote_age_sec", 90))
 
     # ------------------------------------------------------------------ #
+    # AI 运行时段门禁：A股开盘日 + 09:15-15:30（避免盘外/节假日空跑 token）
+    # ------------------------------------------------------------------ #
+    def _ai_window_bounds(self) -> tuple[str, str, int, int]:
+        start_s = str(self.cfg.get("ai_run_start") or "09:15")
+        end_s = str(self.cfg.get("ai_run_end") or "15:30")
+        return start_s, end_s, hm(start_s), hm(end_s)
+
+    def _is_closed_calendar_day(self, now: datetime) -> tuple[bool, str]:
+        if now.weekday() >= 5:
+            return True, "周末休市"
+        cal = history.is_calendar_open_day(now.strftime("%Y-%m-%d"), self.trade_cal_path)
+        if cal is False:
+            return True, "A股节假日休市"
+        if self.trading_day is False:
+            return True, "非A股交易日（休市）"
+        return False, ""
+
+    def ai_window_status(self, now: datetime | None = None) -> tuple[bool, str]:
+        """判断当前时刻是否允许自动运行 AI（仅限 A 股开盘日 ai_run_start~ai_run_end）。"""
+        now = now or self._clock_override or datetime.now()
+        closed, reason = self._is_closed_calendar_day(now)
+        start_s, end_s, start_hm, end_hm = self._ai_window_bounds()
+        if closed:
+            return False, f"{reason}，暂停 AI 避免空跑 token"
+        t = hm(now.strftime("%H:%M"))
+        if t < start_hm or t > end_hm:
+            return False, f"非开盘时段（仅 {start_s}-{end_s} 运行 AI，当前暂停省 token）"
+        return True, f"A股开盘运行中（{start_s}-{end_s}）"
+
+    # ------------------------------------------------------------------ #
     # 实时AI主判（影子）→ 与下面的规则审核通道完全分开
     # ------------------------------------------------------------------ #
     def submit_live(self, now: datetime) -> None:
-        """把每个有效行情变化排队给AI。没有固定分析周期，也没有每日调用上限。
-
-        初次分时尚未就绪时先等数据；不是用阈值筛选行情，而是避免让模型在缺失
-        龙头/ETF/大盘或量价历史时猜测。入队后即使随后过期也保留研究记录。
-        """
-        if not self.live_shadow.enabled:
+        """把每个有效行情变化排队给AI。仅在 A 股开盘日规定时段（默认 09:15-15:30）内提交，避免空跑 token。"""
+        if not self.live_shadow.enabled or not self.ai_window_status(now)[0]:
             return
         for r in self.rt.values():
             frames = {k: self.frames.get(s) for k, s in r.syms.items()}
@@ -301,7 +756,10 @@ class Engine:
             self.live_shadow.submit(r.code, version, event)
 
     def collect_live(self, now: datetime) -> None:
-        self.live_shadow.collect(now, self.live_versions, self.quotes, self._quote_fresh)
+        with self.lock:
+            versions = dict(self.live_versions)
+            quotes = copy.deepcopy(self.quotes)
+        self.live_shadow.collect(now, versions, quotes, self._quote_fresh)
 
     def close(self) -> None:
         """服务退出时停止接收新事件；已完成的网络请求由worker自行回收/退出。"""
@@ -309,11 +767,13 @@ class Engine:
         self.pool.shutdown(wait=False, cancel_futures=False)
         self.fetch_pool.shutdown(wait=False, cancel_futures=False)
         self.push_pool.shutdown(wait=False, cancel_futures=False)
+        self._calib_pool.shutdown(wait=False, cancel_futures=False)
 
     # ------------------------------------------------------------------ #
     # 规则 → AI（保留作对照，不是实时AI的准入门槛）
     # ------------------------------------------------------------------ #
     def evaluate(self, now: datetime, allow_ai: bool) -> None:
+        allow_ai = bool(allow_ai and self.ai_window_status(now)[0])
         for r in self.rt.values():
             fr = [self.frames.get(r.syms[k]) for k in ("stock", "leader", "etf", "index")]
             if any(f is None or f.empty or not self._frame_fresh(f, now) for f in fr):
@@ -325,6 +785,16 @@ class Engine:
             th = r.p["historical_thresholds"]
             q = self.quotes.get(r.code, {})
             if not self._quote_fresh(q, now):
+                # 收盘撮合结算窗（>= 15:00）：若分钟线刚拉到今天最新收盘序列但行情快照时间戳停在收市前，
+                # 仍允许把终盘 14:57-15:00 同步进分时图，同时保持 fail-closed 不触发任何交易信号。
+                q_day = feed.quote_date(q)
+                if hm(now.strftime("%H:%M")) >= 1500 and (not q_day or q_day == now.strftime("%Y-%m-%d")):
+                    a_close = rules.align(*fr)
+                    if len(a_close):
+                        prev_close = _num(q.get("昨收"), 6) or _num(a_close["close"].iloc[-1], 6) or 0.0
+                        r.chart = _chart_points(a_close, prev_close)
+                        r.chart_preview = False
+                        r.preview_date = None
                 r.stale = True
                 r.fired = []
                 r.checks = {}
@@ -337,14 +807,13 @@ class Engine:
                      for k, v in last.items() if k not in ("datetime", "day")}
             r.checks = rules.checks(last, th, self.cfg, bs)
             r.fired = rules.fired(last)
-            prev_close = q.get("昨收") or float(last["close"])
-            # 图表库按 UTC 显示时间：把北京时间直接当 UTC 秒数传过去，坐标轴上就是本地时间
-            r.chart = [{"t": int((pd.Timestamp(t) - pd.Timestamp("1970-01-01")).total_seconds()),
-                        "p": float(c), "v": float(v), "vol": float(vo), "up": bool(u),
-                        "l": float(prev_close * (1 + lc)) if pd.notna(lc) else None}
-                       for t, c, v, vo, u, lc in zip(a["datetime"], a["close"], a["vwap"], a["volume"],
-                                                     a["close"].diff().fillna(0) >= 0, a["l_chg"])]
-            if not allow_ai or r.state != "IDLE" or r.ai_busy:
+            prev_close = _num(q.get("昨收"), 6) or _num(last["close"], 6) or 0.0
+            r.chart = _chart_points(a, prev_close)
+            r.chart_preview = False
+            r.preview_date = None
+            if r.calibrating:
+                r.fired = []
+            if not allow_ai or r.calibrating or r.state != "IDLE" or r.ai_busy:
                 continue
             if r.t_count >= self.cfg["max_t_per_day"] or r.signal_count >= self.cfg["max_signals_per_day"]:
                 continue
@@ -374,6 +843,8 @@ class Engine:
         checks_snapshot = copy.deepcopy(r.checks.get(op, []))
         trigger_price = float(q.get("最新价") or last.get("close") or 0)
         asked_at, day = now, self.date
+        req_cfg = dict(self.cfg)
+        req_model = str(req_cfg.get("model") or "")
         self.ai_calls += 1
         r.ai_busy = True
         r.log(now, f"{op} 触发 → 唤醒 AI 审核")
@@ -384,14 +855,14 @@ class Engine:
             def done(raw, err, verdict, ctx=""):
                 return {"op": op, "side": side, "ctx": ctx, "raw": raw, "err": err, "verdict": verdict,
                         "stat": stat, "row": row_snapshot, "asked_at": asked_at, "day": day,
-                        "trigger_price": trigger_price,
+                        "trigger_price": trigger_price, "model": req_model,
                         "elapsed_ms": int((time.perf_counter() - t0) * 1000)}
 
             try:
                 news = feed.news(r.code, hours=24, limit=5)
                 ctx = brain.build_context(asked_at.strftime("%H:%M"), r.p, op, side, row_snapshot,
                                           checks_snapshot, stat, q, news, th)
-                raw, err = brain.ask(ctx, self.cfg)
+                raw, err = brain.ask(ctx, req_cfg)
                 v = (brain.parse(raw, side, self.cfg["ai_min_score"], th["target_profit_rate"],
                                  th["hard_stop_loss"]) if raw else brain.Verdict(note=err or "AI 无回复"))
                 return done(raw, err, v, ctx)
@@ -424,6 +895,10 @@ class Engine:
                 if res.get("err"):
                     self.ai_available = False
                     self.last_ai_error = res["err"]
+                    if live_brain.LiveShadow._is_immediate_quota_or_rate(res["err"]):
+                        fo = llm.apply_failover_plan(self.cfg, res["err"], channel="formal", now=now)
+                        if fo:
+                            self._handle_ai_failover(fo)
                 else:
                     self.ai_available = True
                     self.last_ai_error = ""
@@ -492,7 +967,8 @@ class Engine:
             hist_n=stat.get("n"), hist_win=stat.get("win_rate"), approved=int(approved), pushed=0,
             state="PENDING" if approved else "PASS", cost_pct=cost_pct, notional=notional,
             shares=shares_hint, ai_state=ai_state,
-            asked_at=asked_at.strftime("%Y-%m-%d %H:%M:%S"), ai_ms=res.get("elapsed_ms"))
+            asked_at=asked_at.strftime("%Y-%m-%d %H:%M:%S"), ai_ms=res.get("elapsed_ms"),
+            model=str(res.get("model") or self.cfg.get("model") or ""))
         r.verdict = {"id": sid, "time": now.strftime("%H:%M:%S"), "op": res["op"], "side": side, **v.to_dict(),
                      "approved": approved, "price": price, "target": target, "stop": stop,
                      "cost_pct": cost_pct, "notional": notional, "ai_state": ai_state}
@@ -624,15 +1100,16 @@ class Engine:
                         size = f"{shares} 股" if shares else "默认名义金额"
                         return (f"按{size}算，往返成本 {cost_pct:.2%} 已经吃掉 "
                                 f"{tp or 0:.2%} 止盈，这一单别做")
-                    r.position = {"id": sid, "side": r.pending["side"], "fill": fill, "shares": shares,
-                                  "target": round(fill * (1 + tp if buy else 1 - tp), 2),
-                                  "stop": round(fill * (1 - sl if buy else 1 + sl), 2),
-                                  "cost_pct": cost_pct}
+                    target_px = round(fill * (1 + tp if buy else 1 - tp), 2)
+                    stop_px = round(fill * (1 - sl if buy else 1 + sl), 2)
+                    r.position = {"id": sid, "side": r.pending["side"], "op": r.pending.get("op"),
+                                  "fill": fill, "shares": shares,
+                                  "target": target_px, "stop": stop_px, "cost_pct": cost_pct}
                     r.pending, r.state = None, "IN_POSITION"
                     r.t_count += 1
                     journal.update_signal(self.db, sid, fill_price=fill, fill_at=now.strftime("%Y-%m-%d %H:%M:%S"),
                                           state="IN_POSITION", shares=shares, cost_pct=cost_pct,
-                                          notional=notional)
+                                          notional=notional, target=target_px, stop=stop_px)
                     r.log(now, f"你确认已成交 @ {fill:.2f}，进入持仓待了结：止盈 {r.position['target']:.2f} / "
                                f"止损 {r.position['stop']:.2f} / {self.cfg['force_close_at']} 强平")
                     return "ok"
@@ -656,16 +1133,28 @@ class Engine:
 
     def close_manual(self, sid: int, price: float | None = None) -> str:
         with self.lock:
+            now = datetime.now()
             for r in self.rt.values():
                 if r.position and r.position["id"] == sid:
                     px = float(price or self.quotes.get(r.code, {}).get("最新价") or r.position["fill"])
-                    now = datetime.now()
                     journal.update_signal(self.db, sid, state="手动了结", close_price=px,
                                           close_at=now.strftime("%Y-%m-%d %H:%M:%S"))
                     r.log(now, f"你手动了结 @ {px:.2f}")
                     r.position = None
                     r.state = "DONE_TODAY" if r.t_count >= self.cfg["max_t_per_day"] else "IDLE"
                     return "ok"
+            # 也支持一并了结昨日遗留隔夜未平仓单（D-007）
+            sig = journal.get_signal(self.db, sid)
+            if sig and sig.get("state") == "IN_POSITION":
+                code = sig.get("code")
+                px = float(price or self.quotes.get(code, {}).get("最新价") or sig.get("fill_price") or sig.get("price") or 0)
+                journal.update_signal(self.db, sid, state="手动了结", close_price=px,
+                                      close_at=now.strftime("%Y-%m-%d %H:%M:%S"))
+                r = self.rt.get(code)
+                if r:
+                    r.overnight_positions = [x for x in r.overnight_positions if x.get("id") != sid]
+                    r.log(now, f"已手动了结隔夜遗留单 #{sid} @ {px:.2f}")
+                return "ok"
         return "找不到这笔持仓"
 
     def ask_now(self, code: str) -> str:
@@ -796,7 +1285,7 @@ class Engine:
                 ("\n".join(lines) or "今天没有信号") + "\n\n累计：\n" + journal.report(self.db))
         if self.live_shadow.enabled:
             from . import live_report
-            text += "\n\n" + live_report.text(self.db, date)
+            text += "\n\n" + live_report.text(self.db, date, cfg=self.cfg)
         if self.eod_digest_sent != date:
             # 对账没完成时每 60 秒会重试；日小结只发一次，否则会整晚刷屏。
             self._send(now, notify.plain_message(f"📊 {date} 做T日小结", text, "blue"))
@@ -817,18 +1306,263 @@ class Engine:
     # ------------------------------------------------------------------ #
     # 主循环
     # ------------------------------------------------------------------ #
+    def _sync_config_mtime_locked(self, target_path: Path | None) -> None:
+        if self._watch_config_path and target_path and target_path.resolve() == self._watch_config_path.resolve():
+            try:
+                self._config_mtime = target_path.stat().st_mtime_ns
+            except OSError:
+                pass
+
+    def _handle_ai_failover(self, info: dict) -> None:
+        """主模型限流/额度耗尽后自动切换至备用模型，持久化、记时间线并发通知。"""
+        now_dt = self._clock_override or datetime.now()
+        with self.lock:
+            self.ai_available, self.last_ai_error = llm.available(self.cfg)
+            if self._watch_config_path is not None:
+                persist_keys = ("ai_base_url", "ai_api_key_env", "model", "live_ai_model", "ai_failover_last")
+                try:
+                    settings.save_ai(
+                        self.cfg,
+                        {k: self.cfg.get(k) for k in persist_keys if k in self.cfg},
+                        path=self._watch_config_path,
+                    )
+                    self._sync_config_mtime_locked(self._watch_config_path)
+                except Exception as exc:
+                    logger.warning("保存自动故障切换配置失败: %s", exc)
+            ch_cn = "正式审核" if info.get("channel") == "formal" else "实时影子"
+            from_m = info.get("from_live_model") if info.get("channel") != "formal" else info.get("from_model")
+            to_m = info.get("to_model")
+            msg_line = f"⚠️ AI({ch_cn})已自动切换：{from_m} → {to_m}（{info.get('reason', '限流/熔断')}）"
+            for r in self.rt.values():
+                r.log(now_dt, msg_line)
+            title = f"⚠️ AI 模型已自动切换至 {to_m}"
+            body = (
+                f"- 触发通道：{ch_cn}\n"
+                f"- 原模型：{from_m}（{info.get('from_base_url', '')}）\n"
+                f"- 新模型：{to_m}（{info.get('to_base_url', '')}）\n"
+                f"- 触发原因：{info.get('reason', '--')}\n"
+                f"- 提示：可在驾驶舱「设置 → 模型与故障切换」手动改回或更换其他厂商模型。"
+            )
+            msg = notify.plain_message(title, body, color="orange")
+            if self._in_tick:
+                self.outbox.append((now_dt, msg, None, None))
+            else:
+                self.push_pool.submit(self._deliver, now_dt, msg)
+
+    def apply_ai_settings(self, updates: dict, reset_breaker: bool = True,
+                          save_path: Path | None = None) -> dict:
+        """网页端保存并热切换 AI 服务源/模型/故障切换参数，无需重启。"""
+        with self.lock:
+            old_sig = (
+                str(self.cfg.get("ai_base_url") or ""),
+                str(self.cfg.get("ai_api_key_env") or ""),
+                str(self.cfg.get("model") or ""),
+                str(self.cfg.get("live_ai_model") or ""),
+                bool(self.cfg.get("live_shadow_enabled", True)),
+            )
+            target = save_path or self._watch_config_path
+            if target is not None:
+                clean = settings.save_ai(self.cfg, updates, path=target)
+                self._sync_config_mtime_locked(target)
+            else:
+                clean = settings.normalize_ai_updates(updates, self.cfg)
+                self.cfg.update(clean)
+            self.live_shadow.enabled = bool(self.cfg.get("live_shadow_enabled", True))
+            self.ai_available, self.last_ai_error = llm.available(self.cfg)
+            new_sig = (
+                str(self.cfg.get("ai_base_url") or ""),
+                str(self.cfg.get("ai_api_key_env") or ""),
+                str(self.cfg.get("model") or ""),
+                str(self.cfg.get("live_ai_model") or ""),
+                bool(self.cfg.get("live_shadow_enabled", True)),
+            )
+            changed_route = old_sig != new_sig
+            if changed_route:
+                now_dt = self._clock_override or datetime.now()
+                for r in self.rt.values():
+                    r.log(now_dt, f"⚙️ 已热切换 AI：影子 {self.cfg.get('live_ai_model')} / 正式 {self.cfg.get('model')}")
+        if reset_breaker or changed_route:
+            self.live_shadow.reset_breaker()
+        return {
+            "ai_cfg": llm.public_ai_state(self.cfg),
+            "ai_available": self.ai_available,
+            "last_ai_error": self.last_ai_error,
+            "breaker": self.live_shadow.breaker_status(),
+        }
+
+    def enable_config_watch(self, path: Path | None = None) -> None:
+        """启用盘中自选股配置热加载；仅生产入口开启，不影响隔离的单测。"""
+        p = path or settings.CONFIG_PATH
+        self._watch_config_path = p
+        self._config_mtime = p.stat().st_mtime_ns if p.exists() else None
+        self._last_config_check = 0.0
+
+    def _run_new_stock_calib(self, cfg_copy: dict, profile_copy: dict) -> tuple[dict, dict[str, pd.DataFrame]]:
+        history.ensure_calibrated(cfg_copy, fetch=True, profiles=[profile_copy])
+        prev_map: dict[str, pd.DataFrame] = {}
+        ref_date = self.date or datetime.now().strftime("%Y-%m-%d")
+        for s in symbols_of(profile_copy).values():
+            df = history.load_store(s)
+            if df is not None and not df.empty:
+                d = df[df["datetime"].dt.strftime("%Y-%m-%d") < ref_date]
+                keep = sorted(d["datetime"].dt.date.unique())[-2:]
+                prev_map[s] = d[d["datetime"].dt.date.isin(keep)]
+        return profile_copy, prev_map
+
+    def _collect_calibrations(self, now: datetime) -> None:
+        for code in list(self._calib_futures):
+            fut = self._calib_futures[code]
+            if not fut.done():
+                continue
+            self._calib_futures.pop(code)
+            r = self.rt.get(code)
+            if r is None:
+                continue
+            try:
+                prof, prev_map = fut.result()
+                if prof.get("calib"):
+                    r.p["calib"] = prof["calib"]
+                r.p["historical_thresholds"].update(prof.get("historical_thresholds", {}))
+                self.prev_days.update(prev_map)
+                r.calibrating = False
+                r.log(now, "离线分时补齐与校准完成，正式恢复规则监控")
+            except Exception as exc:
+                r.calibrating = False
+                r.log(now, f"离线校准失败（{type(exc).__name__}），暂用默认阈值继续运行")
+
+    def _maybe_reload_config(self, now: datetime) -> None:
+        p = self._watch_config_path
+        if p is None or time.time() - self._last_config_check < 1.0:
+            return
+        self._last_config_check = time.time()
+        if not p.exists():
+            return
+        try:
+            mtime = p.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime == self._config_mtime:
+            return
+        self._config_mtime = mtime
+        try:
+            import json
+            raw = json.loads(p.read_text("utf-8"))
+            new_cfg = settings.load(path=p, calib_path=history.CALIB_PATH)
+        except Exception as exc:
+            logger.warning("读取热加载配置失败: %s", exc)
+            return
+
+        # 1. 热同步全局参数与影子通道开关（D-008）
+        for k, v in new_cfg.items():
+            if k != "profiles":
+                self.cfg[k] = copy.deepcopy(v)
+        self.live_shadow.enabled = bool(self.cfg.get("live_shadow_enabled", True))
+        self.ai_available, self.last_ai_error = llm.available(self.cfg)
+        if "trade_cal_path" in raw and raw.get("trade_cal_path"):
+            self.trade_cal_path = Path(raw["trade_cal_path"])
+
+        disk_calib = (json.loads(history.CALIB_PATH.read_text("utf-8"))
+                      if history.CALIB_PATH.exists() else {})
+        new_profiles = [copy.deepcopy(pr) for pr in new_cfg.get("profiles", []) if pr.get("stock_code")]
+        new_codes = {pr["stock_code"] for pr in new_profiles}
+
+        # 2. 处理被删除的标的（若有未平持仓则暂保留并提醒，避免丢失风控）
+        kept_legacy: list[dict] = []
+        for old_code in [c for c in list(self.rt.keys()) if c not in new_codes]:
+            r_old = self.rt[old_code]
+            if r_old.state == "IN_POSITION" or r_old.position is not None:
+                r_old.log(now, "配置中已移出，但仍有今日未平持仓，继续保留盯盘直到了结")
+                kept_legacy.append(r_old.p)
+                continue
+            self._calib_futures.pop(old_code, None)
+            self.rt.pop(old_code, None)
+
+        # 3. 更新已有标的参数 / 接入新增标的
+        ordered_profiles: list[dict] = []
+        for prof in new_profiles:
+            code = prof["stock_code"]
+            if code in self.rt:
+                r = self.rt[code]
+                old_syms = dict(r.syms)
+                old_name, old_bank = r.p.get("stock_name"), r.p.get("base_volume")
+                r.p = prof
+                r.syms = symbols_of(prof)
+                changed_fields = []
+                if old_name != prof.get("stock_name"):
+                    changed_fields.append("名称")
+                if old_bank != prof.get("base_volume"):
+                    changed_fields.append("底仓")
+                if old_syms != r.syms:
+                    changed_fields.append("锚定标的")
+                    missing_store = any((lambda df: df is None or df.empty)(history.load_store(sym))
+                                        for sym in r.syms.values())
+                    if missing_store:
+                        r.calibrating = True
+                        r.log(now, "检测到锚定标的变更，暂停正式信号并离线补齐分时与校准...")
+                        self._calib_futures[code] = self._calib_pool.submit(
+                            self._run_new_stock_calib, copy.deepcopy(self.cfg), copy.deepcopy(prof)
+                        )
+                if changed_fields:
+                    r.log(now, f"配置已热更新（{'/'.join(changed_fields)}）")
+                ordered_profiles.append(r.p)
+                continue
+
+            # 新增标的
+            c = disk_calib.get(code)
+            r = Runtime(prof)
+            self.rt[code] = r
+            ordered_profiles.append(prof)
+            has_calib = bool(c and "vwap_bias_buy" in (c.get("thresholds") or {})
+                             and "vwap_bias_sell" in (c.get("thresholds") or {}))
+            missing_store = any((lambda df: df is None or df.empty)(history.load_store(sym))
+                                for sym in symbols_of(prof).values())
+            if has_calib and not missing_store:
+                for sym in symbols_of(prof).values():
+                    df = history.load_store(sym)
+                    if df is not None and not df.empty and self.date:
+                        d = df[df["datetime"].dt.strftime("%Y-%m-%d") < self.date]
+                        keep = sorted(d["datetime"].dt.date.unique())[-2:]
+                        self.prev_days[sym] = d[d["datetime"].dt.date.isin(keep)]
+                r.log(now, "盘中热加载新增股票（已有离线校准），立即接入盯盘")
+            else:
+                r.calibrating = True
+                r.log(now, "检测到盘中新增股票，暂停正式信号并先离线补齐分时与校准...")
+                self._calib_futures[code] = self._calib_pool.submit(
+                    self._run_new_stock_calib, copy.deepcopy(self.cfg), copy.deepcopy(prof)
+                )
+        self.cfg["profiles"] = ordered_profiles + kept_legacy
+
     def tick(self, now: datetime | None = None) -> None:
+        explicit_now = now is not None
         now = now or datetime.now()
         date = now.strftime("%Y-%m-%d")
         t = hm(now.strftime("%H:%M"))
         with self.lock:
+            self._clock_override = now if explicit_now else None
             if date != self.date:
                 self.new_day(date)
+            self._collect_calibrations(now)
+            self._maybe_reload_config(now)
             self.phase = _phase(t)
-            live = self.phase == "盘中"
-            need_quote = live or time.time() - self.last_quote > 60
-            need_minutes = (t >= 930 and time.time() - self.last_minutes >
-                            (self.cfg["minute_refresh_sec"] if live else 600))
+            closed_day, _ = self._is_closed_calendar_day(now)
+            if closed_day:
+                self.trading_day = False
+                self.phase = "休市"
+            in_auction = (not closed_day) and self.phase == "集合竞价"
+            live = (not closed_day) and self.phase == "盘中"
+            closing_settle = False
+            if (not closed_day) and 1500 <= t <= 1503 and self.date:
+                ts_1500 = _hm_ts(self.date, 1500)
+                closing_settle = any(
+                    r.chart_preview or not r.chart or int(r.chart[-1]["t"]) < ts_1500
+                    for r in self.rt.values()
+                )
+            need_quote = live or in_auction or closing_settle or time.time() - self.last_quote > 60
+            min_interval = (
+                self.cfg["minute_refresh_sec"] if live
+                else (min(10, int(self.cfg["minute_refresh_sec"])) if closing_settle else 600)
+            )
+            need_minutes = ((not closed_day) and t >= 930 and time.time() - self.last_minutes > min_interval)
 
         # 网络请求在锁外，SSE / 手动确认 / 状态查询不会被行情接口卡住。
         q = None
@@ -843,16 +1577,20 @@ class Engine:
             try:
                 if q is not None:
                     self.apply_quotes(q, now)
-                if self.trading_day is False:
+                closed_day, _ = self._is_closed_calendar_day(now)
+                if closed_day:
+                    self.trading_day = False
                     self.phase = "休市"
                 else:
+                    ai_open, _ = self.ai_window_status(now)
                     if live:
                         rows = [(c, v["最新价"], v["涨跌幅"], v["成交量_手"], v["成交额_万"])
                                 for c, v in self.quotes.items() if self._quote_fresh(v, now)]
                         journal.add_snapshots(self.db, now.strftime("%Y-%m-%d %H:%M:%S"), rows)
                     self.collect(now)
-                    if live:
+                    if ai_open:
                         self.submit_live(now)
+                    if live:
                         self.manage(now)
                     elif t >= 1452:
                         self.manage(now)            # 收盘后也要把没了结的提醒发出去
@@ -876,9 +1614,10 @@ class Engine:
                 try:
                     self.apply_minutes(m)
                     if self.trading_day is not False:
-                        if live:
+                        ai_open, _ = self.ai_window_status(now)
+                        if ai_open:
                             self.submit_live(now)
-                        self.evaluate(now, allow_ai=live)
+                        self.evaluate(now, allow_ai=ai_open)
                         self.collect(now)
                 finally:
                     self._in_tick = False
@@ -909,41 +1648,69 @@ class Engine:
             stocks = []
             for r in self.rt.values():
                 q = self.quotes
+                anchors_cfg = r.p.get("anchors", {})
+                fallback_names = {
+                    "stock": r.p.get("stock_name", r.code),
+                    "leader": anchors_cfg.get("leader_name", r.syms["leader"]),
+                    "etf": anchors_cfg.get("sector_etf_name", r.syms["etf"]),
+                    "index": anchors_cfg.get("market_index_name", r.syms["index"]),
+                }
                 anchors = []
                 for role, label in (("stock", "★ 底仓"), ("leader", "⚓ 龙头"), ("etf", "📦 行业ETF"), ("index", "🧭 大盘")):
                     s = r.syms[role]
                     qq = q.get(s, {})
                     f = self.frames.get(s)
                     last = f.iloc[-1] if f is not None and len(f) else None
-                    anchors.append({"role": label, "code": s, "name": qq.get("名称", s), "price": qq.get("最新价"),
-                                    "chg": qq.get("涨跌幅"),
-                                    "dev": None if last is None or pd.isna(last["dev"]) else float(last["dev"]),
-                                    "speed3": None if last is None or pd.isna(last["speed3"]) else float(last["speed3"])})
+                    anchors.append({
+                        "key": role,
+                        "role": label,
+                        "code": s,
+                        "name": qq.get("名称") or fallback_names[role],
+                        "price": qq.get("最新价"),
+                        "chg": qq.get("涨跌幅"),
+                        "vwap": _num(last.get("vwap"), 3) if last is not None else None,
+                        "dev": _num(last.get("dev"), 6) if last is not None else None,
+                        "speed3": _num(last.get("speed3"), 6) if last is not None else None,
+                        "pullback": _num(last.get("pullback"), 6) if last is not None else None,
+                        "vol_ratio3": _num(last.get("vol_ratio3"), 2) if last is not None else None,
+                    })
                 sigs = journal.signals_on(self.db, self.date or "", r.code)
+                chart_pts, is_preview, preview_dt = self._compose_payload_chart(r)
                 stocks.append({
                     "code": r.code, "name": r.p["stock_name"], "state": r.state, "quote": q.get(r.code, {}),
-                    "chart": r.chart, "row": r.row, "checks": r.checks, "fired": r.fired,
+                    "chart": chart_pts, "chart_preview": is_preview, "preview_date": preview_dt,
+                    "row": r.row, "checks": r.checks, "fired": r.fired,
                     "thresholds": r.p["historical_thresholds"], "calib": r.p.get("calib", {}),
+                    "bid_support": bid_support(q.get(r.code, {})),
                     "verdict": r.verdict, "pending": r.pending, "position": r.position,
-                    "stale": r.stale, "ai_busy": r.ai_busy,
+                    "stale": r.stale, "ai_busy": r.ai_busy, "calibrating": r.calibrating,
+                    "overnight_positions": list(r.overnight_positions),
                     "t_count": r.t_count, "signal_count": r.signal_count, "anchors": anchors,
                     "timeline": r.timeline[::-1],
                     "live_ai": self.live_shadow.latest_for(r.code),
                     "signals": [{k: s[k] for k in ("id", "ts", "op", "side", "price", "target", "stop", "ai_score",
                                                    "ai_action", "ai_reason", "approved", "state")} for s in sigs],
                 })
+            ai_active, ai_reason = self.ai_window_status()
+            ai_start, ai_end, _, _ = self._ai_window_bounds()
+            secret_push_keys = ("email_auth_code", "serverchan_key", "feishu_webhook",
+                                "wecom_webhook", "email_user", "email_to")
             return {"phase": self.phase, "date": self.date, "updated": self.updated,
                     "trading_day": self.trading_day,
+                    "costs": {"notional": costs.notional(self.cfg),
+                              "limit_pct": costs.round_trip_pct(self.cfg, slippage=0.0),
+                              "slippage_pct": costs.round_trip_pct(self.cfg)},
+                    "ai_schedule": {"active": ai_active, "reason": ai_reason,
+                                    "start": ai_start, "end": ai_end},
                     "ai_health": {"available": self.ai_available, "last_error": self.last_ai_error,
                                   "last_ms": self.last_ai_ms, "calls": self.ai_calls,
                                   "max_calls": int(self.cfg.get("max_ai_calls_per_day", 20))},
                     "channels": [notify.NAMES[k] for k in notify.targets(self.cfg)],
-                    "live_ai": {**self.live_shadow.payload(),
+                    "live_ai": {**self.live_shadow.payload(self._clock_override or datetime.now()),
                                 "today": live_journal.summary(self.db, self.date or "")},
-                    "push_cfg": {k: (v if not isinstance(v, str)
-                                     else ("已配置" if v and k in ("email_auth_code", "serverchan_key",
-                                                                   "email_user", "email_to")
-                                           else (v[:12] + "…" if v and len(v) > 14 else v)))
+                    "ai_cfg": llm.public_ai_state(self.cfg),
+                    "push_cfg": {k: (v if (not isinstance(v, str) or k not in secret_push_keys)
+                                     else ("已配置" if v else ""))
                                  for k, v in self.cfg.get("push", {}).items()},
                     "push_log": journal.push_logs(self.db, 20),
                     "rules": {"windows": self.cfg["windows"], "force_close_at": self.cfg["force_close_at"],
