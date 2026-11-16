@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.yiyeying.quant-tunnel</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/tutu/App/Quant-Agent/cloudflared/cloudflared</string>
+		<string>--no-autoupdate</string>
+		<string>tunnel</string>
+		<string>--config</string>
+		<string>/Users/tutu/App/Quant-Agent/cloudflared/config.yml</string>
+		<string>run</string>
+		<string>quant-agent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/tutu/App/Quant-Agent/logs/cloudflared.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/tutu/App/Quant-Agent/logs/cloudflared.log</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/tutu/App/Quant-Agent/cloudflared</string>
+</dict>
+</plist>
