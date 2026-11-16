@@ -255,17 +255,27 @@ def report(c: sqlite3.Connection, since: str | None = None) -> str:
             cost_used = float(r["cost_pct"]) if r.get("cost_pct") is not None else costs.round_trip_pct(
                 settings.DEFAULT, r["fill_price"], r.get("shares")
             )
-            real.append(dict(r, real_gross=gross, real_net=gross - cost_used, cost_used=cost_used))
+            amt = float(
+                r.get("notional")
+                or ((r["fill_price"] * r["shares"]) if r.get("shares") else 0)
+                or costs.notional(settings.DEFAULT)
+            )
+            net_pct = gross - cost_used
+            real.append(dict(r, real_gross=gross, real_net=net_pct, cost_used=cost_used, real_pnl=amt * net_pct))
     if real:
         avg_net = sum(r["real_net"] for r in real) / len(real)
         avg_gross = sum(r["real_gross"] for r in real) / len(real)
-        out.append(f"你实际操作（按你填的成交价，已扣往返成本）：{len(real)} 次，净均益 {avg_net:+.2%}（毛均益 {avg_gross:+.2%}）")
+        tot_pnl = sum(r["real_pnl"] for r in real)
+        out.append(
+            f"你实际操作（按你填的成交价，已扣往返成本）：{len(real)} 次，"
+            f"净均益 {avg_net:+.2%}（毛均益 {avg_gross:+.2%}），累计净盈亏 {tot_pnl:+,.1f} 元"
+        )
     for key, label in (("op", "分算子"), ("name", "分股票")):
         out.append(f"\n{label}：")
         for v in sorted({r[key] for r in rows}):
             out.append(f"  {v}：{_line([r for r in rows if r[key] == v])}")
     out.append("\nAI 置信度准不准（AI 打分 vs 实际止盈比例）：")
-    for lo, hi in ((75, 80), (80, 85), (85, 90), (90, 101)):
+    for lo, hi in ((60, 75), (75, 80), (80, 85), (85, 90), (90, 101)):
         g = [r for r in rows if lo <= (r["ai_score"] or 0) < hi]
         if g:
             out.append(f"  {lo}~{min(hi, 100)} 分：{len(g)} 次，实际止盈 {sum(r['v_result'] == '止盈' for r in g) / len(g):.0%}")

@@ -27,6 +27,22 @@ OPS = {
 }
 
 
+def _rolling_corr(s1: pd.Series, s2: pd.Series, window: int = 60, min_periods: int = 12) -> pd.Series:
+    a1 = pd.to_numeric(s1, errors="coerce")
+    a2 = pd.to_numeric(s2, errors="coerce")
+    return a1.rolling(window, min_periods=min_periods).corr(a2)
+
+
+def _pair_corr(out: pd.DataFrame, prefix: str) -> pd.Series:
+    """结合3分钟涨速与日内涨跌幅的近60分钟滚动相关系数；样本不足或常量序列回退中性 0.5。"""
+    cs = _rolling_corr(out["speed3"], out[f"{prefix}_speed3"]) if f"{prefix}_speed3" in out else pd.Series(float("nan"), index=out.index)
+    cc = _rolling_corr(out["chg"], out[f"{prefix}_chg"]) if f"{prefix}_chg" in out else pd.Series(float("nan"), index=out.index)
+    both = cs.notna() & cc.notna()
+    combined = cs.combine_first(cc)
+    combined = combined.where(~both, 0.6 * cs + 0.4 * cc)
+    return combined.clip(-1.0, 1.0).fillna(0.5)
+
+
 def align(stock: pd.DataFrame, leader: pd.DataFrame, etf: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
     """按分钟对齐四个标的（指标已由 indicators.add 算好）。
 
@@ -35,7 +51,8 @@ def align(stock: pd.DataFrame, leader: pd.DataFrame, etf: pd.DataFrame, index: p
     """
     keep = ["datetime", "close", "vwap", "dev", "chg", "rsi", "speed3", "speed5", "vol_ratio3",
             "pullback", "day_high", "ma20_5m", "cross_up_vwap", "cross_up_ma", "stabilized"]
-    out = stock[keep + ["hm", "day", "high", "low", "volume"]].copy()
+    extra_stock = [c for c in ("day_high_age", "wave_high", "wave_pullback") if c in stock.columns]
+    out = stock[keep + extra_stock + ["hm", "day", "high", "low", "volume"]].copy()
     for name, d in (("l", leader), ("e", etf), ("i", index)):
         out = out.merge(d[keep].add_prefix(f"{name}_").rename(columns={f"{name}_datetime": "datetime"}),
                         on="datetime", how="left")
@@ -46,7 +63,20 @@ def align(stock: pd.DataFrame, leader: pd.DataFrame, etf: pd.DataFrame, index: p
         out[num_cols] = out.groupby("day", sort=False)[num_cols].ffill()
     for c in bool_cols:
         out[c] = out[c].astype("boolean").fillna(False).astype(bool)
+    out["l_corr"] = _pair_corr(out, "l")
+    out["e_corr"] = _pair_corr(out, "e")
     return out
+
+
+def _op3_wave_fallback_mask(age, chg, dev, pullback, wave_pb):
+    """当日高点已出现在 >=15 分钟前且二次强冲（涨幅>=3% 且偏离>=1.2%）时，改用高点后近30分钟波段高点。"""
+    return (
+        (age >= 15)
+        & pd.notna(chg) & (chg >= 0.03)
+        & pd.notna(dev) & (dev >= 0.012)
+        & pd.notna(pullback) & (pullback < -0.005)
+        & pd.notna(wave_pb)
+    )
 
 
 def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = None,
@@ -62,8 +92,14 @@ def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = No
 
     e_speed3 = a["e_speed3"] if "e_speed3" in a else pd.Series(float("nan"), index=a.index)
     l_speed3 = a["l_speed3"] if "l_speed3" in a else pd.Series(float("nan"), index=a.index)
-    etf_ok = (a["e_close"] >= a["e_vwap"]) | (e_speed3 >= 0.0005)
-    leader_ok = ((l_speed3.fillna(a["l_speed5"]) >= 0) | (a["l_speed5"] >= 0)) & (a["l_speed5"] >= -0.002)
+    l_corr = a["l_corr"] if "l_corr" in a else pd.Series(0.5, index=a.index)
+    e_corr = a["e_corr"] if "e_corr" in a else pd.Series(0.5, index=a.index)
+    etf_decoupled = (e_corr < 0.20) & (a["i_speed5"] >= -0.002)
+    leader_decoupled = (l_corr < 0.25) & (a["i_speed5"] >= -0.003)
+    indep_exhaust = (l_corr < 0.25) & (e_corr < 0.25) & (a["dev"] >= 0.015) & (a["rsi"] >= 75)
+
+    etf_ok = (a["e_close"] >= a["e_vwap"]) | (e_speed3 >= 0.0005) | etf_decoupled
+    leader_ok = (((l_speed3.fillna(a["l_speed5"]) >= 0) | (a["l_speed5"] >= 0)) & (a["l_speed5"] >= -0.002)) | leader_decoupled
     op1 = (buy_ok
            & (a["dev"] <= th["vwap_bias_buy"]) & (a["rsi"] < th["rsi_oversold"])
            & etf_ok & leader_ok
@@ -74,11 +110,15 @@ def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = No
            & (e_speed3.fillna(a["e_speed5"]) > 0) & (a["e_close"] >= a["e_vwap"])
            & ((a["l_chg"] - a["chg"]) >= th["leader_spread_trigger"])
            & (a["cross_up_vwap"] | a["cross_up_ma"] | ((a["speed3"] >= 0.002) & (a["dev"] <= 0.004))))
+    day_high_age = pd.to_numeric(a["day_high_age"], errors="coerce").fillna(0) if "day_high_age" in a else pd.Series(0, index=a.index)
+    wave_pb = pd.to_numeric(a["wave_pullback"], errors="coerce") if "wave_pullback" in a else pd.Series(float("nan"), index=a.index)
+    wave_fallback = _op3_wave_fallback_mask(day_high_age, a["chg"], a["dev"], a["pullback"], wave_pb)
+    eff_pb = a["pullback"].where(~wave_fallback, wave_pb)
     op3 = (win
            & pd.notna(a["chg"]) & (a["chg"] >= 0)
            & (a["dev"] >= th["vwap_bias_sell"])
-           & ((a["l_pullback"] <= -th["leader_pullback"]) | (a["e_speed5"] < 0))
-           & (a["pullback"] <= -0.001) & (a["pullback"] >= -0.005))
+           & ((a["l_pullback"] <= -th["leader_pullback"]) | (a["e_speed5"] < 0) | indep_exhaust)
+           & (eff_pb <= -0.001) & (eff_pb >= -0.005))
     a = a.copy()
     a["op_急跌错杀"], a["op_龙头补涨"], a["op_脉冲衰竭"] = op1.fillna(False), op2.fillna(False), op3.fillna(False)
     return a
@@ -107,16 +147,27 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
     spread = row["l_chg"] - row["chg"]
     es3 = row["e_speed3"] if "e_speed3" in row.index else float("nan")
     ls3 = row["l_speed3"] if "l_speed3" in row.index else row["l_speed5"]
+    l_corr = float(row["l_corr"]) if "l_corr" in row.index and pd.notna(row["l_corr"]) else 0.5
+    e_corr = float(row["e_corr"]) if "e_corr" in row.index and pd.notna(row["e_corr"]) else 0.5
+    etf_decoupled = (e_corr < 0.20) and pd.notna(row["i_speed5"]) and (row["i_speed5"] >= -0.002)
+    leader_decoupled = (l_corr < 0.25) and pd.notna(row["i_speed5"]) and (row["i_speed5"] >= -0.003)
+    indep_exhaust = (
+        (l_corr < 0.25) and (e_corr < 0.25)
+        and pd.notna(row["dev"]) and (row["dev"] >= 0.015)
+        and pd.notna(row["rsi"]) and (row["rsi"] >= 75)
+    )
+
     etf_in_vwap = pd.notna(row["e_close"]) and pd.notna(row["e_vwap"]) and (row["e_close"] >= row["e_vwap"])
-    etf_ok = etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005)
+    etf_ok = etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005) or etf_decoupled
     etf_val = es3 if pd.notna(es3) else (
         (row["e_close"] / row["e_vwap"] - 1) if (pd.notna(row["e_close"]) and pd.notna(row["e_vwap"]) and row["e_vwap"] > 0) else float("nan")
     )
     ls3_val = ls3 if pd.notna(ls3) else row["l_speed5"]
-    leader_ok = (
+    leader_raw_ok = (
         ((pd.notna(ls3_val) and ls3_val >= 0) or (pd.notna(row["l_speed5"]) and row["l_speed5"] >= 0))
         and pd.notna(row["l_speed5"]) and row["l_speed5"] >= -0.002
     )
+    leader_ok = leader_raw_ok or leader_decoupled
     op2_es3 = es3 if pd.notna(es3) else row["e_speed5"]
     op2_etf_ok = (
         pd.notna(op2_es3) and op2_es3 > 0 and pd.notna(row["e_close"])
@@ -131,13 +182,31 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
     e_sp5_ok = pd.notna(row["e_speed5"]) and row["e_speed5"] < 0
     l_pb_txt = f"{row['l_pullback']:+.2%}" if pd.notna(row["l_pullback"]) else "--"
     e_sp5_txt = f"{row['e_speed5']:+.2%}" if pd.notna(row["e_speed5"]) else "--"
+    raw_age = row["day_high_age"] if "day_high_age" in row.index else 0
+    age_val = int(raw_age) if pd.notna(raw_age) else 0
+    raw_wpb = row["wave_pullback"] if "wave_pullback" in row.index else float("nan")
+    wave_fallback = bool(_op3_wave_fallback_mask(age_val, row["chg"], row["dev"], row["pullback"], raw_wpb))
+    eff_pb = raw_wpb if wave_fallback else row["pullback"]
+    pb_chk = c("自身见顶回落", eff_pb, "-0.5% ~ -0.1%",
+               bool(pd.notna(eff_pb) and -0.005 <= eff_pb <= -0.001))
+    if wave_fallback and pb_chk["shown"]:
+        pb_chk["shown"] += " (30分波段高点兜底)"
+    etf_chk = c("行业ETF在均线上/止跌", etf_val, ">= 均线 或 ETF 3分涨速 >= +0.05%", etf_ok)
+    if etf_decoupled and not (etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005)):
+        etf_chk["shown"] = f"{etf_chk['shown']} (ETF脱钩豁免)" if etf_chk["shown"] else "ETF脱钩豁免"
+    leader_chk = c("龙头3/5分钟止跌", ls3_val, "3分/5分任一 >= 0 且5分 >= -0.2%", leader_ok)
+    if leader_decoupled and not leader_raw_ok:
+        leader_chk["shown"] = f"{leader_chk['shown']} (龙头脱钩豁免)" if leader_chk["shown"] else "龙头脱钩豁免"
+    ext_shown = f"龙头 {l_pb_txt} / ETF5分 {e_sp5_txt}"
+    if indep_exhaust and not (l_pb_ok or e_sp5_ok):
+        ext_shown += " (独立行情高RSI豁免)"
     out = {
         "急跌错杀": [
             c("时间窗口", t, " / ".join(cfg["windows"]), buy_win),
             c("偏离分时均线", row["dev"], f"<= {th['vwap_bias_buy']:+.2%}", pd.notna(row["dev"]) and row["dev"] <= th["vwap_bias_buy"]),
             c("1分钟RSI", row["rsi"], f"< {th['rsi_oversold']}", pd.notna(row["rsi"]) and row["rsi"] < th["rsi_oversold"]),
-            c("行业ETF在均线上/止跌", etf_val, ">= 均线 或 ETF 3分涨速 >= +0.05%", etf_ok),
-            c("龙头3/5分钟止跌", ls3_val, "3分/5分任一 >= 0 且5分 >= -0.2%", leader_ok),
+            etf_chk,
+            leader_chk,
             c("大盘5分钟涨速", row["i_speed5"], ">= -0.30%", pd.notna(row["i_speed5"]) and row["i_speed5"] >= -0.003),
             c("企稳（不再创新低）", None, "是", bool(pd.notna(row["stabilized"]) and row["stabilized"])),
         ],
@@ -159,12 +228,11 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
             {
                 "label": "龙头回落或ETF转负",
                 "value": None if pd.isna(row["l_pullback"]) else float(row["l_pullback"]),
-                "shown": f"龙头 {l_pb_txt} / ETF5分 {e_sp5_txt}",
-                "need": f"龙头 <= -{th['leader_pullback']:.1%} 或 ETF5分 < 0",
-                "ok": bool(l_pb_ok or e_sp5_ok),
+                "shown": ext_shown,
+                "need": f"龙头 <= -{th['leader_pullback']:.1%} 或 ETF5分 < 0（脱钩且偏离>=+1.5%/RSI>=75豁免）",
+                "ok": bool(l_pb_ok or e_sp5_ok or indep_exhaust),
             },
-            c("自身见顶回落", row["pullback"], "-0.5% ~ -0.1%",
-              bool(pd.notna(row["pullback"]) and -0.005 <= row["pullback"] <= -0.001)),
+            pb_chk,
         ],
     }
     out["急跌错杀"].append({

@@ -9,6 +9,7 @@ import os
 import smtplib
 import ssl
 import sys
+import time
 from datetime import datetime
 from email.message import EmailMessage
 
@@ -55,6 +56,9 @@ def signal_message(sig: dict) -> dict:
         (f"规则历史胜率（{sample}，回放不含五档）", hist),
         ("AI 风控置信度", f"{sig['score']} / 100"),
     ]
+    if sig.get("shares"):
+        amt = float(sig.get("notional") or (float(sig["price"]) * int(sig["shares"])))
+        fields.append(("建议做T股数", f"{int(sig['shares'])} 股（约 ¥{amt:,.0f}）"))
     if sig.get("cost_pct") is not None:
         basis = (f"按 ¥{sig['notional']:,.0f} 名义金额" if sig.get("notional")
                  else "按默认 2 万元名义金额")
@@ -83,6 +87,50 @@ def plain_message(title: str, text: str, color: str = "blue") -> dict:
     return {"title": title, "text": f"{title}\n{text}", "feishu": card}
 
 
+def rule_warn_message(sig: dict) -> dict:
+    """方案 A+B 双轨：量化硬规则已命中，AI 低分或发生微幅漂移/跨分钟复核时的预警卡片（保留人工确认权）。"""
+    buy = sig["side"] == "BUY_T"
+    ai_ok = bool(sig.get("ai_approved"))
+    if ai_ok:
+        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI {sig['score']}分待复核] {sig['name']} ({sig['code']}) ¥{sig['price']:.2f}"
+    else:
+        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI预警 {sig['score']}分] {sig['name']} ({sig['code']}) ¥{sig['price']:.2f}"
+    fields = [
+        ("触发算子", sig["op"]),
+        ("当前触发价", f"¥{sig['price']:.2f}"),
+        ("默认止盈价", f"¥{sig['target']:.2f}"),
+        ("默认止损价", f"¥{sig['stop']:.2f}"),
+        ("AI 预警评分", f"{sig['score']} / 100"),
+        ("分时均线偏离", f"{sig['dev']:+.2%}"),
+    ]
+    if sig.get("shares"):
+        amt = float(sig.get("notional") or (float(sig["price"]) * int(sig["shares"])))
+        fields.append(("建议做T股数", f"{int(sig['shares'])} 股（约 ¥{amt:,.0f}）"))
+    if ai_ok:
+        note_txt = (
+            f"复核原因：{sig.get('soft_reason') or '价格小幅漂移或跨分钟波动'}\n"
+            f"AI 判词：{sig.get('reason') or '--'}\n"
+            f"规则与 AI 均认可方向，但触发了追价/时效复核拦截；如仍认可当前价位，可在工作台点击【仍按规则确认】建仓"
+            f"（参考有效截止 {sig['valid_until']}）。"
+        )
+    else:
+        note_txt = (
+            f"AI 提示：{sig.get('reason') or '评分低于自动放行线'}\n"
+            f"量化硬规则已全部达标，但 AI 评分低于阈值未自动放行；可在工作台点击【忽略AI · 我已成交】人工确认建仓"
+            f"（参考有效截止 {sig['valid_until']}）。"
+        )
+    text_lines = [title] + [f"{k}：{v}" for k, v in fields] + [note_txt]
+    card = {"msg_type": "interactive", "card": {
+        "header": {"template": "orange", "title": {"tag": "plain_text", "content": title}},
+        "elements": [
+            {"tag": "div", "fields": [{"is_short": True, "text": {"tag": "lark_md", "content": f"**{k}**\n{v}"}}
+                                      for k, v in fields]},
+            {"tag": "hr"},
+            {"tag": "div", "text": {"tag": "lark_md", "content": note_txt}},
+        ]}}
+    return {"title": title, "text": "\n".join(text_lines), "feishu": card}
+
+
 # --------------------------------------------------------------------------- #
 # 发送
 # --------------------------------------------------------------------------- #
@@ -95,8 +143,41 @@ def _echo(text: str) -> None:
         print(text.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
 
+def _email_attempts(port: int) -> list[tuple[int, bool]]:
+    """构造 SMTP 发送尝试顺序：首选配置端口，瞬时失败后重试一次并自动备选 465/587。"""
+    use_ssl = (port == 465)
+    attempts = [(port, use_ssl), (port, use_ssl)]
+    if port == 587:
+        attempts.append((465, True))
+    elif port == 465:
+        attempts.append((587, False))
+    return attempts
+
+
+def _send_email_once(host: str, port: int, use_ssl: bool, user: str, code: str, m: EmailMessage) -> None:
+    if use_ssl:
+        server = smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context())
+    else:
+        server = smtplib.SMTP(host, port, timeout=10)
+        server.ehlo()
+        server.starttls(context=ssl.create_default_context())
+        server.ehlo()
+    try:
+        server.login(user, code)
+        server.send_message(m)
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            if hasattr(server, "close"):
+                try:
+                    server.close()
+                except Exception:
+                    pass
+
+
 def _send_email(cfg: dict, msg: dict) -> dict:
-    """QQ 邮箱 SMTP：授权码不是登录密码；465 走 SSL，587 走 STARTTLS。"""
+    """QQ 邮箱 SMTP：授权码不是登录密码；默认端口失败时自动重试并在 465(SSL)/587(STARTTLS) 间切换兜底。"""
     p = cfg.get("push", {})
     t0 = datetime.now()
     user = str(p.get("email_user") or "").strip()
@@ -111,30 +192,26 @@ def _send_email(cfg: dict, msg: dict) -> dict:
     if not (user and code and to):
         err = "邮箱未配置完整"
     else:
-        try:
-            m = EmailMessage()
-            m["Subject"] = msg["title"]
-            m["From"] = user
-            m["To"] = to
-            m.set_content(msg["text"])
-            if port == 465:
-                server = smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context())
-            else:
-                server = smtplib.SMTP(host, port, timeout=10)
-                server.ehlo()
-                server.starttls(context=ssl.create_default_context())
-                server.ehlo()
+        m = EmailMessage()
+        m["Subject"] = msg["title"]
+        m["From"] = user
+        m["To"] = to
+        m.set_content(msg["text"])
+        attempts = _email_attempts(port)
+        for idx, (try_port, try_ssl) in enumerate(attempts):
             try:
-                server.login(user, code)
-                server.send_message(m)
-            finally:
-                try:
-                    server.quit()
-                except Exception:
-                    pass
-            ok = True
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {str(exc)[:80]}"
+                _send_email_once(host, try_port, try_ssl, user, code, m)
+                if idx > 0:
+                    logger.info("推送 QQ邮箱 在第 %d 次尝试（%s:%s）成功", idx + 1, host, try_port)
+                ok, err = True, ""
+                break
+            except (smtplib.SMTPAuthenticationError, smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused) as exc:
+                err = f"{type(exc).__name__}: {str(exc)[:80]}"
+                break
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {str(exc)[:80]}"
+                if idx + 1 < len(attempts):
+                    time.sleep(0.4)
     if not ok:
         logger.warning("推送 QQ邮箱 失败: %s", err)
     return {"channel": NAMES["email"], "ok": ok, "error": err,

@@ -11,17 +11,24 @@ import json
 import math
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+from http.cookies import SimpleCookie
 from pathlib import Path
 
 from fastapi import Body, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import journal, live_journal, live_report, llm, notify, settings
 from .engine import Engine
+from ..log import get_logger
+
+logger = get_logger(__name__)
 
 STATIC = Path(__file__).parent / "static"
 
@@ -58,6 +65,94 @@ def _lan_login_html(bad_token: bool = False) -> str:
 </form></body></html>"""
 
 
+def _watch_cookie_header(token: str) -> str:
+    cookie = SimpleCookie()
+    cookie["watch_token"] = token
+    cookie["watch_token"]["path"] = "/"
+    cookie["watch_token"]["max-age"] = 30 * 86400
+    cookie["watch_token"]["httponly"] = True
+    cookie["watch_token"]["samesite"] = "lax"
+    return cookie["watch_token"].OutputString()
+
+
+class _LanAuthMiddleware:
+    """纯 ASGI 局域网/公网口令鉴权与静态资源缓存头中间件。
+
+    不使用 Starlette BaseHTTPMiddleware，避免 SSE (/api/stream) 断连时抛出
+    RuntimeError("No response returned.") 或干扰流式分片推送。
+    """
+
+    def __init__(self, app, engine: Engine, lan_token: str | None = None):
+        self.app = app
+        self.engine = engine
+        self.lan_token = lan_token
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        path = request.url.path
+        expected = (self.lan_token if self.lan_token is not None else (
+            os.getenv("WATCH_LAN_TOKEN") or str(self.engine.cfg.get("lan_access_token") or "")
+        )).strip()
+
+        if not expected or path.startswith("/static/") or path == "/favicon.ico":
+            if path.startswith("/static/") or path == "/favicon.ico":
+                async def send_static(message):
+                    if message["type"] == "http.response.start":
+                        hdrs = MutableHeaders(scope=message)
+                        if "cache-control" not in hdrs:
+                            hdrs.append("cache-control", "public, max-age=86400")
+                    await send(message)
+
+                await self.app(scope, receive, send_static)
+            else:
+                await self.app(scope, receive, send)
+            return
+
+        client_host = request.client.host if request.client else ""
+        is_proxied = any(
+            request.headers.get(h)
+            for h in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-connecting-ip")
+        )
+        # 仅本机直连回环（127.0.0.1 / ::1）默认免密便捷访问，经外部反代或远端进入均校验口令（D-008）
+        if client_host in ("127.0.0.1", "::1") and not is_proxied:
+            await self.app(scope, receive, send)
+            return
+
+        auth_hdr = request.headers.get("authorization", "")
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        q_tok = request.query_params.get("token", "")
+        supplied = (bearer or request.headers.get("x-watch-token") or q_tok or request.cookies.get("watch_token") or "").strip()
+        if supplied and hmac.compare_digest(supplied, expected):
+            if q_tok and request.method == "GET" and not path.startswith("/api/"):
+                resp = RedirectResponse(url="/", status_code=302)
+                resp.set_cookie("watch_token", expected, httponly=True, samesite="lax", max_age=30 * 86400)
+                await resp(scope, receive, send)
+                return
+            if not request.cookies.get("watch_token"):
+                cookie_val = _watch_cookie_header(expected)
+
+                async def send_with_cookie(message):
+                    if message["type"] == "http.response.start":
+                        hdrs = MutableHeaders(scope=message)
+                        hdrs.append("set-cookie", cookie_val)
+                    await send(message)
+
+                await self.app(scope, receive, send_with_cookie)
+            else:
+                await self.app(scope, receive, send)
+            return
+
+        if path.startswith("/api/"):
+            resp = JSONResponse({"error": "未授权：请提供有效的局域网访问口令"}, status_code=401)
+        else:
+            resp = HTMLResponse(_lan_login_html(bad_token=bool(supplied)), status_code=401)
+        await resp(scope, receive, send)
+
+
 def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = True,
                watch_config: bool = False, lan_token: str | None = None,
                config_path: Path | None = None) -> FastAPI:
@@ -77,36 +172,10 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
             engine.close()
 
     app = FastAPI(title="AI 做T驾驶舱", lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+    app.add_middleware(_LanAuthMiddleware, engine=engine, lan_token=lan_token)
     app.state.engine = engine
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
-
-    @app.middleware("http")
-    async def lan_auth_middleware(request: Request, call_next):
-        expected = (lan_token if lan_token is not None else (
-            os.getenv("WATCH_LAN_TOKEN") or str(engine.cfg.get("lan_access_token") or "")
-        )).strip()
-        if not expected or request.url.path.startswith("/static/") or request.url.path == "/favicon.ico":
-            return await call_next(request)
-        client_host = request.client.host if request.client else ""
-        # 本地回环（127.0.0.1 / ::1）默认免密便捷访问，仅非本机来源校验口令（D-008）
-        if client_host in ("127.0.0.1", "::1"):
-            return await call_next(request)
-        auth_hdr = request.headers.get("authorization", "")
-        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-        q_tok = request.query_params.get("token", "")
-        supplied = (bearer or request.headers.get("x-watch-token") or q_tok or request.cookies.get("watch_token") or "").strip()
-        if supplied and hmac.compare_digest(supplied, expected):
-            if q_tok and request.method == "GET" and not request.url.path.startswith("/api/"):
-                resp = RedirectResponse(url="/", status_code=302)
-                resp.set_cookie("watch_token", expected, httponly=True, samesite="lax")
-                return resp
-            resp = await call_next(request)
-            if not request.cookies.get("watch_token"):
-                resp.set_cookie("watch_token", expected, httponly=True, samesite="lax")
-            return resp
-        if request.url.path.startswith("/api/"):
-            return JSONResponse({"error": "未授权：请提供有效的局域网访问口令"}, status_code=401)
-        return HTMLResponse(_lan_login_html(bad_token=bool(supplied)), status_code=401)
 
     def state() -> dict:
         return clean(engine.payload())
@@ -124,12 +193,52 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
         return JSONResponse(state())
 
     @app.get("/api/stream")
-    async def stream():
+    async def stream(skip_initial: int = 0, mode: str = "full"):
+        notify_only = str(mode or "").lower() == "notify"
+
         async def gen():
-            while True:
-                data = await run_in_threadpool(state)
-                yield f"data: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
-                await asyncio.sleep(cfg["poll_sec"])
+            last_payload = None
+            first = True
+            last_emit = time.monotonic()
+            try:
+                while True:
+                    try:
+                        data = await run_in_threadpool(state)
+                    except Exception as exc:
+                        logger.warning("SSE 读取状态跳过一轮: %s", exc)
+                        await asyncio.sleep(float(engine.cfg.get("poll_sec") or cfg["poll_sec"]))
+                        continue
+                    payload = json.dumps(data, ensure_ascii=False, default=str, sort_keys=True, separators=(",", ":"))
+                    if first and skip_initial:
+                        first = False
+                        last_payload = payload
+                        last_emit = time.monotonic()
+                        ready = json.dumps(
+                            {"type": "ready", "updated": data.get("updated") or ""},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        yield f"data: {ready}\n\n"
+                    elif payload != last_payload:
+                        first = False
+                        last_payload = payload
+                        last_emit = time.monotonic()
+                        if notify_only:
+                            tick = json.dumps(
+                                {"type": "tick", "updated": data.get("updated") or ""},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                            yield f"data: {tick}\n\n"
+                        else:
+                            yield f"data: {payload}\n\n"
+                    elif time.monotonic() - last_emit >= 15.0:
+                        last_emit = time.monotonic()
+                        yield ": keepalive\n\n"
+                    await asyncio.sleep(float(engine.cfg.get("poll_sec") or cfg["poll_sec"]))
+            except asyncio.CancelledError:
+                return
+
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 

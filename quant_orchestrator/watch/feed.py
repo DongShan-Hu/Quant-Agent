@@ -106,10 +106,11 @@ def minutes(code: str) -> pd.DataFrame | None:
 
 _news_cache: dict[str, tuple[float, list]] = {}
 _news_lock = threading.Lock()
-_pool = ThreadPoolExecutor(max_workers=2)
+_pool = ThreadPoolExecutor(max_workers=4)
 
 
-def news(code: str, hours: int = 24, limit: int = 5, ttl: int = 900) -> list[tuple[datetime, str]]:
+def news(code: str, hours: int = 24, limit: int = 5, ttl: int = 900,
+         timeout: float = 5.0) -> list[tuple[datetime, str]]:
     """个股最近新闻 [(发布时间, 标题)]，15 分钟缓存；失败不写入长期缓存，且线程安全。"""
     now_ts = time.time()
     with _news_lock:
@@ -126,7 +127,7 @@ def news(code: str, hours: int = 24, limit: int = 5, ttl: int = 900) -> list[tup
     out: list[tuple[datetime, str]] = []
     ok = False
     try:
-        df = _pool.submit(_get).result(timeout=8)
+        df = _pool.submit(_get).result(timeout=timeout)
         since = datetime.now() - timedelta(hours=hours)
         df = df.assign(_t=pd.to_datetime(df["发布时间"], errors="coerce"))
         df = df[df["_t"] >= since].sort_values("_t", ascending=False).head(limit)

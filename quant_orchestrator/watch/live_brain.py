@@ -29,6 +29,7 @@ SYSTEM_PROMPT = """你是一名A股分时盘面日内做T分析员，服务已�
 纪律：
 - BUY_T=先买后卖；SELL_T=先卖底仓再接回（收盘前恢复底仓）。
 - 指标只是事实，不是公式；过热不等于必跌、超卖不等于必涨，务必找反证。
+- 对标自适应：先看 anchors.corr 中的近60分钟联动系数（leader/etf）。若 corr < 0.30（或 mode="独立行情"），说明当前对标失真，严禁拿该龙头/ETF的涨跌去否决或强推本股，必须以本股自身量价、VWAP偏离与五档盘口为准。
 - WATCH=值得观察但确认不足；CANDIDATE=形态与确认完整（仍仅为研究判断）。
 - 不迎合上一判、不编造未见数据、不拿日线代日内；对照memory/hypothesis_log检验失效并标 invalidation_triggered=true。
 - sequence 单调递增；recent_bars 按 bars_schema 压缩为竖线行（百分比/涨速均为数值，如 dev=-0.37 代表 -0.37%）。
@@ -188,6 +189,27 @@ def _recent_bars(frames: dict, stock: str, limit: int) -> list[dict]:
     return out
 
 
+def _pair_corr(sf: pd.DataFrame | None, af: pd.DataFrame | None, tail_n: int = 60) -> float | None:
+    if sf is None or af is None or len(sf) < 12 or len(af) < 12 or "datetime" not in sf or "datetime" not in af:
+        return None
+    s = sf[[c for c in ("datetime", "speed3", "chg") if c in sf]].tail(tail_n)
+    a = af[[c for c in ("datetime", "speed3", "chg") if c in af]].tail(tail_n)
+    m = s.merge(a, on="datetime", suffixes=("_s", "_a"))
+    if len(m) < 12:
+        return None
+    vals, weights = [], []
+    for col, w in (("speed3", 0.6), ("chg", 0.4)):
+        cs, ca = f"{col}_s", f"{col}_a"
+        if cs in m and ca in m and m[cs].notna().sum() >= 12 and m[ca].notna().sum() >= 12:
+            c = _finite(pd.to_numeric(m[cs], errors="coerce").corr(pd.to_numeric(m[ca], errors="coerce")))
+            if c is not None:
+                vals.append(c * w)
+                weights.append(w)
+    if not weights:
+        return None
+    return round(max(-1.0, min(1.0, sum(vals) / sum(weights))), 2)
+
+
 def _last_rows(frames: dict) -> dict:
     out = {}
     cols = ("close", "dev", "chg", "speed3", "speed5", "vol_ratio3", "pullback", "rsi")
@@ -196,6 +218,16 @@ def _last_rows(frames: dict) -> dict:
             continue
         row = f.iloc[-1]
         out[s] = {c: _finite(row[c]) for c in cols if c in row}
+    sf = frames.get("stock")
+    l_corr = _pair_corr(sf, frames.get("leader"))
+    e_corr = _pair_corr(sf, frames.get("etf"))
+    valid_corrs = [x for x in (l_corr, e_corr) if x is not None]
+    if valid_corrs:
+        out["corr"] = {
+            "leader": l_corr,
+            "etf": e_corr,
+            "mode": "独立行情" if max(valid_corrs) < 0.30 else "板块联动",
+        }
     return out
 
 
@@ -342,7 +374,7 @@ def ask_live(messages: list[dict], cfg: dict, client_factory: Callable | None = 
     try:
         resp = client_factory().chat.completions.create(
             model=cfg.get("live_ai_model") or cfg["model"], temperature=0.1,
-            max_tokens=int(cfg.get("live_ai_max_tokens", 1800)),
+            max_tokens=int(cfg.get("live_ai_max_tokens", 3200)),
             response_format={"type": "json_object"}, messages=messages)
         usage = getattr(resp, "usage", None)
         tokens = {k: int(getattr(usage, k, 0) or 0) for k in

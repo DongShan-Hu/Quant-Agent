@@ -2,7 +2,7 @@
 
     IDLE         空仓狙击态：每 15 秒用最新分时算三个算子；触发 → 后台唤醒 AI
     PENDING      AI 批准（>= 75 分）→ 推送卡片，等你在网页点「已成交」；3 分钟没确认 = 放弃，回 IDLE，绝不追高
-    IN_POSITION  持仓待了结：每 3 秒看价格 —— 到止盈价 / 跌破止损且龙头同步跳水 / 14:52 尾盘强平，都推送提醒
+    IN_POSITION  持仓待了结：每 3 秒看价格 —— 日内严守止盈/硬止损；14:52 未破硬止损的幸存单留仓跨日接回（次日止盈全天有效，09:40 后启用隔夜宽止损护栏，最多持有 2 个交易日）
     DONE_TODAY   今天的次数用完，收工
 
 每次唤醒 AI（批准和 PASS）都记账；收盘后自动更新分时库、重新校准，并给当天每条批准的信号对账、推送日小结。
@@ -13,7 +13,7 @@ import copy
 import math
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -52,6 +52,14 @@ def _time_phase(t_hm: int) -> str:
     if t_hm >= 1457:
         return "close"
     return "cont"
+
+
+def _default_shares(profile: dict | None) -> int | None:
+    """读取标的默认做T股数（优先 t_volume_limit，回退 base_volume；未配置返回 None）。"""
+    if not profile:
+        return None
+    val = int(profile.get("t_volume_limit") or profile.get("base_volume") or 0)
+    return val if val > 0 else None
 
 
 def _chart_points(a: pd.DataFrame, prev_close: float) -> list[dict]:
@@ -322,6 +330,37 @@ class Engine:
     # ------------------------------------------------------------------ #
     # 数据
     # ------------------------------------------------------------------ #
+    def _trading_days_between(self, start_date: str, end_date: str) -> int:
+        """计算 start_date < d <= end_date 之间经过的交易日数（隔夜至少计 1 日）。"""
+        if not start_date or not end_date or end_date <= start_date:
+            return 0
+        try:
+            d0 = datetime.strptime(str(start_date)[:10], "%Y-%m-%d").date()
+            d1 = datetime.strptime(str(end_date)[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return 1
+        span = (d1 - d0).days
+        if span <= 0:
+            return 0
+        if span > 366:
+            return max(1, (span * 5) // 7)
+        cnt = 0
+        for step in range(1, span + 1):
+            cur = d0 + timedelta(days=step)
+            ds = cur.strftime("%Y-%m-%d")
+            cal = history.is_calendar_open_day(ds, self.trade_cal_path)
+            if cal is True or (cal is None and cur.weekday() < 5):
+                cnt += 1
+        return max(1, cnt)
+
+    def _overnight_stop_for(self, fill: float, side: str, orig_stop: float | None) -> tuple[float, float]:
+        """计算隔夜防毛刺宽止损价：取原日内止损与 overnight_stop_loss（默认 2.0%）的较宽值。"""
+        cfg_sl = float(self.cfg.get("overnight_stop_loss", 0.020))
+        orig_sl = abs(float(orig_stop) / float(fill) - 1.0) if (orig_stop and fill and fill > 0) else 0.0
+        eff_sl = max(orig_sl, cfg_sl)
+        ov_stop = round(float(fill) * (1.0 - eff_sl if side == "BUY_T" else 1.0 + eff_sl), 2)
+        return ov_stop, eff_sl
+
     def new_day(self, date: str) -> None:
         with self.lock:
             self.date, self.trading_day, self.eod_done = date, None, None
@@ -338,19 +377,40 @@ class Engine:
             now_dt = self._clock_override or datetime.now()
             for r in self.rt.values():
                 r.reset()
-                # 检测前序交易日仍处于 IN_POSITION 的做T单（D-007：严禁静默清零忘记平仓）
+                # 检测前序交易日仍处于 IN_POSITION 的做T单（D-007 / D-015：三段式跨日护栏接回）
                 prev_open = journal.unclosed_positions_before(self.db, date, r.code)
                 if prev_open:
-                    r.overnight_positions = [
-                        {"id": s["id"], "date": s["date"], "side": s["side"], "op": s.get("op"),
-                         "fill": float(s["fill_price"]), "shares": s.get("shares"),
-                         "target": s.get("target"), "stop": s.get("stop")}
-                        for s in prev_open
-                    ]
-                    first = prev_open[0]
+                    max_days = max(1, int(self.cfg.get("overnight_max_days", 2)))
+                    sl_start_at = str(self.cfg.get("overnight_sl_start_at") or "09:40")
+                    ov_enabled = bool(self.cfg.get("overnight_hold_enabled", True))
+                    r.overnight_positions = []
+                    for s in prev_open:
+                        fill_px = float(s["fill_price"])
+                        ov_stop_px, ov_sl_pct = self._overnight_stop_for(fill_px, s["side"], s.get("stop"))
+                        days_held = self._trading_days_between(str(s["date"]), date)
+                        r.overnight_positions.append({
+                            "id": s["id"], "date": s["date"], "side": s["side"], "op": s.get("op"),
+                            "fill": fill_px, "shares": s.get("shares") or _default_shares(r.p),
+                            "target": s.get("target"), "stop": s.get("stop"),
+                            "overnight_stop": ov_stop_px, "overnight_sl_pct": ov_sl_pct,
+                            "days_held": days_held, "max_days": max_days,
+                            "sl_start_at": sl_start_at, "cost_pct": s.get("cost_pct"),
+                        })
+                    first = r.overnight_positions[0]
                     side_cn = "正T" if first["side"] == "BUY_T" else "倒T"
-                    r.log(now_dt, f"⚠️ 隔夜未平{side_cn}遗留（{len(prev_open)}笔，{first['date']} @ {float(first['fill_price']):.2f}）："
-                                  f"请先核对实盘持仓并点击了结，勿静默遗忘")
+                    if ov_enabled:
+                        r.log(
+                            now_dt,
+                            f"⚠️ 隔夜未平{side_cn}盯盘中（{len(prev_open)}笔，{first['date']} @ {first['fill']:.2f}，"
+                            f"第{first['days_held']}/{max_days}日）：止盈 ¥{first['target'] or 0:.2f} 全天有效，"
+                            f"{sl_start_at}后宽止损 ¥{first['overnight_stop']:.2f}（-{first['overnight_sl_pct']:.1%}）",
+                        )
+                    else:
+                        r.log(
+                            now_dt,
+                            f"⚠️ 隔夜未平{side_cn}遗留（{len(prev_open)}笔，{first['date']} @ {first['fill']:.2f}）："
+                            f"请先核对实盘持仓并点击了结，勿静默遗忘",
+                        )
                 # 重启后把今天已经发生的次数恢复回来（每天最多 1 次实做 / 3 次信号）
                 today = journal.signals_on(self.db, date, r.code, approved=True)
                 r.signal_count = len(today)
@@ -361,7 +421,7 @@ class Engine:
                 if open_pos:
                     s = open_pos[-1]
                     r.position = {"id": s["id"], "side": s["side"], "op": s.get("op"),
-                                  "fill": float(s["fill_price"]), "shares": s["shares"],
+                                  "fill": float(s["fill_price"]), "shares": s["shares"] or _default_shares(r.p),
                                   "target": s["target"], "stop": s["stop"], "cost_pct": s["cost_pct"]}
                     r.state = "IN_POSITION"
                 elif open_pending:
@@ -374,6 +434,7 @@ class Engine:
                         r.pending = {
                             "id": s["id"], "side": s["side"], "op": s["op"], "price": s["price"],
                             "target": s["target"], "stop": s["stop"],
+                            "shares": s.get("shares") or _default_shares(r.p), "notional": s.get("notional"),
                             "expires": expires_dt.strftime("%H:%M:%S") if expires_dt else "99:99:99",
                             "expires_dt": expires_dt,
                             "tp": abs(s["target"] / s["price"] - 1),
@@ -425,9 +486,13 @@ class Engine:
         if fetch_targets:
             futs = {self.fetch_pool.submit(feed.minutes, sym): (sym, day_str)
                     for sym, day_str in fetch_targets.items()}
-            for fut, (sym, day_str) in futs.items():
+            done_futs, not_done = wait_futures(futs.keys(), timeout=8)
+            for fut in not_done:
+                fut.cancel()
+            for fut in done_futs:
+                sym, day_str = futs[fut]
                 try:
-                    tdf = fut.result(timeout=8)
+                    tdf = fut.result()
                 except Exception as exc:
                     logger.debug("历史预览补全腾讯分钟线跳过 %s: %s", sym, exc)
                     continue
@@ -619,8 +684,10 @@ class Engine:
         self.apply_quotes(self.fetch_quotes(), now or datetime.now())
 
     def fetch_minutes(self) -> dict[str, pd.DataFrame | None]:
-        """并发拉取所有标的的当日分钟线，单个失败不影响其他标的。"""
+        """并发拉取所有标的的当日分钟线，单个失败或超时不影响其他标的与主循环。"""
         syms = settings.all_symbols(self.cfg)
+        if not syms:
+            return {}
 
         def one(sym: str):
             try:
@@ -629,7 +696,29 @@ class Engine:
                 logger.warning("分钟线 %s 拉取失败: %s", sym, type(exc).__name__)
                 return sym, None
 
-        return dict(self.fetch_pool.map(one, syms))
+        futs = {self.fetch_pool.submit(one, sym): sym for sym in syms}
+        done_futs, not_done = wait_futures(futs.keys(), timeout=14)
+        out: dict[str, pd.DataFrame | None] = {}
+        for fut in done_futs:
+            sym = futs[fut]
+            try:
+                res_sym, df = fut.result()
+                out[res_sym] = df
+            except Exception as exc:
+                logger.warning("分钟线 %s 解析失败: %s", sym, type(exc).__name__)
+                out[sym] = None
+        if not_done:
+            timed_out = [futs[f] for f in not_done]
+            for f in not_done:
+                f.cancel()
+                out[futs[f]] = None
+            logger.warning("分钟线批量拉取超时（14s），跳过未完成标的: %s", ",".join(timed_out))
+            # 防止偶发阻塞 socket 占满线程池导致后续轮次全部排队卡死
+            if len(not_done) >= 3:
+                old_pool = self.fetch_pool
+                self.fetch_pool = ThreadPoolExecutor(max_workers=6)
+                old_pool.shutdown(wait=False, cancel_futures=True)
+        return out
 
     def apply_minutes(self, fetched: dict[str, pd.DataFrame | None]) -> None:
         for s, m in fetched.items():
@@ -656,14 +745,21 @@ class Engine:
                             today.iat[i, hi_idx] = max(float(today.iat[i, hi_idx]), hl[0])
                             today.iat[i, lo_idx] = min(float(today.iat[i, lo_idx]), hl[1])
                 ext = self.live_extrema.get(key)
-                if ext:
+                if ext and len(today):
+                    hi_idx = today.columns.get_loc("high")
+                    lo_idx = today.columns.get_loc("low")
                     last_i = len(today) - 1
+                    cur_px = float(today.iat[last_i, today.columns.get_loc("close")])
                     if ext[0] > 0:
-                        hi_idx = today.columns.get_loc("high")
-                        today.iat[last_i, hi_idx] = max(float(today.iat[last_i, hi_idx]), ext[0])
+                        cur_hi = float(today["high"].max())
+                        if ext[0] > cur_hi:
+                            target_hi = last_i if cur_px >= ext[0] - 1e-9 else int(today["high"].idxmax())
+                            today.iat[target_hi, hi_idx] = max(float(today.iat[target_hi, hi_idx]), ext[0])
                     if ext[1] > 0:
-                        lo_idx = today.columns.get_loc("low")
-                        today.iat[last_i, lo_idx] = min(float(today.iat[last_i, lo_idx]), ext[1])
+                        cur_lo = float(today["low"].min())
+                        if ext[1] < cur_lo:
+                            target_lo = last_i if cur_px <= ext[1] + 1e-9 else int(today["low"].idxmin())
+                            today.iat[target_lo, lo_idx] = min(float(today.iat[target_lo, lo_idx]), ext[1])
             prev = self.prev_days.get(s)
             df = pd.concat([prev, today]) if prev is not None and len(prev) else today
             q = self.quotes.get(s, {})
@@ -813,7 +909,7 @@ class Engine:
             r.preview_date = None
             if r.calibrating:
                 r.fired = []
-            if not allow_ai or r.calibrating or r.state != "IDLE" or r.ai_busy:
+            if not allow_ai or r.calibrating or r.state != "IDLE" or r.overnight_positions or r.ai_busy:
                 continue
             if r.t_count >= self.cfg["max_t_per_day"] or r.signal_count >= self.cfg["max_signals_per_day"]:
                 continue
@@ -917,38 +1013,64 @@ class Engine:
         trigger = float(res.get("trigger_price") or price or 0)
         asked_at = res.get("asked_at") or now
         buy = side == "BUY_T"
-        shares_hint = r.p.get("t_volume_limit") or r.p.get("base_volume") or None
+        shares_hint = _default_shares(r.p)
         notional = costs.notional(self.cfg, price or trigger, shares_hint)
         cost_pct = costs.round_trip_pct(self.cfg, price or trigger, shares_hint)
 
-        valid_until = asked_at + timedelta(minutes=self.cfg["pending_timeout_min"])
-        reason = ""
-        if v.approved:
-            if r.state != "IDLE":
-                reason = "状态已变，信号作废"
-            elif res.get("day") not in (None, self.date):
-                reason = "AI 结果跨日，信号作废"
-            elif not price or not trigger:
-                reason = "缺少最新价，无法定止盈止损"
-            elif res.get("op") not in r.fired:
-                reason = "AI 返回时算子已不再成立"
-            elif abs(price / trigger - 1) > float(self.cfg.get("max_price_drift", 0.003)):
-                reason = f"价格已从 {trigger:.2f} 漂移到 {price:.2f}，超过追价上限"
-            elif not self._quote_fresh(q, now):
-                reason = "行情快照已过期，信号作废"
-            elif _limit_blocked(q, side):
-                reason = "已到涨停/跌停，不追"
-            elif v.target_pct is None or v.target_pct <= cost_pct + 0.001:
-                reason = f"止盈 {v.target_pct or 0:.2%} 不足以覆盖往返成本 {cost_pct:.2%}"
-            elif (now - asked_at).total_seconds() > float(self.cfg.get("max_ai_latency_sec", 90)):
-                reason = f"AI 耗时 {(now - asked_at).total_seconds():.0f} 秒，超过实时性上限"
-            elif now >= valid_until:
-                reason = "AI 返回时确认窗口已过"
+        th_cfg = r.p.get("historical_thresholds") or {}
+        raw_tp = v.target_pct if (v.target_pct is not None and 0.003 <= v.target_pct <= 0.05) else None
+        raw_sl = v.stop_pct if (v.stop_pct is not None and 0.003 <= v.stop_pct <= 0.05) else None
+        default_tp = float(raw_tp or th_cfg.get("target_profit_rate") or 0.011)
+        default_sl = float(raw_sl or th_cfg.get("hard_stop_loss") or 0.015)
 
+        valid_until = asked_at + timedelta(minutes=self.cfg["pending_timeout_min"])
+        max_drift = float(self.cfg.get("max_price_drift", 0.005))
+        soft_drift_cap = max(max_drift * 2.0, 0.010)
+        drift = abs(price / trigger - 1) if (price and trigger) else 0.0
+        fatal_reason = ""
+        soft_reason = ""
+        if r.state != "IDLE":
+            fatal_reason = "状态已变，信号作废"
+        elif res.get("day") not in (None, self.date):
+            fatal_reason = "AI 结果跨日，信号作废"
+        elif not price or not trigger:
+            fatal_reason = "缺少最新价，无法定止盈止损"
+        elif not self._quote_fresh(q, now):
+            fatal_reason = "行情快照已过期，信号作废"
+        elif _limit_blocked(q, side):
+            fatal_reason = "已到涨停/跌停，不追"
+        elif (now - asked_at).total_seconds() > float(self.cfg.get("max_ai_latency_sec", 90)):
+            fatal_reason = f"AI 耗时 {(now - asked_at).total_seconds():.0f} 秒，超过实时性上限"
+        elif now >= valid_until:
+            fatal_reason = "AI 返回时确认窗口已过"
+        elif drift > soft_drift_cap:
+            fatal_reason = f"价格已从 {trigger:.2f} 漂移到 {price:.2f}，超过追价与人工确认上限"
+        elif drift > max_drift:
+            soft_reason = f"价格已从 {trigger:.2f} 漂移到 {price:.2f}，超过自动追价上限（{max_drift:.2%}）"
+        elif res.get("op") not in r.fired:
+            soft_reason = "AI 返回时算子已不再成立（跨分钟波动）"
+
+        hard_reason = fatal_reason or soft_reason
+        cost_reason = ""
+        eff_tp = v.target_pct if v.approved else default_tp
+        if eff_tp is None or eff_tp <= cost_pct + 0.001:
+            cost_reason = f"止盈 {eff_tp or 0:.2%} 不足以覆盖往返成本 {cost_pct:.2%}"
+
+        reason = (hard_reason or cost_reason) if v.approved else ""
         approved = v.approved and not reason
         if reason:
             v.note = (v.note + "；" if v.note else "") + reason
-        tp, sl = (v.target_pct, v.stop_pct) if approved else (None, None)
+        can_force = (
+            (not approved)
+            and (not fatal_reason)
+            and (res.get("op") in rules.OPS)
+            and (price > 0)
+            and (default_tp > cost_pct + 0.001)
+        )
+        eff_force_tp = (v.target_pct or default_tp) if v.approved else default_tp
+        eff_force_sl = (v.stop_pct or default_sl) if v.approved else default_sl
+        tp = v.target_pct if approved else (eff_force_tp if can_force else None)
+        sl = v.stop_pct if approved else (eff_force_sl if can_force else None)
         target = round(price * (1 + tp if buy else 1 - tp), 2) if tp else None
         stop = round(price * (1 - sl if buy else 1 + sl), 2) if sl else None
         stat = res["stat"] or {}
@@ -970,14 +1092,34 @@ class Engine:
             asked_at=asked_at.strftime("%Y-%m-%d %H:%M:%S"), ai_ms=res.get("elapsed_ms"),
             model=str(res.get("model") or self.cfg.get("model") or ""))
         r.verdict = {"id": sid, "time": now.strftime("%H:%M:%S"), "op": res["op"], "side": side, **v.to_dict(),
-                     "approved": approved, "price": price, "target": target, "stop": stop,
+                     "approved": approved, "can_force_confirm": can_force, "price": price,
+                     "target": target, "stop": stop, "tp": tp, "sl": sl, "shares": shares_hint,
+                     "expires": valid_until.strftime("%H:%M:%S"), "expires_dt": valid_until,
                      "cost_pct": cost_pct, "notional": notional, "ai_state": ai_state}
         if not approved:
-            r.log(now, f"AI 否决/失效（{v.confidence}分）：{v.reason or v.note}")
+            if can_force:
+                if v.approved and soft_reason:
+                    r.log(now, f"规则+AI达标（{v.confidence}分）· 复核预警（可人工确认）：{soft_reason}")
+                else:
+                    r.log(now, f"规则触发 · AI 低分预警（{v.confidence}分，可人工确认）：{v.reason or v.note}")
+                if bool(self.cfg.get("notify_on_rule_pass", True)) and not res.get("err") and not bad_output:
+                    warn_msg = notify.rule_warn_message({
+                        "name": r.p["stock_name"], "code": r.code, "side": side, "op": res["op"],
+                        "price": price, "target": target, "stop": stop, "dev": row.get("dev") or 0.0,
+                        "spread": (row.get("l_chg") or 0.0) - (row.get("chg") or 0.0),
+                        "score": v.confidence, "reason": v.reason or v.note,
+                        "valid_until": valid_until.strftime("%H:%M"),
+                        "shares": shares_hint, "notional": notional,
+                        "ai_approved": v.approved, "soft_reason": soft_reason,
+                    })
+                    self._send(now, warn_msg, signal_id=sid)
+            else:
+                r.log(now, f"AI 否决/失效（{v.confidence}分）：{v.reason or v.note}")
             return sid
         r.state = "PENDING"
         r.signal_count += 1
         r.pending = {"id": sid, "side": side, "op": res["op"], "price": price, "target": target, "stop": stop,
+                     "shares": shares_hint, "notional": notional,
                      "expires": valid_until.strftime("%H:%M:%S"), "expires_dt": valid_until, "tp": tp, "sl": sl}
         r.log(now, f"AI 批准 {v.confidence} 分 → 推送，等你确认（{valid_until:%H:%M:%S} 前）")
         msg = notify.signal_message({
@@ -986,7 +1128,7 @@ class Engine:
             "spread": (row.get("l_chg") or 0.0) - (row.get("chg") or 0.0),
             "win_rate": stat.get("win_rate"), "hist_n": stat.get("n", 0), "score": v.confidence,
             "reason": v.reason, "valid_until": valid_until.strftime("%H:%M"),
-            "cost_pct": cost_pct, "notional": notional,
+            "shares": shares_hint, "cost_pct": cost_pct, "notional": notional,
             "out_of_sample": (r.p.get("calib", {}) or {}).get("out_of_sample")})
         self._send(now, msg, signal_id=sid)
         return sid
@@ -1024,6 +1166,7 @@ class Engine:
 
     def manage(self, now: datetime) -> None:
         t = hm(now.strftime("%H:%M"))
+        force_hm = hm(self.cfg["force_close_at"])
         for r in self.rt.values():
             if r.state == "PENDING" and r.pending:
                 expires = r.pending.get("expires_dt")
@@ -1039,9 +1182,12 @@ class Engine:
             if r.state == "IN_POSITION" and r.position:
                 if fresh:
                     self._manage_position(r, price, t, now, quote_fresh=True)
-                elif t >= hm(self.cfg["force_close_at"]):
-                    # 行情断了也要按时提醒尾盘了结，但不能假装知道现价。
+                elif t >= force_hm:
+                    # 行情断了也要按时触发尾盘守卫/留仓提醒，但不能假装知道现价。
                     self._manage_position(r, 0.0, t, now, quote_fresh=False)
+            if r.overnight_positions:
+                if fresh or t >= force_hm:
+                    self._manage_overnight_positions(r, price, t, now, quote_fresh=fresh)
 
     def _manage_position(self, r: Runtime, price: float, t: int, now: datetime,
                          quote_fresh: bool = True) -> None:
@@ -1054,11 +1200,27 @@ class Engine:
             text = (f"现价 {price:.2f} 到了止盈价 {pos['target']:.2f}。挂了条件单的应已成交；没挂的现在"
                     f"{'卖出' if buy else '买回'} {pos.get('shares') or '今天做T的'} 股")
         elif quote_fresh and ((price <= pos["stop"]) if buy else (price >= pos["stop"])):
-            # PDF 的 -1.5% 是硬止损，不再等“龙头同步跳水”才认错。
+            # 日内硬止损（D-015）：盘中严守原始止损，绝不把单边失控错单留过夜。
             result = "止损"
             text = f"现价 {price:.2f} 触及止损 {pos['stop']:.2f}：判断失误，认亏" \
                    f"{'卖出' if buy else '买回'}，把股数还原成底仓"
         elif t >= hm(self.cfg["force_close_at"]):
+            if bool(self.cfg.get("overnight_hold_enabled", True)):
+                if not pos.get("overnight_notified"):
+                    pos["overnight_notified"] = True
+                    ov_stop_px, eff_ov_sl = self._overnight_stop_for(pos["fill"], pos["side"], pos.get("stop"))
+                    pos["overnight_stop"] = ov_stop_px
+                    sl_start_at = str(self.cfg.get("overnight_sl_start_at") or "09:40")
+                    max_days = max(1, int(self.cfg.get("overnight_max_days", 2)))
+                    px = f"现价 {price:.2f}，" if quote_fresh else "行情快照已过期，无法确认现价，"
+                    weak = bool((r.p.get("calib") or {}).get("weak_reversion"))
+                    weak_hint = "；⚠ 该标的近期均值回归偏弱，也可酌情手动了结" if weak else ""
+                    text = (f"{self.cfg['force_close_at']} 尾盘未触发硬止损，按三段式护栏留仓跨日接回：{px}"
+                            f"止盈目标 ¥{pos['target']:.2f} 次日起全天有效，{sl_start_at} 后启用隔夜宽止损 "
+                            f"¥{ov_stop_px:.2f}（-{eff_ov_sl:.1%}），最多持有 {max_days} 个交易日{weak_hint}")
+                    r.log(now, f"尾盘留仓跨日：{text}")
+                    self._send(now, notify.plain_message(f"🌙 {name} 尾盘留仓跨日接回", text, "blue"))
+                return
             result = "尾盘了结"
             px = f"现价 {price:.2f}，" if quote_fresh else "行情快照已过期，无法确认现价，"
             text = f"{self.cfg['force_close_at']} 尾盘强平：{px}没到止盈也要" \
@@ -1074,6 +1236,53 @@ class Engine:
         color = {"止盈": "red", "止损": "grey", "尾盘了结": "orange"}[result]
         self._send(now, notify.plain_message(f"{'✅' if result == '止盈' else '⚠️'} {name} {result}", text, color))
 
+    def _manage_overnight_positions(self, r: Runtime, price: float, t: int, now: datetime,
+                                    quote_fresh: bool = True) -> None:
+        if not bool(self.cfg.get("overnight_hold_enabled", True)):
+            return
+        name = r.p["stock_name"]
+        force_at = str(self.cfg.get("force_close_at") or "14:52")
+        force_hm = hm(force_at)
+        for ov in list(r.overnight_positions):
+            buy = ov["side"] == "BUY_T"
+            target = float(ov.get("target") or 0)
+            ov_stop = float(ov.get("overnight_stop") or 0)
+            days_held = int(ov.get("days_held") or 1)
+            max_days = max(1, int(ov.get("max_days") or self.cfg.get("overnight_max_days", 2)))
+            sl_start_at = str(ov.get("sl_start_at") or self.cfg.get("overnight_sl_start_at") or "09:40")
+            sl_start_hm = hm(sl_start_at)
+            result = text = push_title = None
+            if quote_fresh and target > 0 and ((price >= target) if buy else (price <= target)):
+                result = "止盈"
+                text = (f"隔夜单 #{ov['id']}（第{days_held}/{max_days}日）现价 {price:.2f} 到达止盈目标 "
+                        f"{target:.2f}：全天有效接回达成，{'卖出' if buy else '买回'} "
+                        f"{ov.get('shares') or '做T'} 股还原底仓")
+                push_title = f"✅ {name} 隔夜接回止盈"
+            elif quote_fresh and t >= sl_start_hm and ov_stop > 0 and ((price <= ov_stop) if buy else (price >= ov_stop)):
+                result = "止损"
+                text = (f"隔夜单 #{ov['id']}（第{days_held}/{max_days}日）{sl_start_at} 后现价 {price:.2f} "
+                        f"触及隔夜宽止损 {ov_stop:.2f}：触发保护止损，认亏"
+                        f"{'卖出' if buy else '买回'}还原底仓")
+                push_title = f"⚠️ {name} 隔夜护栏止损"
+            elif days_held >= max_days and t >= force_hm:
+                result = "尾盘了结"
+                px = f"现价 {price:.2f}，" if quote_fresh else "行情快照已过期，无法确认现价，"
+                text = (f"隔夜单 #{ov['id']} 已跨满 {days_held}/{max_days} 个交易日且到 {force_at} 限时：{px}"
+                        f"请{'卖出' if buy else '买回'}未平仓筹码，避免无限期占资锁死")
+                push_title = f"⚠️ {name} 隔夜限时了结"
+            elif days_held < max_days and t >= force_hm and not ov.get("eod_notified"):
+                ov["eod_notified"] = True
+                r.log(now, f"隔夜单 #{ov['id']} 第{days_held}/{max_days}日尾盘仍未触发止盈/宽止损，继续结转至下一交易日")
+            if not result:
+                continue
+            journal.update_signal(self.db, ov["id"], state=result,
+                                  close_price=price if quote_fresh and price > 0 else None,
+                                  close_at=now.strftime("%Y-%m-%d %H:%M:%S"))
+            r.overnight_positions = [x for x in r.overnight_positions if x.get("id") != ov["id"]]
+            r.log(now, f"{result}（隔夜）：{text}")
+            color = {"止盈": "red", "止损": "grey", "尾盘了结": "orange"}[result]
+            self._send(now, notify.plain_message(push_title, text, color))
+
     # 网页上的操作 ------------------------------------------------------------
     def confirm(self, sid: int, price: float | None = None, shares: int | None = None,
                 now: datetime | None = None) -> str:
@@ -1081,38 +1290,64 @@ class Engine:
         with self.lock:
             for r in self.rt.values():
                 if r.state == "PENDING" and r.pending and r.pending["id"] == sid:
-                    expires = r.pending.get("expires_dt")
-                    if expires is not None and now >= expires:
-                        self._expire_pending(r, now)
-                        return "这条信号已过期，等下一次，不要追"
-                    if shares is not None and (int(shares) <= 0 or int(shares) % 100):
-                        return "股数必须是 100 的整数倍"
-                    bank = int(r.p.get("base_volume") or 0)
-                    if shares is not None and bank and int(shares) > bank:
-                        return f"股数超过底仓 {bank} 股"
-                    fill = float(price or r.pending["price"])
-                    buy = r.pending["side"] == "BUY_T"
-                    tp, sl = r.pending["tp"], r.pending["sl"]
-                    cost_pct = costs.round_trip_pct(self.cfg, fill, shares)
-                    notional = costs.notional(self.cfg, fill, shares)
-                    if tp is None or tp <= cost_pct + 0.001:
-                        # 股数太小，最低佣金会把止盈整个吃掉 —— 这种单子不该成交。
-                        size = f"{shares} 股" if shares else "默认名义金额"
-                        return (f"按{size}算，往返成本 {cost_pct:.2%} 已经吃掉 "
-                                f"{tp or 0:.2%} 止盈，这一单别做")
-                    target_px = round(fill * (1 + tp if buy else 1 - tp), 2)
-                    stop_px = round(fill * (1 - sl if buy else 1 + sl), 2)
-                    r.position = {"id": sid, "side": r.pending["side"], "op": r.pending.get("op"),
-                                  "fill": fill, "shares": shares,
-                                  "target": target_px, "stop": stop_px, "cost_pct": cost_pct}
-                    r.pending, r.state = None, "IN_POSITION"
-                    r.t_count += 1
-                    journal.update_signal(self.db, sid, fill_price=fill, fill_at=now.strftime("%Y-%m-%d %H:%M:%S"),
-                                          state="IN_POSITION", shares=shares, cost_pct=cost_pct,
-                                          notional=notional, target=target_px, stop=stop_px)
-                    r.log(now, f"你确认已成交 @ {fill:.2f}，进入持仓待了结：止盈 {r.position['target']:.2f} / "
-                               f"止损 {r.position['stop']:.2f} / {self.cfg['force_close_at']} 强平")
-                    return "ok"
+                    src, is_forced = r.pending, False
+                elif (r.state == "IDLE" and r.verdict and r.verdict.get("id") == sid
+                      and r.verdict.get("can_force_confirm")):
+                    src, is_forced = r.verdict, True
+                else:
+                    continue
+                expires = src.get("expires_dt")
+                if expires is not None and now >= expires:
+                    if is_forced:
+                        r.verdict["can_force_confirm"] = False
+                        return "这条预警确认窗口已过，等下一次，不要追"
+                    self._expire_pending(r, now)
+                    return "这条信号已过期，等下一次，不要追"
+                raw_sh = shares if shares is not None else (src.get("shares") or _default_shares(r.p))
+                eff_shares = int(raw_sh) if raw_sh is not None else None
+                if eff_shares is not None and (eff_shares <= 0 or eff_shares % 100):
+                    return "股数必须是 100 的整数倍"
+                bank = int(r.p.get("base_volume") or 0)
+                if eff_shares is not None and bank and eff_shares > bank:
+                    return f"股数超过底仓 {bank} 股"
+                fill = float(price or src["price"])
+                buy = src["side"] == "BUY_T"
+                tp, sl = src["tp"], src["sl"]
+                cost_pct = costs.round_trip_pct(self.cfg, fill, eff_shares)
+                notional = costs.notional(self.cfg, fill, eff_shares)
+                if tp is None or tp <= cost_pct + 0.001:
+                    # 股数太小，最低佣金会把止盈整个吃掉 —— 这种单子不该成交。
+                    size = f"{eff_shares} 股" if eff_shares else "默认名义金额"
+                    return (f"按{size}算，往返成本 {cost_pct:.2%} 已经吃掉 "
+                            f"{tp or 0:.2%} 止盈，这一单别做")
+                target_px = round(fill * (1 + tp if buy else 1 - tp), 2)
+                stop_px = round(fill * (1 - sl if buy else 1 + sl), 2)
+                r.position = {"id": sid, "side": src["side"], "op": src.get("op"),
+                              "fill": fill, "shares": eff_shares,
+                              "target": target_px, "stop": stop_px, "cost_pct": cost_pct}
+                r.state = "IN_POSITION"
+                r.t_count += 1
+                extra_db = {}
+                if is_forced:
+                    r.verdict["can_force_confirm"] = False
+                    r.verdict["approved"] = True
+                    r.signal_count += 1
+                    extra_db["approved"] = 1
+                else:
+                    r.pending = None
+                journal.update_signal(self.db, sid, fill_price=fill, fill_at=now.strftime("%Y-%m-%d %H:%M:%S"),
+                                      state="IN_POSITION", shares=eff_shares, cost_pct=cost_pct,
+                                      notional=notional, target=target_px, stop=stop_px, **extra_db)
+                tail_rule = (
+                    f"{self.cfg['force_close_at']} 未破止损留仓跨日"
+                    if self.cfg.get("overnight_hold_enabled", True)
+                    else f"{self.cfg['force_close_at']} 强平"
+                )
+                prefix = "你人工忽略AI低分确认已成交" if is_forced else "你确认已成交"
+                size_txt = f"（{eff_shares}股 · ¥{notional:,.0f}）" if eff_shares else ""
+                r.log(now, f"{prefix} @ {fill:.2f}{size_txt}，进入持仓待了结：止盈 {r.position['target']:.2f} / "
+                           f"止损 {r.position['stop']:.2f} / {tail_rule}")
+                return "ok"
         return "这条信号已经不在待确认状态"
 
     def dismiss(self, sid: int, now: datetime | None = None) -> str:
@@ -1213,13 +1448,18 @@ class Engine:
         """对某一天已批准但未对账的信号做虚拟对账。返回 (已对账, 待对账总数)。"""
         sigs = [s for s in journal.signals_on(self.db, date, approved=True) if not s["graded"]]
         graded = 0
+        ov_enabled = bool(self.cfg.get("overnight_hold_enabled", True))
+        max_hold_days = int(self.cfg.get("overnight_max_days", 2)) if ov_enabled else 0
+        ov_sl = float(self.cfg.get("overnight_stop_loss", 0.020))
+        ov_sl_hm = hm(str(self.cfg.get("overnight_sl_start_at") or "09:40"))
         for s in sigs:
             if not s.get("price") or not s.get("target") or not s.get("stop"):
                 continue
-            day = history.load_store(s["code"])
-            if day is None:
+            full_df = history.load_store(s["code"])
+            if full_df is None:
                 continue
-            day = day[day["datetime"].dt.strftime("%Y-%m-%d") == date].reset_index(drop=True)
+            date_str = full_df["datetime"].dt.strftime("%Y-%m-%d")
+            day = full_df[date_str == date].reset_index(drop=True)
             if day.empty:
                 continue
             day = day.copy()
@@ -1227,13 +1467,28 @@ class Engine:
             idx = day.index[day["datetime"] <= pd.Timestamp(s["ts"])]
             if not len(idx):
                 continue
+            future_days: list[pd.DataFrame] = []
+            if ov_enabled and max_hold_days > 0:
+                later_df = full_df[date_str > date]
+                if not later_df.empty:
+                    later_copy = later_df.copy()
+                    later_copy["hm"] = later_copy["datetime"].dt.hour * 100 + later_copy["datetime"].dt.minute
+                    later_copy["_d"] = later_copy["datetime"].dt.strftime("%Y-%m-%d")
+                    for _, ndf in later_copy.groupby("_d", sort=True):
+                        future_days.append(ndf.sort_values("datetime").reset_index(drop=True))
+                        if len(future_days) >= max_hold_days:
+                            break
             tp = abs(s["target"] / s["price"] - 1)
             sl = abs(s["stop"] / s["price"] - 1)
             cost_pct = s.get("cost_pct")
             if cost_pct is None:
                 cost_pct = costs.round_trip_pct(self.cfg, s["price"], s.get("shares"))
-            o = history.outcome(day, int(idx[-1]), s["side"], tp, sl, hm(self.cfg["force_close_at"]),
-                                cost_pct, entry=float(s["price"]))
+            o = history.outcome(
+                day, int(idx[-1]), s["side"], tp, sl, hm(self.cfg["force_close_at"]),
+                cost_pct, entry=float(s["price"]),
+                future_days=future_days or None,
+                overnight_sl=ov_sl, overnight_sl_hm=ov_sl_hm, max_hold_days=max_hold_days,
+            )
             journal.update_signal(self.db, s["id"], v_result=o["result"], v_net=o["net"],
                                   v_minutes=o["minutes"], graded=1, cost_pct=cost_pct)
             graded += 1
@@ -1661,6 +1916,11 @@ class Engine:
                     qq = q.get(s, {})
                     f = self.frames.get(s)
                     last = f.iloc[-1] if f is not None and len(f) else None
+                    corr_val = None
+                    if role == "leader":
+                        corr_val = _num((r.row or {}).get("l_corr"), 3)
+                    elif role == "etf":
+                        corr_val = _num((r.row or {}).get("e_corr"), 3)
                     anchors.append({
                         "key": role,
                         "role": label,
@@ -1673,23 +1933,31 @@ class Engine:
                         "speed3": _num(last.get("speed3"), 6) if last is not None else None,
                         "pullback": _num(last.get("pullback"), 6) if last is not None else None,
                         "vol_ratio3": _num(last.get("vol_ratio3"), 2) if last is not None else None,
+                        "corr": corr_val,
                     })
                 sigs = journal.signals_on(self.db, self.date or "", r.code)
                 chart_pts, is_preview, preview_dt = self._compose_payload_chart(r)
+                verdict_out = ({k: val for k, val in r.verdict.items() if k != "expires_dt"}
+                               if isinstance(r.verdict, dict) else r.verdict)
                 stocks.append({
                     "code": r.code, "name": r.p["stock_name"], "state": r.state, "quote": q.get(r.code, {}),
+                    "base_volume": int(r.p.get("base_volume") or 0),
+                    "t_volume_limit": int(r.p.get("t_volume_limit") or 0),
+                    "default_shares": _default_shares(r.p),
                     "chart": chart_pts, "chart_preview": is_preview, "preview_date": preview_dt,
                     "row": r.row, "checks": r.checks, "fired": r.fired,
                     "thresholds": r.p["historical_thresholds"], "calib": r.p.get("calib", {}),
                     "bid_support": bid_support(q.get(r.code, {})),
-                    "verdict": r.verdict, "pending": r.pending, "position": r.position,
+                    "verdict": verdict_out, "pending": r.pending, "position": r.position,
                     "stale": r.stale, "ai_busy": r.ai_busy, "calibrating": r.calibrating,
                     "overnight_positions": list(r.overnight_positions),
                     "t_count": r.t_count, "signal_count": r.signal_count, "anchors": anchors,
                     "timeline": r.timeline[::-1],
                     "live_ai": self.live_shadow.latest_for(r.code),
                     "signals": [{k: s[k] for k in ("id", "ts", "op", "side", "price", "target", "stop", "ai_score",
-                                                   "ai_action", "ai_reason", "approved", "state")} for s in sigs],
+                                                   "ai_action", "ai_reason", "approved", "state", "shares",
+                                                   "notional", "fill_price", "close_price", "v_result", "v_net")}
+                                for s in sigs],
                 })
             ai_active, ai_reason = self.ai_window_status()
             ai_start, ai_end, _, _ = self._ai_window_bounds()
@@ -1714,5 +1982,10 @@ class Engine:
                                  for k, v in self.cfg.get("push", {}).items()},
                     "push_log": journal.push_logs(self.db, 20),
                     "rules": {"windows": self.cfg["windows"], "force_close_at": self.cfg["force_close_at"],
-                              "ai_min_score": self.cfg["ai_min_score"]},
+                              "ai_min_score": self.cfg["ai_min_score"],
+                              "notify_on_rule_pass": bool(self.cfg.get("notify_on_rule_pass", True)),
+                              "overnight_hold_enabled": bool(self.cfg.get("overnight_hold_enabled", True)),
+                              "overnight_stop_loss": float(self.cfg.get("overnight_stop_loss", 0.020)),
+                              "overnight_sl_start_at": str(self.cfg.get("overnight_sl_start_at") or "09:40"),
+                              "overnight_max_days": int(self.cfg.get("overnight_max_days", 2))},
                     "stocks": stocks}

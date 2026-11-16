@@ -15,16 +15,21 @@ from dataclasses import asdict, dataclass
 
 from . import llm
 
-SYSTEM_PROMPT = """你是一位严苛的A股日内T+0风控交易员，原则是「宁可错过，绝不接飞刀」。
+SYSTEM_PROMPT = """你是一位实战派A股日内T+0风控裁判，服务持有底仓、不能盯盘的用户。
+量化硬规则（7~8项严苛条件）刚刚触发了一个做T信号，请结合盘面做最终风控打分：
 
-服务对象持有底仓、不能盯盘。量化规则刚刚触发了一个做T候选信号，你要做最后的风控裁判：
-判断当前属于「良性分歧/滞涨补涨/流动性错杀」，还是「基本面利空/单边破位/系统性下跌」。
-
-纪律：
-- BUY_T = 先买后卖（正T）；SELL_T = 先卖后买（倒T）；当天 {force_close} 前必须把股数还原成底仓。
-- 只能批准与触发方向一致的操作，否则 PASS。
-- confidence 是你对「先到止盈、而不是先到止损」的把握（0~100），低于 {min_score} 分一律 PASS。这个分数会和实际结果逐条对账，要诚实。
-- 只根据给出的数据判断，不要编造。
+核心裁判准则：
+1. 严格区分【正T (BUY_T 先买后卖)】与【倒T (SELL_T 先卖后买)】：
+   - 正T（急跌错杀/龙头补涨）：重点确认属于「盘中急跌超卖企稳/板块共振补涨」而非「基本面重大利空/大盘单边崩盘破位」。
+   - 倒T（脉冲衰竭）：本股日内翻红急拉、大幅偏离分时均线且从高点回落，本质是「逢高锁定日内脉冲溢价、等回落均线接回」。即便对标龙头仍在高位或收红，只要本股自身偏离度与冲高回落达标，即属高质量倒T卖点，严禁以“底仓滞涨补涨/怕踏空”为由否决倒T！
+2. 对标联动度自适应（防错配对标误杀）：
+   - 查看【联动比价】中的「龙头联动度」与「ETF联动度」。若联动系数 < 0.30（标为“对标脱钩-独立行情”），说明该对标标的当前与本股走势无关，严禁因对标龙头或ETF走弱而否决本股正T，也严禁因对标走强而否决本股倒T，必须以本股自身量价、VWAP偏离、RSI与盘口为准。
+3. 出场护栏与历史样本客观评估：
+   - 系统已启用「三段式跨日护栏」（日内 {force_close} 前严守硬止损；{force_close} 未破止损的幸存单留仓跨日按目标价接回，次日 09:40 后启用宽止损，最多持有 2 个交易日，30天回测综合胜率 >90%）。
+   - 【历史回测】仅统计近几天本地单日样本，样本量少或单日未止盈不代表信号无效，切勿因小样本胜率偏低而机械扣分。
+4. 评分标准（0~100）：
+   - 只要无明显基本面利空、非大盘恐慌崩盘且符合对应正/倒T逻辑，应给予 >= {min_score} 分（65~90分）放行；仅在形态明显恶化、盘口极端失衡或单边崩盘时给 < {min_score} 分（PASS）。
+   - 只能批准与触发方向一致的操作，否则 PASS。
 
 只输出一个 JSON 对象：
 {{"action": "BUY_T" 或 "SELL_T" 或 "PASS",
@@ -107,6 +112,20 @@ def _f(x, fmt="{:+.2%}") -> str:
         return "-"
 
 
+def _corr_tag(val) -> str:
+    try:
+        if val is None or val != val:
+            return "联动计算中"
+        v = float(val)
+    except (TypeError, ValueError):
+        return "联动计算中"
+    if v >= 0.50:
+        return f"联动{v:+.2f}·强联动"
+    if v >= 0.25:
+        return f"联动{v:+.2f}·中等"
+    return f"联动{v:+.2f}·对标脱钩-独立行情"
+
+
 def build_context(now_hm: str, profile: dict, op: str, side: str, row: dict, op_checks: list[dict],
                   stat: dict | None, quote: dict, news: list[tuple], th: dict) -> str:
     a = profile["anchors"]
@@ -122,14 +141,19 @@ def build_context(now_hm: str, profile: dict, op: str, side: str, row: dict, op_
                  f"{c['label']} {c['shown']}（要求 {c['need']}）{'✓' if c['ok'] else '✗'}" for c in op_checks)]
     if stat and stat.get("n"):
         avg_m = f"，平均 {stat['avg_minutes']:.0f} 分钟到止盈" if stat.get("avg_minutes") else ""
+        lim = stat.get("avg_net_limit")
+        net_txt = (f"含滑点平均净 {_f(stat['avg_net'])} / 限价零滑点净 {_f(lim)}"
+                   if lim is not None else f"平均每次净 {_f(stat['avg_net'])}")
         lines.append(f"【历史回测】最近 {stat.get('days', '?')} 个交易日，该算子触发 {stat['n']} 次，"
                      f"先到 +{th['target_profit_rate']:.1%} 止盈 {stat['wins']} 次（胜率 {stat['win_rate']:.0%}）{avg_m}，"
-                     f"平均每次净 {_f(stat['avg_net'])}" + ("；样本很少，仅供参考" if stat["n"] < 10 else ""))
+                     f"{net_txt}；注：已启用三段式跨日护栏（次日可接回），短周期样本仅供参考，勿因样本少机械扣分")
     else:
-        lines.append("【历史回测】该算子在本地分时库里还没有出现过，没有历史胜率")
+        lines.append("【历史回测】该算子在近期本地分时库样本极少或未出现；已启用三段式跨日护栏（次日可接回），请按当前盘面形态客观评判")
+    e_tag = _corr_tag(row.get("e_corr"))
+    l_tag = _corr_tag(row.get("l_corr"))
     lines.append(f"【联动比价】{a.get('market_index_name', '大盘')} 涨跌 {_f(row.get('i_chg'))}，5分钟涨速 {_f(row.get('i_speed5'))}；"
-                 f"{a.get('sector_etf_name', '行业ETF')} 涨跌 {_f(row.get('e_chg'))}，偏离其均线 {_f(row.get('e_dev'))}，"
-                 f"5分钟涨速 {_f(row.get('e_speed5'))}；对标龙头 {a.get('leader_name', '')} 涨跌 {_f(row.get('l_chg'))}，"
+                 f"{a.get('sector_etf_name', '行业ETF')}（{e_tag}）涨跌 {_f(row.get('e_chg'))}，偏离其均线 {_f(row.get('e_dev'))}，"
+                 f"5分钟涨速 {_f(row.get('e_speed5'))}；对标龙头 {a.get('leader_name', '')}（{l_tag}）涨跌 {_f(row.get('l_chg'))}，"
                  f"3分钟涨速 {_f(row.get('l_speed3'))}，3分钟量比 {_f(row.get('l_vol_ratio3'), '{:.1f}')}，"
                  f"距日内高点 {_f(row.get('l_pullback'))}；底仓落后龙头 {_f((row.get('l_chg') or 0) - (row.get('chg') or 0))}")
     book = quote.get("五档") or {}

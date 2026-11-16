@@ -59,6 +59,17 @@ def add(df: pd.DataFrame, is_index: bool = False, prev_close_today: float | None
     df["day_low"] = g["low"].cummin()
     df["pullback"] = df["close"] / df["day_high"] - 1
 
+    # 当日高点出现后的局部波段高点（仅统计高点之后近 30 分钟，防止早盘尖刺把全天倒 T 锁死）
+    bar_idx = g.cumcount()
+    is_new_high = df["high"] >= (df["day_high"] - 1e-9)
+    peak_idx = bar_idx.where(is_new_high).groupby(df["day"], sort=False).ffill()
+    df["day_high_age"] = (bar_idx - peak_idx).fillna(0).astype(int)
+    wave_id = (df["day_high_age"] == 0).groupby(df["day"], sort=False).cumsum()
+    df["wave_high"] = df.groupby(["day", wave_id], sort=False)["high"].transform(
+        lambda s: s.iloc[1:].rolling(30, min_periods=1).max().reindex(s.index)
+    )
+    df["wave_pullback"] = df["close"] / df["wave_high"] - 1
+
     # 5 分钟 MA20：仅当日内每 5 分钟取一个点、取最近 20 个，避免隔夜跳空扭曲均线
     df["ma20_5m"] = g["close"].transform(lambda s: sum(s.shift(5 * k) for k in range(20)) / 20)
 

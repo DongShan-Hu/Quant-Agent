@@ -30,27 +30,32 @@ DEFAULT_THRESHOLDS = {
 
 DEFAULT: dict = {
     "profiles": [
-        {"stock_code": "002555", "stock_name": "三七互娱", "base_volume": 0, "t_volume_limit": 0,
+        {"stock_code": "002555", "stock_name": "三七互娱", "base_volume": 0, "t_volume_limit": 1300,
          "anchors": {"leader_code": "002558", "leader_name": "巨人网络",
                      "sector_etf": "sz159869", "sector_etf_name": "游戏ETF华夏",
                      "market_index": "sh000300", "market_index_name": "沪深300"}},
-        {"stock_code": "600111", "stock_name": "北方稀土", "base_volume": 0, "t_volume_limit": 0,
+        {"stock_code": "600111", "stock_name": "北方稀土", "base_volume": 0, "t_volume_limit": 600,
          "anchors": {"leader_code": "600392", "leader_name": "盛和资源",
                      "sector_etf": "sh516150", "sector_etf_name": "稀土ETF嘉实",
                      "market_index": "sh000300", "market_index_name": "沪深300"}},
-        {"stock_code": "002594", "stock_name": "比亚迪", "base_volume": 0, "t_volume_limit": 0,
+        {"stock_code": "002594", "stock_name": "比亚迪", "base_volume": 0, "t_volume_limit": 300,
          "anchors": {"leader_code": "601127", "leader_name": "赛力斯",
                      "sector_etf": "sh515030", "sector_etf_name": "新能源车ETF华夏",
                      "market_index": "sh000300", "market_index_name": "沪深300"}},
     ],
     # 时间窗口过滤：只在黄金时段开新信号；14:30 后严禁开新仓做正T
-    "windows": ["09:35-10:30", "13:15-14:20"],
+    "windows": ["09:35-11:00", "13:15-14:20"],
     "no_buy_after": "14:30",
-    "force_close_at": "14:52",       # 尾盘强平守卫
+    "force_close_at": "14:52",       # 尾盘管理时间（未破日内硬止损的幸存单可转入隔夜接回）
+    "overnight_hold_enabled": True,  # 尾盘 14:52 幸存单不强平，转入跨日按目标价接回
+    "overnight_stop_loss": 0.020,    # 隔夜保护宽止损（默认 -2.0%，与原止损取较宽值）
+    "overnight_sl_start_at": "09:40",  # 次日早盘 09:40 后启用隔夜宽止损，避开开盘前10分钟毛刺
+    "overnight_max_days": 2,         # 跨日最大持有交易日数（满 N 个后续交易日尾盘限时了结）
     "pending_timeout_min": 3,        # 推送后 3 分钟没确认成交 = 放弃，回到 IDLE，绝不追高
     "max_t_per_day": 1,              # 每只票每天最多实做 1 次
     "max_signals_per_day": 3,        # 每只票每天最多推送几次信号（防刷屏）
-    "ai_min_score": 75,              # AI 置信度低于它一律 PASS
+    "ai_min_score": 60,              # AI 置信度 >= 60 自动放行；< 60 发预警并保留人工确认成交权
+    "notify_on_rule_pass": True,     # 硬规则全达标但 AI 低分/PASS 时是否发送预警通知
     "ai_cooldown_min": 10,           # 同一个算子成功审核后，多久内不重复唤醒 AI
     "ai_error_cooldown_min": 1,      # AI 调用失败后的短冷却，避免一次 429 消耗整个上午
     "max_ai_calls_per_day": 20,      # 所有股票合计的 AI 唤醒硬上限（PASS 也计数）
@@ -58,7 +63,7 @@ DEFAULT: dict = {
     "max_ai_latency_sec": 90,        # 从触发到 AI 返回超过它，信号作废，避免追价
     "ai_run_start": "09:15",         # 仅在 A 股开盘日该时间段内自动运行 AI，避免盘外空跑 token
     "ai_run_end": "15:30",
-    "max_price_drift": 0.003,        # AI 返回时现价相对触发价的最大漂移
+    "max_price_drift": 0.005,        # AI 返回时现价相对触发价的自动放行漂移上限（0.50%）；超限至 1.0% 内转预警可人工确认
     "bias_quantile": 0.85,           # 校准用的极值分位
     "calib_days": 30,                # 阈值用最近多少个交易日
     "stats_days": 60,                # 历史胜率用最近多少个交易日
@@ -75,7 +80,7 @@ DEFAULT: dict = {
     # OpenAI 兼容端点；指向 http://127.0.0.1:3425/v1 即可走本机 Magpie。
     "ai_base_url": "https://api.deepseek.com/v1",
     "ai_api_key_env": "DEEPSEEK_API_KEY",
-    "ai_max_tokens": 1200,         # 推理型模型的正式审核输出预算
+    "ai_max_tokens": 3200,         # 推理型模型的正式审核输出预算
     "ai_timeout_sec": 30,          # 正式审核单次请求超时
     # 实时AI主判影子通道：独立于原规则审核，不推送、不进入正式信号状态机。
     # 每个真实行情变化都排队；队列深度公开，不静默改成1~3分钟采样。
@@ -84,9 +89,9 @@ DEFAULT: dict = {
     "live_ai_prompt_mode": "full",  # full=完整事实包；trim=压缩事实包但保留完整判断协议
     "live_ai_trim_bars": 10,
     "live_ai_bars": 45,
-    "live_ai_max_tokens": 1800,
-    "live_ai_timeout_sec": 20,
-    "live_ai_max_latency_sec": 20,
+    "live_ai_max_tokens": 6000,
+    "live_ai_timeout_sec": 30,
+    "live_ai_max_latency_sec": 30,
     # 单票严格单飞（1 in-flight + 最新快照覆盖排队），同时限制总线程池大小。
     "live_ai_workers": 6,
     "live_ai_news_ttl_sec": 900,

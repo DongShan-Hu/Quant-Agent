@@ -76,13 +76,30 @@ def load_store(symbol: str) -> pd.DataFrame | None:
 
 
 # --------------------------------------------------------------------------- #
-# 对账：PDF 的纪律（+1.1% 止盈 / -1.5% 止损 / 14:52 强平）
+# 对账：三段式纪律（日内止盈/硬止损 + 尾盘幸存单隔夜接回 + 09:40 宽止损/限时平仓）
 # --------------------------------------------------------------------------- #
-def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm: int, cost: float,
-            entry: float | None = None) -> dict:
+def outcome(
+    day: pd.DataFrame,
+    i: int,
+    side: str,
+    tp: float,
+    sl: float,
+    force_hm: int,
+    cost: float,
+    entry: float | None = None,
+    future_days: list[pd.DataFrame] | None = None,
+    overnight_sl: float | None = None,
+    overnight_sl_hm: int = 940,
+    max_hold_days: int = 2,
+) -> dict:
     """day = 一天的分钟表（含 high/low/close/hm），i = 触发的那一分钟。
 
     entry 显式给出时按它成交（实盘信号用推送价/触发价）；否则退回该分钟收盘价（历史回放）。
+    当传入 future_days 且 max_hold_days > 0 时，执行三段式护栏对账：
+      1. 当日盘中（<= force_hm）严守日内止盈 tp / 硬止损 sl；
+      2. 尾盘 force_hm 未触及止盈止损的幸存单不强平，结转至后续交易日；
+      3. 次日起止盈 target 全天有效；每日 overnight_sl_hm（默认 09:40）起启用隔夜宽止损
+         max(sl, overnight_sl)；跨满 max_hold_days 仍未平仓则于尾盘 force_hm 收盘价了结。
     """
     entry = float(entry if entry is not None else day["close"].iloc[i])
     buy = side == "BUY_T"
@@ -97,17 +114,53 @@ def outcome(day: pd.DataFrame, i: int, side: str, tp: float, sl: float, force_hm
         hit_s = low <= stop if buy else h >= stop
         mins = (day["datetime"].iloc[j] - t0).total_seconds() / 60
         if hit_s:                       # 同一分钟两边都碰到：保守算止损
-            return {"result": "止损", "gross": -sl, "net": -sl - cost, "minutes": mins}
+            return {"result": "止损", "gross": -sl, "net": -sl - cost, "minutes": mins,
+                    "overnight": False, "days_held": 0}
         if hit_t:
-            return {"result": "止盈", "gross": tp, "net": tp - cost, "minutes": mins}
+            return {"result": "止盈", "gross": tp, "net": tp - cost, "minutes": mins,
+                    "overnight": False, "days_held": 0}
+
+    span_days = (
+        [d for d in (future_days or [])[:int(max_hold_days)] if d is not None and not d.empty]
+        if int(day["hm"].iloc[i]) <= force_hm and int(max_hold_days) > 0
+        else []
+    )
+    if span_days:
+        eff_ov_sl = max(float(sl), float(overnight_sl if overnight_sl is not None else 0.020))
+        ov_stop = entry * (1 - eff_ov_sl) if buy else entry * (1 + eff_ov_sl)
+        cum_mins = float(max(0, len(day) - 1 - i))
+        for d_idx, nxt_day in enumerate(span_days, start=1):
+            for k in range(len(nxt_day)):
+                bar_hm = int(nxt_day["hm"].iloc[k])
+                if d_idx >= int(max_hold_days) and bar_hm > force_hm:
+                    break
+                h, low = float(nxt_day["high"].iloc[k]), float(nxt_day["low"].iloc[k])
+                hit_t = h >= target if buy else low <= target
+                hit_s = (bar_hm >= int(overnight_sl_hm)) and ((low <= ov_stop) if buy else (h >= ov_stop))
+                mins = cum_mins + k + 1
+                if hit_s:
+                    return {"result": "止损", "gross": -eff_ov_sl, "net": -eff_ov_sl - cost,
+                            "minutes": mins, "overnight": True, "days_held": d_idx}
+                if hit_t:
+                    return {"result": "止盈", "gross": tp, "net": tp - cost,
+                            "minutes": mins, "overnight": True, "days_held": d_idx}
+            cum_mins += float(len(nxt_day))
+        last_day = span_days[-1]
+        capped = last_day[last_day["hm"] <= force_hm] if len(span_days) >= int(max_hold_days) else last_day
+        px = float((capped if len(capped) else last_day)["close"].iloc[-1])
+        gross = (px / entry - 1) if buy else (1 - px / entry)
+        return {"result": "尾盘了结", "gross": gross, "net": gross - cost, "minutes": None,
+                "overnight": True, "days_held": len(span_days)}
+
     after = day.iloc[i:]
     last = after[after["hm"] <= force_hm]
     px = float(last["close"].iloc[-1]) if len(last) else entry
     gross = (px / entry - 1) if buy else (1 - px / entry)
-    return {"result": "尾盘了结", "gross": gross, "net": gross - cost, "minutes": None}
+    return {"result": "尾盘了结", "gross": gross, "net": gross - cost, "minutes": None,
+            "overnight": False, "days_held": 0}
 
 
-def replay_events(a: pd.DataFrame, th: dict, cfg: dict) -> list[dict]:
+def replay_events(a: pd.DataFrame, th: dict, cfg: dict, future_a: pd.DataFrame | None = None) -> list[dict]:
     """在已对齐的历史分钟表上重放三个算子；每天每个算子只取第一次触发。
 
     同时给出含滑点默认成本（`net`）与限价零滑点成本（`net_limit`），全部由 `costs.round_trip_pct()` 现算。
@@ -115,16 +168,34 @@ def replay_events(a: pd.DataFrame, th: dict, cfg: dict) -> list[dict]:
     ev = rules.evaluate(a, th, cfg)
     cost = costs.round_trip_pct(cfg)
     cost_limit = costs.round_trip_pct(cfg, slippage=0.0)
+    ov_enabled = bool(cfg.get("overnight_hold_enabled", True))
+    ov_sl = float(cfg.get("overnight_stop_loss", 0.020))
+    ov_sl_hm = hm(str(cfg.get("overnight_sl_start_at") or "09:40"))
+    max_hold_days = int(cfg.get("overnight_max_days", 2)) if ov_enabled else 0
+    day_frames: dict = {}
+    if ov_enabled and max_hold_days > 0:
+        if future_a is not None and not future_a.empty:
+            for fd, fdf in future_a.groupby("day", sort=True):
+                day_frames[fd] = fdf.reset_index(drop=True)
+        for fd, fdf in a.groupby("day", sort=True):
+            day_frames.setdefault(fd, fdf.reset_index(drop=True))
+    sorted_all_days = sorted(day_frames)
     out = []
     for day, d in ev.groupby("day", sort=True):
         d = d.reset_index(drop=True)
+        later = ([day_frames[fd] for fd in sorted_all_days if fd > day][:max_hold_days]
+                 if ov_enabled and max_hold_days > 0 else None)
         for op, side in rules.OPS.items():
             idx = d.index[d[f"op_{op}"]]
             if len(idx) == 0:
                 continue
             i = int(idx[0])
-            r = outcome(d, i, side, th["target_profit_rate"], th["hard_stop_loss"],
-                        hm(cfg["force_close_at"]), cost)
+            r = outcome(
+                d, i, side, th["target_profit_rate"], th["hard_stop_loss"],
+                hm(cfg["force_close_at"]), cost,
+                future_days=later, overnight_sl=ov_sl, overnight_sl_hm=ov_sl_hm,
+                max_hold_days=max_hold_days,
+            )
             out.append({"op": op, "side": side, "date": str(day), "time": f"{int(d['hm'][i]):04d}",
                         "dev": float(d["dev"][i]), "spread": float(d["l_chg"][i] - d["chg"][i]),
                         "cost": cost, "cost_limit": cost_limit,
@@ -292,7 +363,7 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
                     continue
                 day_th, _, _ = _effective_thresholds(s, prior, p, cfg, q)
                 eval_days.append(d)
-                events.extend(replay_events(a[a["day"] == d], day_th, cfg))
+                events.extend(replay_events(a[a["day"] == d], day_th, cfg, future_a=a[a["day"] > d]))
         if not out_of_sample:
             print(f"{p['stock_name']}：只有 {len(all_days)} 个完整交易日，"
                   f"不够 {calib_n}+{stats_n} 天，采用逐日滚动样本外回放（仍标注 out_of_sample=False）", flush=True)

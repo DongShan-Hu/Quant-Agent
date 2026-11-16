@@ -473,7 +473,7 @@ def test_connection(base_url: str, api_key_env: str, model: str, timeout: float 
         resp = cli.chat.completions.create(
             model=m,
             temperature=0.0,
-            max_tokens=48,
+            max_tokens=256,
             response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": "只输出紧凑 JSON 对象：{\"ok\":true}"},
@@ -513,9 +513,9 @@ def public_ai_state(cfg: dict) -> dict:
         "live_ai_model": str(cfg.get("live_ai_model") or cfg.get("model") or ""),
         "live_shadow_enabled": bool(cfg.get("live_shadow_enabled", True)),
         "live_ai_prompt_mode": str(cfg.get("live_ai_prompt_mode") or "full").lower(),
-        "live_ai_max_tokens": int(cfg.get("live_ai_max_tokens", 1800)),
-        "live_ai_timeout_sec": float(cfg.get("live_ai_timeout_sec", 20)),
-        "ai_max_tokens": int(cfg.get("ai_max_tokens", 1200)),
+        "live_ai_max_tokens": int(cfg.get("live_ai_max_tokens", 6000)),
+        "live_ai_timeout_sec": float(cfg.get("live_ai_timeout_sec", 30)),
+        "ai_max_tokens": int(cfg.get("ai_max_tokens", 3200)),
         "ai_timeout_sec": float(cfg.get("ai_timeout_sec", 30)),
         "ai_fallback_enabled": bool(cfg.get("ai_fallback_enabled", False)),
         "ai_fallback_base_url": fb_base,
@@ -575,6 +575,7 @@ def apply_failover_plan(cfg: dict, reason: str, channel: str = "live",
             cfg["live_ai_model"] = to_model
     else:
         cfg["live_ai_model"] = to_model
+        # 仅当正式与影子共用同一模型（或切换整条上游端点）时同步切正式模型；独立配置的正式模型不被影子切备拖垮。
         if cur_model == cur_live or to_base != cur_base:
             cfg["model"] = to_model
     cfg["ai_failover_last"] = info
