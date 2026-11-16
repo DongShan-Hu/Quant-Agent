@@ -33,7 +33,7 @@ def _tencent_symbol(symbol: str) -> str:
     return f"{market}{code}"
 
 
-def _http_get(url: str, encoding: str = "gbk", timeout: int = 8) -> str:
+def _http_get(url: str, encoding: str = "gbk", timeout: int = 5) -> str:
     req = urllib.request.Request(url, headers=_UA)
     return urllib.request.urlopen(req, timeout=timeout).read().decode(encoding, errors="ignore")
 
