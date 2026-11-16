@@ -54,6 +54,7 @@
       testRes: null,
     },
     sseConnected: false,
+    lastStreamAt: 0,
     lastPrices: {},
     actionNotice: null,
     domSigs: {},
@@ -803,7 +804,8 @@
         stock?.quote?.["最新价"], stock?.quote?.["涨跌幅"], stock?.quote?.["昨收"],
         th.vwap_bias_buy, th.vwap_bias_sell,
         (stock?.signals || []).length, stock?.pending?.id, stock?.position?.id,
-        stock?.position?.target, stock?.position?.stop,
+        stock?.position?.target, stock?.position?.stop, stock?.position?.overnight_notified,
+        (stock?.overnight_positions || []).map((x) => `${x.id}:${x.target}:${x.overnight_stop}`).join(","),
       ]);
       if (!codeChanged && !modeChanged && !becameNonEmpty && !slotsChanged && this.lastChartSig === chartSig) {
         return;
@@ -958,14 +960,22 @@
       const last = this._latestBar();
       const prevClose = finite(q["昨收"]) && q["昨收"] > 0 ? q["昨收"] : (last ? last.p : null);
 
-      // 静态参考线（昨收/零轴与已挂单/持仓触发价；VWAP 上下轨已升级为动态跟踪均线曲线）
+      const ov = (!stock.pending && !stock.position && Array.isArray(stock.overnight_positions) && stock.overnight_positions.length)
+        ? stock.overnight_positions[0]
+        : null;
+      const ovStop = ov ? (ov.overnight_stop ?? ov.stop) : null;
+
+      // 静态参考线（昨收/零轴与已挂单/持仓/隔夜单触发价；VWAP 上下轨已升级为动态跟踪均线曲线）
       if (isPct) {
         addLine(0, "rgba(148, 163, 184, 0.28)", 1);
         if (prevClose) {
-          const active = stock.pending || stock.position;
+          const active = stock.pending || stock.position || ov;
           if (active) {
+            const activeStop = ov ? ovStop : active.stop;
             addLine(((active.target / prevClose) - 1) * 100, "#F43F5E", 2, "", true);
-            addLine(((active.stop / prevClose) - 1) * 100, "#10B981", 2, "", true);
+            if (finite(activeStop)) {
+              addLine(((activeStop / prevClose) - 1) * 100, "#10B981", 2, "", true);
+            }
           }
         }
       } else {
@@ -979,6 +989,10 @@
           addLine(ep, "#F59E0B", 0, "", true);
           addLine(stock.position.target, "#F43F5E", 2, "", true);
           addLine(stock.position.stop, "#10B981", 2, "", true);
+        } else if (ov) {
+          addLine(ov.fill, "#F59E0B", 0, "", true);
+          addLine(ov.target, "#F43F5E", 2, "", true);
+          addLine(ovStop, "#10B981", 2, "", true);
         }
       }
     }
@@ -1322,7 +1336,7 @@
       `<span class="meta-chip">更新 ${esc(data.date || "--")} ${esc(data.updated || "")}</span>`,
       `<span class="meta-chip">规则AI ${h.calls ?? 0}/${h.max_calls ?? 20}</span>`,
       shadowChip,
-      `<span class="meta-chip">黄金时段 ${esc(wins)} · 强平 ${esc(rules.force_close_at || "--")}</span>`,
+      `<span class="meta-chip">黄金时段 ${esc(wins)} · ${rules.overnight_hold_enabled !== false ? `${esc(rules.force_close_at || "14:52")} 幸存跨日护栏` : `强平 ${esc(rules.force_close_at || "--")}`}</span>`,
     ].join("");
     setHtmlIfChanged("sys-meta", $("sys-meta"), metaHtml, metaHtml);
 
@@ -1382,7 +1396,13 @@
     const overnight = (stock.overnight_positions || []).length;
     if (overnight > 0) {
       hasWarn = true;
-      msgs.push(`发现 ${overnight} 笔跨日未平做 T 单（${stock.name}），请优先在右侧「正式规则 AI & 执行」核对了结。`);
+      const ovEnabled = app.data?.rules?.overnight_hold_enabled !== false;
+      const ovSlAt = app.data?.rules?.overnight_sl_start_at || "09:40";
+      msgs.push(
+        ovEnabled
+          ? `跨日接回盯盘中：${stock.name} 有 ${overnight} 笔隔夜单（止盈全天有效，${ovSlAt} 后启用宽止损护栏）。`
+          : `发现 ${overnight} 笔跨日未平做 T 单（${stock.name}），请优先在右侧「正式规则 AI & 执行」核对了结。`
+      );
     }
 
     if (stock.calibrating) {
@@ -1665,6 +1685,13 @@
       setHtmlIfChanged("anchors", el, `${stock.code}|empty`, emptyAnc);
       return;
     }
+    const corrBadge = (a) => {
+      if (!finite(a.corr)) return "";
+      const pct = `${Math.round(a.corr * 100)}%`;
+      if (a.corr >= 0.5) return ` <span style="color:var(--accent);font-size:10px;">联动${pct}·强</span>`;
+      if (a.corr >= 0.25) return ` <span style="color:var(--text-soft);font-size:10px;">联动${pct}·中</span>`;
+      return ` <span style="color:var(--amber);font-size:10px;">联动${pct}·脱钩</span>`;
+    };
     const html = `
       <table class="anchors-table">
         <thead>
@@ -1683,7 +1710,7 @@
             <tr>
               <td>
                 <div class="anchor-name-cell">
-                  <span class="anchor-role">${esc(a.role)} <span class="anchor-code">${esc(a.code)}</span></span>
+                  <span class="anchor-role">${esc(a.role)} <span class="anchor-code">${esc(a.code)}</span>${corrBadge(a)}</span>
                   <span class="anchor-title">${esc(a.name)}</span>
                 </div>
               </td>
@@ -2025,16 +2052,29 @@
     askBtn.disabled = Boolean(stock.ai_busy || stock.calibrating);
     askBtn.textContent = stock.ai_busy ? "分析中…" : "即时分析";
 
+    const formatPosPnl = (item, px) => {
+      const entry = item?.entry_price ?? item?.fill;
+      const pct = finite(px) && entry
+        ? (item.side === "BUY_T" ? (px / entry - 1) * 100 : (1 - px / entry) * 100)
+        : null;
+      const sh = finite(item?.shares) && item.shares > 0
+        ? item.shares
+        : (finite(stock.default_shares) && stock.default_shares > 0 ? stock.default_shares : null);
+      const yuan = (pct != null && sh && entry) ? (pct / 100) * entry * sh : null;
+      const yuanTxt = yuan != null ? ` / ${yuan >= 0 ? "+" : "-"}¥${Math.abs(yuan).toFixed(1)}` : "";
+      return { pct, text: `当前 ¥${fpx(px)} (${fpct(pct)}${yuanTxt})` };
+    };
+
     // 若用户正在输入挂单/平仓价格或股数，先刷新浮盈文本而不打断输入焦点
     const activeEl = document.activeElement;
     if (activeEl && $("exec-body").contains(activeEl) && activeEl.tagName === "INPUT") {
       const livePnl = $("live-pos-pnl");
-      const entryPx = stock.position?.entry_price ?? stock.position?.fill;
-      if (livePnl && stock.position && finite(stock.quote?.["最新价"]) && entryPx) {
-        const px = stock.quote["最新价"];
-        const pct = stock.position.side === "BUY_T" ? (px / entryPx - 1) * 100 : (1 - px / entryPx) * 100;
-        livePnl.className = `mono ${cls(pct)}`;
-        livePnl.textContent = `当前 ¥${fpx(px)} (${fpct(pct)})`;
+      if (livePnl && stock.position && finite(stock.quote?.["最新价"])) {
+        const res = formatPosPnl(stock.position, stock.quote["最新价"]);
+        if (res.pct != null) {
+          livePnl.className = `mono ${cls(res.pct)}`;
+          livePnl.textContent = res.text;
+        }
       }
       return;
     }
@@ -2042,6 +2082,7 @@
     const badge = stateBadgeMeta(stock);
     const rules = app.data?.rules || {};
     const qpx = finite(stock.quote?.["最新价"]) ? stock.quote["最新价"] : "";
+    const defSh = stock.default_shares || stock.t_volume_limit || stock.base_volume || "";
 
     let actionCard = "";
     if (stock.pending) {
@@ -2049,7 +2090,7 @@
       const pxKey = `confirm_px_${stock.code}_${p.id}`;
       const shKey = `confirm_sh_${stock.code}_${p.id}`;
       const pxVal = app.drafts[pxKey] ?? (qpx || p.price);
-      const shVal = app.drafts[shKey] ?? "";
+      const shVal = app.drafts[shKey] ?? (p.shares || defSh);
       actionCard = `
         <div class="action-box">
           <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -2069,18 +2110,18 @@
       const pos = stock.position;
       const entryPx = pos.entry_price ?? pos.fill;
       const px = stock.quote?.["最新价"];
-      const pnlPct = finite(px) && entryPx
-        ? (pos.side === "BUY_T" ? (px / entryPx - 1) * 100 : (1 - px / entryPx) * 100)
-        : null;
+      const posPnl = formatPosPnl(pos, px);
+      const posShTxt = pos.shares ? `${pos.shares}股 · ` : "";
       const clKey = `close_px_${stock.code}_${pos.id}`;
       const clVal = app.drafts[clKey] ?? qpx;
       actionCard = `
         <div class="action-box pos">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <b>持仓盯盘 · ${esc(pos.op || pos.side || "--")}</b>
-            <span id="live-pos-pnl" class="mono ${cls(pnlPct)}">当前 ¥${fpx(px)} (${fpct(pnlPct)})</span>
+            <span id="live-pos-pnl" class="mono ${cls(posPnl.pct)}">${posPnl.text}</span>
           </div>
-          <div class="hud-sub">成本 ¥${fpx(entryPx)} · 止盈 ¥${fpx(pos.target)} · 止损 ¥${fpx(pos.stop)}</div>
+          <div class="hud-sub">${esc(posShTxt)}成本 ¥${fpx(entryPx)} · 止盈 ¥${fpx(pos.target)} · 止损 ¥${fpx(pos.stop)}</div>
+          ${pos.overnight_notified ? `<div class="hud-sub" style="color:var(--cyan);">🌙 已转尾盘留仓跨日（次日宽止损 ¥${fpx(pos.overnight_stop)}）</div>` : ""}
           <div class="form-inline">
             <input class="hud-input narrow" id="close-px" data-draft="${esc(clKey)}" type="number" step="0.01" value="${esc(clVal)}" placeholder="平仓价">
             <button type="button" class="hud-btn-mini hud-btn-sell" id="btn-close-pos" data-id="${pos.id}">已手动平仓</button>
@@ -2092,13 +2133,21 @@
     const overnightHtml = (stock.overnight_positions || []).map((ov) => {
       const ovKey = `ov_px_${stock.code}_${ov.id}`;
       const ovVal = app.drafts[ovKey] ?? qpx;
+      const px = stock.quote?.["最新价"];
+      const ovPnl = formatPosPnl(ov, px);
+      const ovShTxt = ov.shares ? `${ov.shares}股 · ` : "";
+      const slStartAt = ov.sl_start_at || rules.overnight_sl_start_at || "09:40";
+      const ovStopPx = ov.overnight_stop ?? ov.stop;
+      const daysTxt = `第${ov.days_held ?? 1}/${ov.max_days ?? rules.overnight_max_days ?? 2}日`;
       return `
         <div class="action-box overnight">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <b>跨日未平提醒 · ${esc(ov.op || ov.side || "--")} (${esc(ov.date || "--")})</b>
-            <span class="mono">${ov.shares ? `${ov.shares}股` : "未填股数"}</span>
+            <b>${rules.overnight_hold_enabled !== false ? "跨日接回盯盘" : "跨日未平提醒"} · ${esc(ov.op || ov.side || "--")} (${esc(ov.date || "--")} · ${esc(daysTxt)})</b>
+            ${finite(ovPnl.pct)
+              ? `<span class="mono ${cls(ovPnl.pct)}">${ovPnl.text}</span>`
+              : `<span class="mono">${ov.shares ? `${ov.shares}股` : "未填股数"}</span>`}
           </div>
-          <div class="hud-sub">成本 ¥${fpx(ov.fill)} · 止盈 ¥${fpx(ov.target)} · 止损 ¥${fpx(ov.stop)}（请人工核对了结）</div>
+          <div class="hud-sub">${esc(ovShTxt)}成本 ¥${fpx(ov.fill)} · 止盈 ¥${fpx(ov.target)} (全天) · 宽止损 ¥${fpx(ovStopPx)} (${esc(slStartAt)}后生效 / 原止损 ¥${fpx(ov.stop)})</div>
           <div class="form-inline">
             <input class="hud-input narrow" id="ov-close-px-${ov.id}" data-draft="${esc(ovKey)}" type="number" step="0.01" value="${esc(ovVal)}" placeholder="平仓价">
             <button type="button" class="hud-btn-mini hud-btn-sell" data-close-overnight="${ov.id}">了结此跨日单</button>
@@ -2111,14 +2160,41 @@
     const sched = app.data?.ai_schedule || {};
     const vScore = v ? (v.confidence ?? v.score) : null;
     const vMsg = v ? ([v.reason, v.note].filter((x) => typeof x === "string" && x.trim()).join(" ｜ ") || "--") : "--";
+    let forceHtml = "";
+    if (!stock.pending && stock.state === "IDLE" && v && v.can_force_confirm && v.id) {
+      const fPxKey = `confirm_px_${stock.code}_${v.id}`;
+      const fShKey = `confirm_sh_${stock.code}_${v.id}`;
+      const fPxVal = app.drafts[fPxKey] ?? (qpx || v.price || "");
+      const fShVal = app.drafts[fShKey] ?? (v.shares || defSh);
+      const isSoftReject = v.ai_state === "REJECTED";
+      const boxTitle = isSoftReject
+        ? `规则+AI达标 · 漂移/时效复核 (${esc(v.op || "--")} · ${v.side === "BUY_T" ? "正T买入" : "倒T卖出"})`
+        : `规则已命中 · AI低分预警 (${esc(v.op || "--")} · ${v.side === "BUY_T" ? "正T买入" : "倒T卖出"})`;
+      const btnText = isSoftReject ? "仍按规则确认 · 我已成交" : "忽略AI · 我已成交";
+      forceHtml = `
+        <div class="action-box" style="margin-top:8px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.08);">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <b>${boxTitle}</b>
+            <span class="mono">触发 ¥${fpx(v.price)}</span>
+          </div>
+          <div class="hud-sub">默认目标 ¥${fpx(v.target)} · 默认止损 ¥${fpx(v.stop)} · 截止 ${esc(v.expires || "--")}</div>
+          <div class="form-inline">
+            <input class="hud-input narrow" id="confirm-px" data-draft="${esc(fPxKey)}" type="number" step="0.01" value="${esc(fPxVal)}" placeholder="成交价">
+            <input class="hud-input narrow" id="confirm-sh" data-draft="${esc(fShKey)}" type="number" step="100" value="${esc(fShVal)}" placeholder="股数(可选)">
+            <button type="button" class="hud-btn-mini hud-btn-buy" id="btn-confirm" data-id="${v.id}">${btnText}</button>
+          </div>
+        </div>
+      `;
+    }
     const verdictHtml = v
       ? `
         <div class="verdict-box">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
             <span><b>${esc(v.op || "人工复核")}</b> · <span class="mono">${esc(v.action || "--")}</span></span>
-            <span class="mono" style="color:${(vScore || 0) >= (rules.ai_min_score || 75) ? "var(--accent)" : "var(--amber)"}">${vScore ?? "--"} 分 ${v.ai_ms ? `(${v.ai_ms}ms)` : ""}</span>
+            <span class="mono" style="color:${(vScore || 0) >= (rules.ai_min_score || 60) ? "var(--accent)" : "var(--amber)"}">${vScore ?? "--"} 分 ${v.ai_ms ? `(${v.ai_ms}ms)` : ""}</span>
           </div>
           <div class="hud-sub" style="color:var(--text-main)">${esc(vMsg)}</div>
+          ${forceHtml}
         </div>
       `
       : `
@@ -4624,39 +4700,125 @@
     });
   }
 
+  let refreshInFlight = null;
+
   async function refreshOnce() {
-    const res = await fetch("/api/state");
-    if (!res.ok) return;
-    app.data = await res.json();
-    renderAll();
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+      try {
+        const res = await fetch("/api/state", {
+          cache: "no-store",
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (!res.ok) return false;
+        const next = await res.json();
+        if (!next || !Array.isArray(next.stocks)) return false;
+        app.data = next;
+        app.sseConnected = true;
+        $("sse-dot")?.classList.remove("offline");
+        renderAll();
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        if (timer) clearTimeout(timer);
+        refreshInFlight = null;
+      }
+    })();
+    return refreshInFlight;
   }
 
   function connectStream() {
-    try {
-      const es = new EventSource("/api/stream");
-      es.onopen = () => {
-        app.sseConnected = true;
-        $("sse-dot")?.classList.remove("offline");
-      };
-      es.onmessage = (ev) => {
-        app.sseConnected = true;
+    let es = null;
+    let pollTimer = null;
+
+    const markStreamAlive = () => {
+      app.sseConnected = true;
+      app.lastStreamAt = Date.now();
+      $("sse-dot")?.classList.remove("offline");
+    };
+
+    const openStream = () => {
+      if (es) {
         try {
-          app.data = JSON.parse(ev.data);
-          renderAll();
+          es.close();
         } catch (_) {}
-      };
-      es.onerror = () => {
-        app.sseConnected = false;
-        $("sse-dot")?.classList.add("offline");
-      };
-    } catch (_) {
-      setInterval(() => refreshOnce().catch(() => {}), 3000);
+        es = null;
+      }
+      try {
+        es = new EventSource("/api/stream?mode=notify&skip_initial=1");
+        es.onopen = () => {
+          markStreamAlive();
+        };
+        es.onmessage = (ev) => {
+          markStreamAlive();
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg && msg.type === "ready") {
+              if (!app.data) refreshOnce().catch(() => {});
+              return;
+            }
+            if (msg && msg.type === "tick") {
+              refreshOnce().catch(() => {});
+              return;
+            }
+            if (msg && Array.isArray(msg.stocks)) {
+              app.data = msg;
+              renderAll();
+            }
+          } catch (_) {}
+        };
+        es.onerror = () => {
+          app.sseConnected = false;
+          $("sse-dot")?.classList.add("offline");
+        };
+      } catch (_) {
+        es = null;
+      }
+    };
+
+    openStream();
+
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      const idleMs = app.lastStreamAt ? (Date.now() - app.lastStreamAt) : Infinity;
+      const deadEs = !es || es.readyState === 2 || idleMs > 28000;
+      if (!app.data || !app.sseConnected || idleMs > 12000) {
+        refreshOnce().catch(() => {});
+      }
+      if (deadEs && typeof EventSource === "function") {
+        openStream();
+      }
+    }, 4000);
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      refreshOnce().catch(() => {});
+      const idleMs = app.lastStreamAt ? (Date.now() - app.lastStreamAt) : Infinity;
+      if (!es || es.readyState === 2 || idleMs > 12000) {
+        openStream();
+      }
+    });
+
+    window.addEventListener("online", () => {
+      refreshOnce().catch(() => {});
+      openStream();
+    });
+  }
+
+  async function bootLoad() {
+    let ok = await refreshOnce();
+    if (!ok) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      ok = await refreshOnce();
     }
+    connectStream();
   }
 
   window.addEventListener("DOMContentLoaded", () => {
     bindEvents();
-    refreshOnce().catch(() => {});
-    connectStream();
+    bootLoad();
   });
 })();
