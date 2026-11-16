@@ -26,13 +26,13 @@
 - 替代关系：无
 
 ### D-003｜现阶段做 T 暂不强制校验底仓股数，允许 `base_volume = 0` 运行
-- 状态：有效
+- 状态：已被 D-017 部分替代（线上 4 只标的已按 2 万元整手配置默认底仓/单笔做 T 股数，引擎底层仍兼容 `base_volume = 0` 新标的）
 - 日期：2026-11-14
 - 适用范围：`quant_orchestrator/watch/engine.py`（`confirm` 与实盘风控）
 - 决定：允许配置文件中 `base_volume = 0`、`t_volume_limit = 0` 正常运行，未配置真实底仓时不拦截正/倒 T 信号或确认动作；待后续用户配置好底仓后再启用可用股数与 A 股 T+1 卖股校验。
 - 原因：用户目前以观察信号与打磨系统为主，尚未绑定真实持仓底仓数量。已否决方案：立即阻断 `base_volume = 0` 标的做倒 T 确认。
 - 用户原话：`"还是因为做T可以先不考虑底仓，后续再配"`
-- 替代关系：无
+- 替代关系：线上 4 只标的股数配置已被 `D-017` 替代；未设底仓（`base_volume = 0`）的宽松兼容逻辑仍保留
 
 ### D-004｜驾驶舱改造范围不包含独立模拟盘 `paper/intraday.py`
 - 状态：有效
@@ -158,6 +158,48 @@
 - 原因：用户明确聚焦实盘做T工作台单一主线，停用其他驾驶舱入口。
 - 用户原话：`"那个驾驶舱得停掉他，不能再跑了 / 你就当是一个项目冷藏项目搁那放着就行，不要启动了 / 目前只跑实盘做T工作台"`
 - 替代关系：强化并扩展 `D-004` 的隔离边界
+
+---
+
+### D-015｜做 T 出场升级为「三段式跨日护栏纪律」（日内严守止损 + 尾盘幸存单不强平 + 隔夜防毛刺宽护栏）
+- 状态：有效
+- 日期：2026-11-16
+- 适用范围：`quant_orchestrator/watch/{settings.py,history.py,brain.py,engine.py,static/index.html,static/app.js}`、`data/ai_watch.json`、`tests/test_ai_watch.py`
+- 决定：将做 T 出场纪律从“一律 `14:52` 尾盘强平”升级为三段式跨日护栏（配置项 `overnight_hold_enabled: true`、`overnight_stop_loss: 0.020`、`overnight_sl_start_at: "09:40"`、`overnight_max_days: 2`）：
+  1. **Day 0 日内（`09:30–14:52`）**：严守日内硬止损（低波 `-1.0%` / 标准 `-1.5%`）与止盈（`+0.7%` / `+1.1%`），日内已触发止损的单绝不留过夜；
+  2. **Day 0 尾盘（`14:52`）**：未触止损的幸存持仓不强平，保持 `IN_POSITION` 跨日结转（`weak_reversion` 标的如 `002594` 仍附弱均值回归警示；将 `overnight_hold_enabled` 设为 `false` 时保留旧强平行为）；
+  3. **Day 1+ 隔夜护栏**：`09:30` 起全天盯盘止盈 `target`；`09:40` 前屏蔽开盘毛刺止损，`09:40` 起执行放宽止损 `max(orig_sl, 0.020)`（`-2.0%`）；最多顺延持有 `overnight_max_days = 2` 个交易日，超期未平于 `14:52` 尾盘了结；`overnight_positions` 非空期间拦截同标的重复新开仓信号。
+- 原因：纯跨日持仓可避免优质单在 `14:52` 割在低点，但若不设边界会放大弱势股隔夜尾部风险；三段式护栏兼顾幸存单修复与风险封顶。
+- 用户原话：`"二、最佳解决方案：「日内严守止损 + 尾盘幸存单不强平 + 隔夜防毛刺宽护栏」 / 那按这个改一下"`
+- 替代关系：替代原固定 `14:52` 一刀切强平默认规则（保留 `overnight_hold_enabled` 开关兼容回退）
+
+---
+
+### D-016｜修正裁判正/倒T上下文、A+B 双轨放行与强确认、对标相关度实时脱钩
+- 状态：有效
+- 日期：2026-11-16
+- 适用范围：`quant_orchestrator/watch/{settings.py,rules.py,brain.py,live_brain.py,notify.py,engine.py,static/index.html,static/app.js}`、`data/ai_watch.json`、`tests/test_ai_watch.py`
+- 决定：针对 2026-11-13 实盘触发零自动放行与锚定标的偶发失真，落实三项协同改造：
+  1. **裁判提示词与上下文纠偏（`brain.py`）**：严格区分 `BUY_T`（急跌企稳/补涨）与 `SELL_T`（脉冲衰竭高抛），禁止以“龙头仍红/底仓滞涨补涨”为由否决倒 T；`【历史回测】` 补入零滑点限价净收益 `avg_net_limit` 与 `D-015` 三段式跨日护栏说明，消除短样本误扣分；
+  2. **A+B 双轨放行与人工强确认**：`ai_min_score` 由 `75` 调低至 `60`（`>= 60` 自动入 `PENDING` 并推送）；新增 `notify_on_rule_pass: true`，硬规则触发且基础硬风控（状态 `IDLE`、报价新鲜未漂移、非涨跌停、覆盖成本）均通过但 AI `< 60` 或 `PASS` 时，保持 `IDLE` 与 DB `PASS` 不阻塞后续触发，发送 `⚠️` 规则预警并在前端 `.verdict-box` 提供「忽略AI · 我已成交」表单（`can_force_confirm` + `Engine.confirm()` 直接建仓）；
+  3. **对标联动度实时计算与低相关自动脱钩**：`rules.align()` 滚动计算近 60 分钟组合相关系数 `l_corr`/`e_corr`；低相关（`e_corr < 0.20`、`l_corr < 0.25` 且大盘无急跌）时在 `OP1` 豁免对应锚点，在 `OP3` 仅当双锚点低相关且自身显著超买（`dev >= +1.5%` 且 `RSI >= 75`）时放行 `indep_exhaust`（`evaluate()` 与 `checks()` 严格一致）；同时将实时联动度标签透传至 `brain`、`live_brain`、`/api/state` 与前端 `renderAnchors()`。
+- 原因：解决周五 `600111` 倒 T 被误杀、“AI 打 58~68 分卡死”以及“错误/脱钩对标拖累信号”的实盘痛点。
+- 用户原话：`"好的， / 能不能既要方案a也要b / 要是龙头选的不对，还有对标的不对，这个问题感觉也很严重"`
+- 替代关系：调整原 `ai_min_score: 75` 单轨一票否决（见 `D-001` 前期初始设定）
+
+---
+
+### D-017｜配置 4 只标的 2 万元整手默认股数（1300/600/300/1500 股）并打通全链路统计与确认预填
+- 状态：有效
+- 日期：2026-11-16
+- 适用范围：`data/ai_watch.json`、`quant_orchestrator/watch/{settings.py,engine.py,notify.py,journal.py,static/index.html,static/app.js}`、`tests/test_ai_watch.py`
+- 决定：
+  1. 在 `data/ai_watch.json` 为 4 只标的配齐约 ¥20,000 整手 `base_volume` / `t_volume_limit`：`002555` 三七互娱 `1300` 股、`600111` 北方稀土 `600` 股、`002594` 比亚迪 `300` 股、`002724` 海洋王 `1500` 股（`settings.DEFAULT` 对应写入 `t_volume_limit` 且保留 `base_volume = 0` 兼容单测及新增票）；
+  2. `engine.py` 新增 `_default_shares()` 在 `on_verdict()`、`new_day()`、`confirm()`、`payload()` 统一继承并落盘默认股数，不传 `shares` 确认时自动继承 `t_volume_limit` 并校验超限与整百股；`payload()` 为每个标的暴露 `base_volume`/`t_volume_limit`/`default_shares` 及完整 `signals` 成交/盈亏字段；
+  3. `notify.py` 信号与预警卡显示建议做 T 股数与名义金额；`journal.report()` 新增实盘累计净盈亏元数及 `60~75` 置信度分档；前端 `app.js`（`?v=29`）确认框 `#confirm-sh` 自动预填默认股数，并在持仓与跨日盯盘卡片实时展示股数与浮动盈亏元数。
+- 原因：实现盘中“点确认免手敲股数 + 超底仓防呆校验 + 胜率与盈亏金额准确统计”。
+- 用户原话：`"你觉着可以吗？我觉着需要每只票约 20,000 元整手默认股数（1300 / 600 / 300 / 1500 股） 配好，方便我后期做统计和胜率面板"`
+- 替代关系：部分替代 `D-003`（线上 4 只票从 `0` 股切换为实配整手股数；代码层仍兼容 `base_volume = 0`）
 
 ---
 

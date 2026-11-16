@@ -1,7 +1,15 @@
-# ===== Secrets (NEVER commit) =====
+# ===== Secrets & Local Machine Runtimes (NEVER commit) =====
 .env
 .env.*
 !.env.example
+cloudflared/
+python/
+site-packages/
+logs/
+deploy/certs/
+deploy/ipv6-direct.enabled
+deploy/preferred-ipv6.txt
+docs/*_副本.*
 
 # ===== Python =====
 __pycache__/
@@ -41,6 +49,10 @@ data/paper_trading_before_*.db
 data/paper_trading_pre_*.db
 data/paper_trading_rule_backup.db
 data/*_backup*.db
+data/*.db
+data/*.parquet
+data/*.pickle
+data/*.pkl
 data/*.csv
 data/*.json
 data/*.log
@@ -50,6 +62,7 @@ data/*.db-wal
 data/*.db-shm
 data/*.bak*
 data/*.before_import*
+data/ai_watch*
 *.qowatch
 mlruns/
 _diag_backfill.py
