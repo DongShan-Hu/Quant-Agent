@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.yiyeying.quant-ipv6-proxy-8443</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/tutu/App/Quant-Agent/python/bin/python3.12</string>
+    <string>/Users/tutu/App/Quant-Agent/deploy/ipv6_proxy.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/tutu/App/Quant-Agent</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONPATH</key>
+    <string>/Users/tutu/App/Quant-Agent:/Users/tutu/App/Quant-Agent/site-packages</string>
+    <key>PYTHONUTF8</key>
+    <string>1</string>
+    <key>QUANT_IPV6_PROXY_PORT</key>
+    <string>8443</string>
+  </dict>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/tutu/App/Quant-Agent/logs/ipv6-proxy-8443.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/tutu/App/Quant-Agent/logs/ipv6-proxy-8443.err.log</string>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+</dict>
+</plist>
