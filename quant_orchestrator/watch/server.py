@@ -242,10 +242,33 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    def _parse_shares(body: dict) -> tuple[int | None, str | None]:
+        """兼容手数 lots（1手=100股）与旧字段 shares。"""
+        raw_lots = body.get("lots")
+        if raw_lots not in (None, ""):
+            try:
+                f = float(raw_lots)
+            except (TypeError, ValueError):
+                return None, "手数必须是正整数"
+            if f <= 0 or abs(f - round(f)) > 1e-6:
+                return None, "手数必须是正整数"
+            return int(round(f)) * 100, None
+        raw_sh = body.get("shares")
+        if raw_sh not in (None, ""):
+            try:
+                return int(raw_sh), None
+            except (TypeError, ValueError):
+                return None, "股数必须是 100 的正整数倍"
+        return None, None
+
     @app.post("/api/confirm")
     def confirm(body: dict = Body(...)):
+        shares, err = _parse_shares(body)
+        if err:
+            return JSONResponse({"result": err, "error": err}, status_code=400)
         return {"result": engine.confirm(int(body["id"]), body.get("price") or None,
-                                         int(body["shares"]) if body.get("shares") else None)}
+                                         shares,
+                                         hang_price=float(body["hang_price"]) if body.get("hang_price") else None)}
 
     @app.post("/api/dismiss")
     def dismiss(body: dict = Body(...)):
@@ -254,6 +277,123 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
     @app.post("/api/close")
     def close(body: dict = Body(...)):
         return {"result": engine.close_manual(int(body["id"]), body.get("price") or None)}
+
+    @app.post("/api/signal/follow")
+    def follow_signal(body: dict = Body(...)):
+        shares, err = _parse_shares(body)
+        if err or not shares:
+            return JSONResponse({"result": err or "请填写有效的成交手数", "error": err or "请填写有效的成交手数"}, status_code=400)
+        try:
+            sid = int(body["id"])
+            price = float(body["price"])
+            hp = float(body["hang_price"]) if body.get("hang_price") else None
+            sp = float(body["stop_price"]) if body.get("stop_price") else None
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请填写完整的指令编号、实际成交价与手数"}, status_code=400)
+        res = engine.follow_signal(sid, price, shares, hang_price=hp, stop_price=sp)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok", "id": sid}
+
+    @app.post("/api/signal/stop_ref")
+    def stop_ref_track(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id"}, status_code=400)
+        res = engine.stop_ref_track(sid)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok"}
+
+    @app.post("/api/signal/close_price")
+    def update_signal_close_price(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+            px = float(body["price"])
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id 与平仓价 price"}, status_code=400)
+        res = engine.update_close_price(sid, px)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok"}
+
+    @app.post("/api/position/open")
+    def open_manual_position(body: dict = Body(...)):
+        shares, err = _parse_shares(body)
+        if err or not shares:
+            return JSONResponse({"result": err or "请填写有效的成交手数（1手=100股）", "error": err or "请填写有效的成交手数（1手=100股）"}, status_code=400)
+        try:
+            code = str(body["code"]).strip()
+            side = str(body["side"]).strip().upper()
+            price = float(body["price"])
+            hp = float(body["hang_price"]) if body.get("hang_price") else None
+            sp = float(body["stop_price"]) if body.get("stop_price") else None
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请填写完整的标的、方向、成交价与手数"}, status_code=400)
+        res, sid = engine.open_manual(code, side, price, shares, hang_price=hp, stop_price=sp)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok", "id": sid}
+
+    @app.post("/api/position/resume")
+    def resume_position(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+            ns = float(body["new_stop"]) if body.get("new_stop") else None
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id"}, status_code=400)
+        res = engine.resume_position(sid, new_stop=ns)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok"}
+
+    @app.post("/api/position/reopen")
+    def reopen_position(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id"}, status_code=400)
+        res = engine.reopen_position(sid)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok"}
+
+    @app.post("/api/position/hang")
+    def update_position_hang(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+            hp = float(body["hang_price"])
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id 与挂单价 hang_price"}, status_code=400)
+        res = engine.update_hang_price(sid, hp)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok"}
+
+    @app.post("/api/position/mode")
+    def set_position_mode(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+            mode = str(body.get("mode") or "").strip().lower()
+            hp = float(body["hang_price"]) if body.get("hang_price") else None
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id 与模式 mode"}, status_code=400)
+        res = engine.set_position_mode(sid, mode, hang_price=hp)
+        if res != "ok":
+            return JSONResponse({"result": res, "error": res}, status_code=400)
+        return {"result": "ok"}
+
+    @app.post("/api/position/review")
+    async def review_position(body: dict = Body(...)):
+        try:
+            sid = int(body["id"])
+        except (KeyError, TypeError, ValueError):
+            return JSONResponse({"error": "请提供有效的信号编号 id"}, status_code=400)
+        out = await run_in_threadpool(engine.review_position, sid)
+        if out.get("error"):
+            return JSONResponse(clean(out), status_code=400)
+        return clean(out)
 
     @app.post("/api/ask")
     async def ask(body: dict = Body(...)):
@@ -348,6 +488,27 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
         out = engine.apply_ai_settings(updates, reset_breaker=True, save_path=save_path)
         return clean({"result": "ok", **out})
 
+    @app.post("/api/settings/ai/notify_retry")
+    def retry_ai_notify():
+        """手动重发自动切备告警；自动重试失败后作为兜底入口。"""
+        try:
+            out = engine.retry_failover_notice()
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return clean({"result": "ok", **out})
+
+    @app.post("/api/digest/resend")
+    def resend_daily_digest(body: dict | None = Body(default=None)):
+        """手动重发某天日小结；自动化路径永远只能成功发送一次。"""
+        date = str((body or {}).get("date") or "").strip() or None
+        try:
+            out = engine.resend_daily_digest(date)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        return clean({"result": "ok", **out})
+
     @app.post("/api/push/test")
     def push_test(body: dict = Body(...)):
         """用当前选中票的真实盘面拼一张做T卡片发出去，检查样式和延迟。"""
@@ -371,8 +532,20 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
         return {"result": res or "没有配置任何推送通道"}
 
     @app.get("/api/report")
-    def report():
-        return {"text": journal.report(engine.db)}
+    def report(since: str | None = None):
+        since = (since or "").strip() or None
+        if since:
+            try:
+                datetime.strptime(since, "%Y-%m-%d")
+            except ValueError:
+                return JSONResponse({"error": "since 必须是 YYYY-MM-DD"}, status_code=400)
+        data = journal.report_data(engine.db, since=since)
+        digest_date = engine.date or datetime.now().strftime("%Y-%m-%d")
+        digest = journal.daily_digest(engine.db, digest_date)
+        if digest:
+            digest = {k: v for k, v in digest.items() if k != "text"}
+        return clean({"text": journal.report(engine.db, data=data), "data": data,
+                      "digest": digest, "digest_date": digest_date})
 
     @app.get("/api/ai/history")
     async def ai_history(date: str | None = None, code: str | None = None, mode: str = "auto",

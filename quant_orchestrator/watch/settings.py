@@ -69,6 +69,27 @@ DEFAULT: dict = {
     "stats_days": 60,                # 历史胜率用最近多少个交易日
     "min_bars_per_day": 200,         # 少于这么多分钟的日子视为残缺（半天只有 120 根，必须丢掉）
     "assumed_notional": 20000,       # 未设置底仓股数时，成本按 2 万元名义金额估算
+    # D-030 真实交易费率口径（万五佣金最低5元 + 卖出印花税万五，ETF 自动免印花税与过户费；限价挂单默认 0 滑点）
+    "fee_commission_rate": 0.0005,   # 双边佣金费率：万五（0.05%）
+    "fee_min_commission": 5.0,       # 单笔最低佣金 5 元（往返最低 10 元）
+    "fee_stamp_duty": 0.0005,        # 卖出印花税：万五（A 股收取，ETF 自动免收）
+    "fee_transfer_rate": 0.00001,    # 双边过户费：万0.1（A 股双边 0.002%，ETF 自动免收）
+    "fee_slippage": 0.0,             # 实盘限价挂单默认滑点（0.0）
+    "fee_stress_slippage": 0.001,    # 压力测试/含滑点对照单边滑点（双边 0.20%）
+    # D-030 持仓陪跑「先挂再纠正」动态出场算子参数（完整版：纯规则零延迟监听）
+    "dynamic_exit_enabled": True,       # 开启持仓陪跑动态出场算子
+    "exit_arm_tp_ratio": 0.65,          # 浮盈达到原止盈目标的 65% 且 >= exit_arm_min_pct 即锁定保本止损
+    "exit_arm_min_pct": 0.0045,         # 保本止损激活最低浮盈门槛（+0.45%）
+    "exit_breakeven_buffer": 0.0010,    # 保本位在真实往返费率之上多留的安全利润垫（+0.10%）
+    "exit_stall_tp_ratio": 0.75,        # 冲高受阻判定门槛：最高浮盈 >= 原目标 75%
+    "exit_stall_minutes": 3,            # 冲高受阻停滞时间（分钟，未再创新高且动能转弱则推送微调改挂）
+    "exit_strong_near_pct": 0.0020,     # 距预挂价 <= 0.20% 且脉冲强劲时提示可撤单转移动止盈追踪
+    "exit_trail_drop_low_amp": 0.0025,  # 低波标的移动止盈最高点回吐触发幅度（0.25%）
+    "exit_trail_drop_standard": 0.0030, # 标准/高波标的移动止盈最高点回吐触发幅度（0.30%）
+    "exit_weak_hold_minutes": 45,       # 弱势久盘降级建议的最短持仓分钟数
+    # D-032 交易闭环体验增强（1A 参考自动跟踪 + 2A 预挂止盈免报备/手动出场待核销）
+    "ref_track_enabled": True,          # 未确认的放行信号默认开启后台参考动态跟踪并推送 [参考跟踪] 邮件；点放弃/不再跟踪即停
+    "exit_confirm_manual_close": True,  # 预挂限价止盈触价自动结单免报备；保本/移动止盈/硬止损触发进入待确认平仓态防失联
     "vwap_bias_cap": 0.006,          # 低振幅保护：校准出的偏离阈值绝对值上限（None 表示不封顶）
     "auto_amp_tp_sl": True,          # 按标的近期日振幅中位分档配比止盈止损（<3% 用 0.7%/1.0%，否则 1.1%/1.5%）
     "max_minute_age_sec": 180,       # 最后一根分钟线超过它 = 数据过期，不产生新信号
@@ -77,6 +98,7 @@ DEFAULT: dict = {
     "poll_sec": 3,                   # 行情轮询
     "minute_refresh_sec": 15,        # 分时序列刷新
     "model": "deepseek-chat",
+    "exit_ai_model": "",             # 可选：持仓「AI 出场复核」独立模型（留空则沿用正式裁判 model；核心动态出场算子纯规则 0 延迟）
     # OpenAI 兼容端点；指向 http://127.0.0.1:3425/v1 即可走本机 Magpie。
     "ai_base_url": "https://api.deepseek.com/v1",
     "ai_api_key_env": "DEEPSEEK_API_KEY",
@@ -109,6 +131,7 @@ DEFAULT: dict = {
 
 AI_CONFIG_KEYS = (
     "model",
+    "exit_ai_model",
     "ai_base_url",
     "ai_api_key_env",
     "ai_max_tokens",
@@ -162,6 +185,8 @@ def normalize_ai_updates(updates: dict, current: dict | None = None) -> dict:
             if not s:
                 raise ValueError(f"{key} 不能为空")
             out[key] = s
+        elif key == "exit_ai_model":
+            out[key] = str(val or "").strip()
         elif key in ("ai_api_key_env", "ai_fallback_api_key_env", "ai_fallback_model"):
             out[key] = str(val or "").strip()
         elif key == "live_ai_prompt_mode":

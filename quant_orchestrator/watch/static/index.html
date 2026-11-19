@@ -4,17 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>QUANT·T0 // 实盘做T工作台</title>
-<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=31">
-<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=31">
-<link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=31">
-<link rel="stylesheet" href="/static/style.css?v=31">
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=35">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=35">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=35">
+<link rel="stylesheet" href="/static/style.css?v=40">
 <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
 <header class="hud-topbar">
   <div class="brand-cluster">
     <div class="brand-mark">
-      <img class="brand-logo" src="/static/favicon.svg?v=31" alt="QUANT·T0" width="24" height="24">
+      <img class="brand-logo" src="/static/favicon.svg?v=35" alt="QUANT·T0" width="24" height="24">
       <span class="radar-dot" id="sse-dot" title="实时数据流状态"></span>
       <span class="brand-title">QUANT·T0</span>
     </div>
@@ -174,16 +174,31 @@
   <div class="modal-panel report-modal-panel">
     <div class="modal-head">
       <div>
-        <h3 class="hud-title" id="report-modal-title">信号胜率与历史对账报告</h3>
-        <p class="modal-sub">数据来源：<code>/api/report</code>（实时统计本地交易台账）</p>
+        <h3 class="hud-title" id="report-modal-title">策略表现与历史对账</h3>
+        <p class="modal-sub">本地真实触发台账 · 触发价虚拟成交 · 已扣除往返交易成本</p>
       </div>
       <div class="modal-head-actions">
+        <button type="button" class="hud-btn-mini" id="btn-report-digest" title="手动重发今天的日小结（可能重复）">重发日小结</button>
+        <button type="button" class="hud-btn-mini" id="btn-report-copy" title="复制文字版对账报告">复制报告</button>
         <button type="button" class="hud-btn-mini" id="btn-report-refresh">刷新</button>
         <button type="button" class="hud-btn-mini" data-close="report-modal">关闭</button>
       </div>
     </div>
     <div class="modal-body">
-      <pre class="report-pre" id="report-text">载入中…</pre>
+      <div class="report-toolbar">
+        <div class="segmented" id="report-range" role="group" aria-label="对账统计范围">
+          <button type="button" class="seg-btn" data-report-range="today">今日</button>
+          <button type="button" class="seg-btn" data-report-range="5">近 5 日</button>
+          <button type="button" class="seg-btn" data-report-range="30">近 30 日</button>
+          <button type="button" class="seg-btn active" data-report-range="all">全部</button>
+        </div>
+        <span class="report-stamp" id="report-updated">等待载入</span>
+        <span class="report-digest-state" id="report-digest-state">日小结状态待载入</span>
+      </div>
+      <div class="report-content" id="report-content">
+        <div class="report-loading">正在读取对账报告…</div>
+      </div>
+      <pre class="report-pre hidden" id="report-text"></pre>
     </div>
   </div>
 </div>
@@ -261,6 +276,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=31"></script>
+<script src="/static/app.js?v=40"></script>
 </body>
 </html>

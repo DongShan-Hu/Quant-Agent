@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import costs, settings
@@ -33,11 +34,16 @@ CREATE TABLE IF NOT EXISTS signals (
     fill_price REAL, fill_at TEXT, close_price REAL, close_at TEXT,
     v_result TEXT, v_net REAL, v_minutes REAL, graded INTEGER DEFAULT 0,
     cost_pct REAL, notional REAL, shares INTEGER,
-    ai_state TEXT, asked_at TEXT, ai_ms INTEGER, model TEXT DEFAULT '');
+    ai_state TEXT, asked_at TEXT, ai_ms INTEGER, model TEXT DEFAULT '',
+    exit_meta_json TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_sig ON signals(date, code);
 CREATE INDEX IF NOT EXISTS idx_sig_graded ON signals(approved, graded, date);
 CREATE TABLE IF NOT EXISTS push_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, title TEXT, channel TEXT, ok INTEGER, error TEXT, ms INTEGER);
+CREATE TABLE IF NOT EXISTS daily_digests (
+    date TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'pending',
+    title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+    claimed_at TEXT, sent_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT);
 CREATE TABLE IF NOT EXISTS auction_points (
     date TEXT NOT NULL, code TEXT NOT NULL, hm INTEGER NOT NULL,
     price REAL NOT NULL, chg REAL, volume REAL DEFAULT 0, phase TEXT NOT NULL,
@@ -48,6 +54,7 @@ CREATE TABLE IF NOT EXISTS auction_points (
 _MIGRATIONS = {
     "cost_pct": "REAL", "notional": "REAL", "shares": "INTEGER",
     "ai_state": "TEXT", "asked_at": "TEXT", "ai_ms": "INTEGER", "model": "TEXT",
+    "exit_meta_json": "TEXT",
 }
 
 
@@ -222,38 +229,186 @@ def push_logs(c: sqlite3.Connection, limit: int = 30) -> list[dict]:
         return [dict(r) for r in c.execute("SELECT * FROM push_log ORDER BY id DESC LIMIT ?", (limit,))]
 
 
+def daily_digest(c: sqlite3.Connection, date: str) -> dict | None:
+    with LOCK:
+        r = c.execute("SELECT * FROM daily_digests WHERE date=?", (date,)).fetchone()
+        return dict(r) if r else None
+
+
+def latest_daily_digest(c: sqlite3.Connection) -> dict | None:
+    with LOCK:
+        r = c.execute("SELECT * FROM daily_digests ORDER BY date DESC LIMIT 1").fetchone()
+        return dict(r) if r else None
+
+
+def seed_daily_digest_from_push_log(c: sqlite3.Connection, date: str, title: str,
+                                    text: str = "") -> dict | None:
+    """升级兼容：旧版本只写了 push_log，没有 daily_digests 状态表。
+
+    若当天已经成功推送过同名日小结，补一条 sent 基线，避免升级后第一次重启又群发一份。
+    """
+    with LOCK:
+        row = c.execute("SELECT * FROM daily_digests WHERE date=?", (date,)).fetchone()
+        if row:
+            return dict(row)
+        hit = c.execute("SELECT MIN(ts) FROM push_log WHERE title=? AND ok=1", (title,)).fetchone()
+        if not hit or not hit[0]:
+            return None
+        c.execute(
+            "INSERT OR IGNORE INTO daily_digests"
+            "(date, state, title, text, claimed_at, sent_at, attempts, last_error) "
+            "VALUES (?, 'sent', ?, ?, ?, ?, 0, ?)",
+            (date, title, text, hit[0], hit[0], "历史推送记录迁移"),
+        )
+        c.commit()
+        row = c.execute("SELECT * FROM daily_digests WHERE date=?", (date,)).fetchone()
+        return dict(row) if row else None
+
+
+def claim_daily_digest(c: sqlite3.Connection, date: str, title: str, text: str,
+                       now: datetime, stale_after_sec: int = 180,
+                       force: bool = False) -> bool:
+    """原子占用当天日小结的发送权；同一日期成功发送后永不再自动占用。
+
+    - 无记录：写入 sending 并返回 True；
+    - 已 sent：返回 False；
+    - sending 未超时：返回 False（另一个进程/线程正在发）；
+    - failed / sending 已超时：重新占用并累加尝试次数。
+    """
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = (now - timedelta(seconds=max(0, int(stale_after_sec)))).strftime("%Y-%m-%d %H:%M:%S")
+    with LOCK:
+        if force:
+            c.execute(
+                "INSERT INTO daily_digests(date, state, title, text, claimed_at, attempts, last_error) "
+                "VALUES (?, 'sending', ?, ?, ?, 1, '') "
+                "ON CONFLICT(date) DO UPDATE SET state='sending', title=excluded.title, text=excluded.text, "
+                "claimed_at=excluded.claimed_at, attempts=daily_digests.attempts+1",
+                (date, title, text, stamp),
+            )
+            c.commit()
+            return True
+        row = c.execute(
+            "INSERT INTO daily_digests(date, state, title, text, claimed_at, attempts, last_error) "
+            "VALUES (?, 'sending', ?, ?, ?, 1, '') "
+            "ON CONFLICT(date) DO UPDATE SET state='sending', title=excluded.title, text=excluded.text, "
+            "claimed_at=excluded.claimed_at, attempts=daily_digests.attempts+1 "
+            "WHERE daily_digests.state <> 'sent' "
+            "AND (daily_digests.state <> 'sending' OR daily_digests.claimed_at IS NULL "
+            "OR daily_digests.claimed_at <= ?) "
+            "RETURNING date",
+            (date, title, text, stamp, cutoff),
+        ).fetchone()
+        c.commit()
+        return bool(row)
+
+
+def finish_daily_digest(c: sqlite3.Connection, date: str, ok: bool,
+                        error: str = "", now: datetime | None = None) -> None:
+    """记录一次日小结投递结果；成功后再也不会被自动 claim。"""
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    with LOCK:
+        if ok:
+            c.execute(
+                "UPDATE daily_digests SET state='sent', sent_at=COALESCE(sent_at, ?), last_error=? "
+                "WHERE date=?",
+                (stamp, str(error or "")[:240], date),
+            )
+        else:
+            c.execute(
+                "UPDATE daily_digests SET state=CASE WHEN state='sent' THEN 'sent' ELSE 'failed' END, "
+                "last_error=? WHERE date=?",
+                (str(error or "")[:240], date),
+            )
+        c.commit()
+
+
 # --------------------------------------------------------------------------- #
 # 成功率
 # --------------------------------------------------------------------------- #
-def _line(rows: list[dict], key: str = "v_net", res: str = "v_result") -> str:
-    done = [r for r in rows if r.get(key) is not None]
+def _stats(rows: list[dict]) -> dict:
+    done = [r for r in rows if r.get("v_net") is not None]
     if not done:
+        return {"n": 0, "wins": 0, "win_rate": None, "avg_net": None, "total_net": None,
+                "tp": 0, "sl": 0, "eod": 0, "other": 0, "avg_minutes": None,
+                "est_pnl": None, "est_notional": None}
+    results = [r.get("v_result") or "未知" for r in done]
+    wins = sum(1 for x in results if x in ("止盈", "保护止盈", "移动止盈"))
+    minutes = [float(r["v_minutes"]) for r in done if r.get("v_minutes") is not None]
+    notionals = []
+    for r in done:
+        try:
+            amt = float(r.get("notional") or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        if amt <= 0:
+            amt = costs.notional(settings.DEFAULT, r.get("price"), r.get("shares"))
+        notionals.append(amt)
+    return {
+        "n": len(done),
+        "wins": wins,
+        "win_rate": wins / len(done),
+        "avg_net": sum(float(r["v_net"]) for r in done) / len(done),
+        "total_net": sum(float(r["v_net"]) for r in done),
+        "tp": sum(1 for x in results if x in ("止盈", "保护止盈", "移动止盈")),
+        "sl": sum(1 for x in results if x == "止损"),
+        "eod": sum(1 for x in results if x == "尾盘了结"),
+        "other": sum(1 for x in results if x not in ("止盈", "保护止盈", "移动止盈", "止损", "尾盘了结")),
+        "avg_minutes": (sum(minutes) / len(minutes)) if minutes else None,
+        "est_pnl": sum(float(r["v_net"]) * amt for r, amt in zip(done, notionals)),
+        "est_notional": sum(notionals),
+    }
+
+
+def _line_from_stats(s: dict) -> str:
+    if not s["n"]:
         return "0 次"
-    hit = sum(1 for r in done if r[res] == "止盈")
-    avg = sum(r[key] for r in done) / len(done)
-    return f"{len(done)} 次，止盈 {hit} 次（{hit / len(done):.0%}），平均每次 {avg:+.2%}，合计 {sum(r[key] for r in done):+.2%}"
+    return (f"{s['n']} 次，止盈 {s['wins']} 次（{s['win_rate']:.0%}），"
+            f"平均每次 {s['avg_net']:+.2%}，合计 {s['total_net']:+.2%}")
 
 
-def report(c: sqlite3.Connection, since: str | None = None) -> str:
+def _line(rows: list[dict], key: str = "v_net", res: str = "v_result") -> str:
+    """兼容旧调用：按指定列统计成功率。"""
+    return _line_from_stats(_stats(rows))
+
+
+def report_data(c: sqlite3.Connection, since: str | None = None) -> dict:
+    """返回结构化对账数据；前端用它渲染卡片，report() 仍保留文本版兜底。"""
     cond, args = ("AND date>=?", [since]) if since else ("", [])
     with LOCK:
         wakes = c.execute(f"SELECT COUNT(*), SUM(approved) FROM signals WHERE 1=1 {cond}", args).fetchone()
-        rows = [dict(r) for r in c.execute(f"SELECT * FROM signals WHERE approved=1 AND graded=1 {cond}", args)]
+        rows = [dict(r) for r in c.execute(
+            f"SELECT * FROM signals WHERE approved=1 AND graded=1 {cond} ORDER BY ts", args).fetchall()]
         ungraded_n = c.execute(
             f"SELECT COUNT(*) FROM signals WHERE approved=1 AND graded=0 {cond}", args).fetchone()[0]
-    if not rows:
-        return (f"还没有对过账的信号（规则共唤醒 AI {wakes[0] or 0} 次，批准 {wakes[1] or 0} 次，"
-                f"未对账 {ungraded_n} 条）。")
     days = sorted({r["date"] for r in rows})
-    out = [f"{days[0]} ~ {days[-1]}，{len(days)} 个交易日；规则唤醒 AI {wakes[0]} 次，AI 批准 {wakes[1]} 次，"
-           f"已对账 {len(rows)} 条，未对账 {ungraded_n} 条",
-           f"系统信号（按触发价虚拟成交）：{_line(rows)}"]
+    summary = {
+        "wakes": int(wakes[0] or 0),
+        "approved": int(wakes[1] or 0),
+        "graded": len(rows),
+        "ungraded": int(ungraded_n or 0),
+    }
+    if not rows:
+        return {
+            "empty": True,
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "range": {"start": since, "end": since, "days": 0},
+            "summary": summary,
+            "system": _stats([]),
+            "real": {"n": 0, "wins": 0, "win_rate": None, "avg_net": None,
+                     "avg_gross": None, "total_pnl": None},
+            "today": {"date": datetime.now().strftime("%Y-%m-%d"), "stats": _stats([]), "signals": []},
+            "by_op": [], "by_stock": [], "ai_buckets": [], "recent": [],
+            "warning": None,
+        }
+
     real = []
     for r in rows:
         if r.get("fill_price") and r.get("close_price"):
-            gross = (r["close_price"] / r["fill_price"] - 1) if r["side"] == "BUY_T" else (1 - r["close_price"] / r["fill_price"])
+            gross = (r["close_price"] / r["fill_price"] - 1) if r["side"] == "BUY_T" else (
+                1 - r["close_price"] / r["fill_price"])
             cost_used = float(r["cost_pct"]) if r.get("cost_pct") is not None else costs.round_trip_pct(
-                settings.DEFAULT, r["fill_price"], r.get("shares")
+                settings.DEFAULT, r["fill_price"], r.get("shares"), code=r.get("code")
             )
             amt = float(
                 r.get("notional")
@@ -262,23 +417,140 @@ def report(c: sqlite3.Connection, since: str | None = None) -> str:
             )
             net_pct = gross - cost_used
             real.append(dict(r, real_gross=gross, real_net=net_pct, cost_used=cost_used, real_pnl=amt * net_pct))
-    if real:
-        avg_net = sum(r["real_net"] for r in real) / len(real)
-        avg_gross = sum(r["real_gross"] for r in real) / len(real)
-        tot_pnl = sum(r["real_pnl"] for r in real)
-        out.append(
-            f"你实际操作（按你填的成交价，已扣往返成本）：{len(real)} 次，"
-            f"净均益 {avg_net:+.2%}（毛均益 {avg_gross:+.2%}），累计净盈亏 {tot_pnl:+,.1f} 元"
-        )
-    for key, label in (("op", "分算子"), ("name", "分股票")):
-        out.append(f"\n{label}：")
-        for v in sorted({r[key] for r in rows}):
-            out.append(f"  {v}：{_line([r for r in rows if r[key] == v])}")
-    out.append("\nAI 置信度准不准（AI 打分 vs 实际止盈比例）：")
+    real_data = {
+        "n": len(real),
+        "wins": sum(1 for r in real if r["real_net"] > 0),
+        "win_rate": (sum(1 for r in real if r["real_net"] > 0) / len(real)) if real else None,
+        "avg_net": (sum(r["real_net"] for r in real) / len(real)) if real else None,
+        "avg_gross": (sum(r["real_gross"] for r in real) / len(real)) if real else None,
+        "total_pnl": sum(r["real_pnl"] for r in real) if real else None,
+    }
+
+    by_op = []
+    for op in sorted({r.get("op") or "未知" for r in rows}):
+        group = [r for r in rows if (r.get("op") or "未知") == op]
+        by_op.append({"op": op, "stats": _stats(group)})
+    by_stock = []
+    for name in sorted({r.get("name") or r.get("code") or "未知" for r in rows}):
+        group = [r for r in rows if (r.get("name") or r.get("code") or "未知") == name]
+        by_stock.append({
+            "name": name,
+            "code": group[0].get("code"),
+            "stats": _stats(group),
+        })
+    ai_buckets = []
     for lo, hi in ((60, 75), (75, 80), (80, 85), (85, 90), (90, 101)):
-        g = [r for r in rows if lo <= (r["ai_score"] or 0) < hi]
-        if g:
-            out.append(f"  {lo}~{min(hi, 100)} 分：{len(g)} 次，实际止盈 {sum(r['v_result'] == '止盈' for r in g) / len(g):.0%}")
+        group = [r for r in rows if lo <= (r.get("ai_score") or 0) < hi]
+        if group:
+            s = _stats(group)
+            if s["n"]:
+                ai_buckets.append({"label": f"{lo}~{min(hi, 100)} 分", "lo": lo, "hi": min(hi, 100), **s})
+    recent = []
+    for r in sorted(rows, key=lambda x: x.get("ts") or "", reverse=True)[:12]:
+        recent.append({
+            "id": r.get("id"),
+            "ts": r.get("ts"),
+            "time": (r.get("ts") or "")[11:16],
+            "date": r.get("date"),
+            "name": r.get("name") or r.get("code") or "未知",
+            "code": r.get("code"),
+            "op": r.get("op"),
+            "side": r.get("side"),
+            "score": r.get("ai_score"),
+            "result": r.get("v_result"),
+            "net": r.get("v_net"),
+            "est_pnl": (
+                float(r["v_net"]) * (
+                    float(r.get("notional") or 0)
+                    or costs.notional(settings.DEFAULT, r.get("price"), r.get("shares"))
+                )
+                if r.get("v_net") is not None else None
+            ),
+            "minutes": r.get("v_minutes"),
+            "state": r.get("state"),
+        })
+    today = datetime.now().strftime("%Y-%m-%d")
+    today_rows = [r for r in rows if r.get("date") == today]
+    today_data = {
+        "date": today,
+        "stats": _stats(today_rows),
+        "signals": [
+            {
+                "id": r.get("id"),
+                "time": (r.get("ts") or "")[11:16],
+                "name": r.get("name") or r.get("code") or "未知",
+                "code": r.get("code"),
+                "op": r.get("op"),
+                "side": r.get("side"),
+                "score": r.get("ai_score"),
+                "result": r.get("v_result"),
+                "net": r.get("v_net"),
+                "est_pnl": (
+                    float(r["v_net"]) * (
+                        float(r.get("notional") or 0)
+                        or costs.notional(settings.DEFAULT, r.get("price"), r.get("shares"))
+                    )
+                    if r.get("v_net") is not None else None
+                ),
+                "minutes": r.get("v_minutes"),
+            }
+            for r in sorted(today_rows, key=lambda x: x.get("ts") or "", reverse=True)
+        ],
+    }
+    warning = None
     if len(rows) < 30:
-        out.append(f"\n⚠️ 只有 {len(rows)} 次，误差还很大（约 ±{(0.25 / len(rows)) ** 0.5 * 2:.0%}），先别当真。")
+        uncertainty = (0.25 / len(rows)) ** 0.5 * 2
+        warning = {
+            "level": "amber",
+            "text": f"只有 {len(rows)} 次，误差还很大（约 ±{uncertainty:.0%}），先别当真。",
+        }
+    return {
+        "empty": False,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "range": {"start": days[0], "end": days[-1], "days": len(days)},
+        "summary": summary,
+        "system": _stats(rows),
+        "real": real_data,
+        "today": today_data,
+        "by_op": by_op,
+        "by_stock": by_stock,
+        "ai_buckets": ai_buckets,
+        "recent": recent,
+        "warning": warning,
+    }
+
+
+def report(c: sqlite3.Connection, since: str | None = None, data: dict | None = None) -> str:
+    data = data or report_data(c, since)
+    summary = data["summary"]
+    if data["empty"]:
+        return (f"还没有对过账的信号（规则共唤醒 AI {summary['wakes']} 次，批准 {summary['approved']} 次，"
+                f"未对账 {summary['ungraded']} 条）。")
+    rng = data["range"]
+    out = [
+        f"{rng['start']} ~ {rng['end']}，{rng['days']} 个交易日；规则唤醒 AI {summary['wakes']} 次，"
+        f"AI 批准 {summary['approved']} 次，已对账 {summary['graded']} 条，未对账 {summary['ungraded']} 条",
+        (f"系统信号（按触发价虚拟成交）：{_line_from_stats(data['system'])}"
+         + (f"；按记录仓位估算 {data['system']['est_pnl']:+,.0f} 元"
+            if data['system'].get("est_pnl") is not None else "")),
+    ]
+    today = data["today"]["stats"]
+    if today["n"]:
+        out.append(f"今天：{_line_from_stats(today)}")
+    real = data["real"]
+    if real["n"]:
+        out.append(
+            f"你实际操作（按你填的成交价，已扣往返成本）：{real['n']} 次，"
+            f"净均益 {real['avg_net']:+.2%}（毛均益 {real['avg_gross']:+.2%}），"
+            f"累计净盈亏 {real['total_pnl']:+,.1f} 元"
+        )
+    for label, items, key in (("分算子", data["by_op"], "op"), ("分股票", data["by_stock"], "name")):
+        out.append(f"\n{label}：")
+        for item in items:
+            out.append(f"  {item[key]}：{_line_from_stats(item['stats'])}")
+    out.append("\nAI 置信度准不准（AI 打分 vs 实际止盈比例）：")
+    for b in data["ai_buckets"]:
+        out.append(f"  {b['label']}：{b['n']} 次，实际止盈 {b['win_rate']:.0%}")
+    if data["warning"]:
+        out.append(f"\n⚠️ {data['warning']['text']}")
     return "\n".join(out)

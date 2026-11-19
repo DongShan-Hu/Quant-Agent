@@ -91,13 +91,15 @@ def outcome(
     overnight_sl: float | None = None,
     overnight_sl_hm: int = 940,
     max_hold_days: int = 2,
+    day0_tail_hm: int | None = None,
 ) -> dict:
     """day = 一天的分钟表（含 high/low/close/hm），i = 触发的那一分钟。
 
     entry 显式给出时按它成交（实盘信号用推送价/触发价）；否则退回该分钟收盘价（历史回放）。
     当传入 future_days 且 max_hold_days > 0 时，执行三段式护栏对账：
-      1. 当日盘中（<= force_hm）严守日内止盈 tp / 硬止损 sl；
-      2. 尾盘 force_hm 未触及止盈止损的幸存单不强平，结转至后续交易日；
+      1. 当日盘中严守日内止盈 tp / 硬止损 sl（未开启隔夜截断至 force_hm；开启隔夜并传
+         day0_tail_hm=1457 时，14:53–14:57 连续竞价触及止盈/硬止损亦计入当日结果）；
+      2. 尾盘未触及止盈止损的幸存单不强平，结转至后续交易日；
       3. 次日起止盈 target 全天有效；每日 overnight_sl_hm（默认 09:40）起启用隔夜宽止损
          max(sl, overnight_sl)；跨满 max_hold_days 仍未平仓则于尾盘 force_hm 收盘价了结。
     """
@@ -106,8 +108,9 @@ def outcome(
     target = entry * (1 + tp) if buy else entry * (1 - tp)
     stop = entry * (1 - sl) if buy else entry * (1 + sl)
     t0 = day["datetime"].iloc[i]
+    d0_limit = max(int(force_hm), int(day0_tail_hm)) if day0_tail_hm is not None else int(force_hm)
     for j in range(i + 1, len(day)):
-        if int(day["hm"].iloc[j]) > force_hm:
+        if int(day["hm"].iloc[j]) > d0_limit:
             break
         h, low = float(day["high"].iloc[j]), float(day["low"].iloc[j])
         hit_t = h >= target if buy else low <= target
@@ -160,18 +163,25 @@ def outcome(
             "overnight": False, "days_held": 0}
 
 
-def replay_events(a: pd.DataFrame, th: dict, cfg: dict, future_a: pd.DataFrame | None = None) -> list[dict]:
+def replay_events(
+    a: pd.DataFrame,
+    th: dict,
+    cfg: dict,
+    future_a: pd.DataFrame | None = None,
+    code: str | None = None,
+) -> list[dict]:
     """在已对齐的历史分钟表上重放三个算子；每天每个算子只取第一次触发。
 
-    同时给出含滑点默认成本（`net`）与限价零滑点成本（`net_limit`），全部由 `costs.round_trip_pct()` 现算。
+    同时给出含滑点压力成本（`net`）与真实限价零滑点成本（`net_limit`），全部由 `costs` 现算。
     """
     ev = rules.evaluate(a, th, cfg)
-    cost = costs.round_trip_pct(cfg)
-    cost_limit = costs.round_trip_pct(cfg, slippage=0.0)
+    cost = costs.stress_round_trip_pct(cfg, code=code)
+    cost_limit = costs.round_trip_pct(cfg, slippage=0.0, code=code)
     ov_enabled = bool(cfg.get("overnight_hold_enabled", True))
     ov_sl = float(cfg.get("overnight_stop_loss", 0.020))
     ov_sl_hm = hm(str(cfg.get("overnight_sl_start_at") or "09:40"))
     max_hold_days = int(cfg.get("overnight_max_days", 2)) if ov_enabled else 0
+    day0_tail_hm = 1457 if (ov_enabled and max_hold_days > 0) else None
     day_frames: dict = {}
     if ov_enabled and max_hold_days > 0:
         if future_a is not None and not future_a.empty:
@@ -194,7 +204,7 @@ def replay_events(a: pd.DataFrame, th: dict, cfg: dict, future_a: pd.DataFrame |
                 d, i, side, th["target_profit_rate"], th["hard_stop_loss"],
                 hm(cfg["force_close_at"]), cost,
                 future_days=later, overnight_sl=ov_sl, overnight_sl_hm=ov_sl_hm,
-                max_hold_days=max_hold_days,
+                max_hold_days=max_hold_days, day0_tail_hm=day0_tail_hm,
             )
             out.append({"op": op, "side": side, "date": str(day), "time": f"{int(d['hm'][i]):04d}",
                         "dev": float(d["dev"][i]), "spread": float(d["l_chg"][i] - d["chg"][i]),
@@ -351,7 +361,7 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
         th, amp_med, tp_sl_tier = _effective_thresholds(s, cal_days, p, cfg, q)
         if out_of_sample or len(all_days) < 4:
             eval_days = stat_days
-            events = replay_events(a[a["day"].isin(stat_days)], th, cfg)
+            events = replay_events(a[a["day"].isin(stat_days)], th, cfg, code=code)
         else:
             # 逐日滚动前推：评估第 d 天时只允许使用严格早于 d 的历史日算阈值，消除当天偷看偏差。
             min_prior = 3
@@ -363,7 +373,7 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
                     continue
                 day_th, _, _ = _effective_thresholds(s, prior, p, cfg, q)
                 eval_days.append(d)
-                events.extend(replay_events(a[a["day"] == d], day_th, cfg, future_a=a[a["day"] > d]))
+                events.extend(replay_events(a[a["day"] == d], day_th, cfg, future_a=a[a["day"] > d], code=code))
         if not out_of_sample:
             print(f"{p['stock_name']}：只有 {len(all_days)} 个完整交易日，"
                   f"不够 {calib_n}+{stats_n} 天，采用逐日滚动样本外回放（仍标注 out_of_sample=False）", flush=True)
@@ -378,8 +388,8 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
             "days_thresholds": len(cal_days), "days_stats": len(eval_days) or len(stat_days),
             "days_available": len(all_days), "out_of_sample": out_of_sample,
             "walk_forward": not out_of_sample and len(all_days) >= 4,
-            "cost_pct": costs.round_trip_pct(cfg),
-            "cost_limit_pct": costs.round_trip_pct(cfg, slippage=0.0),
+            "cost_pct": costs.stress_round_trip_pct(cfg, code=code),
+            "cost_limit_pct": costs.round_trip_pct(cfg, slippage=0.0, code=code),
             "small_sample": total_n < 10,
             "weak_reversion": bool(total_n >= 2 and avg_net_limit is not None and avg_net_limit <= 0),
             "stats": stats,

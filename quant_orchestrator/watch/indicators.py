@@ -18,6 +18,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..adapters.tencent_spot import volume_multiplier
+
 
 def add(df: pd.DataFrame, is_index: bool = False, prev_close_today: float | None = None) -> pd.DataFrame:
     df = df.sort_values("datetime").reset_index(drop=True).copy()
@@ -84,10 +86,11 @@ def add(df: pd.DataFrame, is_index: bool = False, prev_close_today: float | None
 
 
 def from_tencent(minutes: pd.DataFrame, date: str) -> pd.DataFrame:
-    """腾讯当日分时（time, price, cum_volume(手), cum_amount(元)）→ 统一格式。没有分钟高低点，用收盘代替。"""
+    """腾讯当日分时（time, price, cum_volume, cum_amount(元)）→ 统一格式。"""
     m = minutes[minutes["time"] <= "1500"].copy()
     m["datetime"] = pd.to_datetime(date + " " + m["time"].str[:2] + ":" + m["time"].str[2:4])
     m["close"] = m["price"].astype(float)
-    m["volume"] = (m["cum_volume"].diff().fillna(m["cum_volume"]) * 100).clip(lower=0)
+    mult = volume_multiplier(m)
+    m["volume"] = (m["cum_volume"].diff().fillna(m["cum_volume"]) * mult).clip(lower=0)
     m["amount"] = m["cum_amount"].diff().fillna(m["cum_amount"]).clip(lower=0)
     return m[["datetime", "close", "volume", "amount"]].drop_duplicates("datetime", keep="last")

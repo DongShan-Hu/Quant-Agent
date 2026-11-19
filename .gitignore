@@ -49,6 +49,7 @@ data/paper_trading_before_*.db
 data/paper_trading_pre_*.db
 data/paper_trading_rule_backup.db
 data/*_backup*.db
+data/backup_*/
 data/*.db
 data/*.parquet
 data/*.pickle

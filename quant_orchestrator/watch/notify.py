@@ -10,12 +10,15 @@ import smtplib
 import ssl
 import sys
 import time
+import html as html_lib
 from datetime import datetime
 from email.message import EmailMessage
+from email.utils import formatdate
 
 import requests
 
 from ..log import get_logger
+from . import costs
 
 logger = get_logger(__name__)
 
@@ -23,6 +26,350 @@ _ENV = {"feishu_webhook": "QO_PUSH_FEISHU_WEBHOOK", "wecom_webhook": "QO_PUSH_WE
         "serverchan_key": "QO_PUSH_SERVERCHAN_KEY"}
 NAMES = {"feishu_webhook": "飞书", "wecom_webhook": "企业微信", "serverchan_key": "Server酱",
          "email": "QQ邮箱"}
+
+_EMAIL_COLORS = {
+    "red": "#B42318",
+    "green": "#047857",
+    "orange": "#B54708",
+    "blue": "#175CD3",
+    "grey": "#475467",
+}
+
+
+def _h(value) -> str:
+    return html_lib.escape(str(value if value is not None else ""))
+
+
+def _email_shell(title: str, accent: str, body: str, preheader: str = "") -> str:
+    """邮件 HTML 外壳：inline CSS + table 布局，兼容 QQ 邮箱 / Apple Mail / Gmail。"""
+    responsive_style = (
+        '<style>'
+        '@media only screen and (max-width:480px){'
+        '.email-wrap{padding:12px 8px !important;}'
+        '.email-header{padding:20px 18px 6px 18px !important;}'
+        '.email-body{padding:6px 18px 22px 18px !important;}'
+        '.email-footer{padding:14px 18px !important;}'
+        '.email-title{font-size:20px !important;}'
+        '.email-hero{padding:14px 14px !important;}'
+        '.email-price{font-size:28px !important;}'
+        '.email-score{font-size:21px !important;}'
+        '.email-value{font-size:15px !important;}'
+        '.email-quote,.email-action{padding:12px 13px !important;}'
+        '}'
+        '</style>'
+    )
+    return (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="x-apple-disable-message-reformatting">'
+        '<meta name="format-detection" content="telephone=no">'
+        f'<title>{_h(title)}</title>'
+        + responsive_style + '</head>'
+        '<body style="margin:0;padding:0;background:#F4F6F8;color:#1F2937;width:100%;'
+        '-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;'
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;"
+        '">'
+        f'<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">{_h(preheader)}</div>'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#F4F6F8;">'
+        '<tr><td align="center" class="email-wrap" style="padding:16px 8px;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="max-width:600px;background:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #E4E7EC;">'
+        f'<tr><td style="height:5px;background:{accent};line-height:5px;font-size:0;">&nbsp;</td></tr>'
+        '<tr><td class="email-header" style="padding:22px 22px 6px 22px;">'
+        '<div style="font-size:10px;letter-spacing:1.3px;color:#667085;font-weight:700;">'
+        'QUANT·T0 / 实盘做T工作台</div>'
+        f'<div class="email-title" style="font-size:20px;line-height:1.35;color:#1F2937;font-weight:700;'
+        f'margin-top:7px;">{_h(title)}</div>'
+        '</td></tr>'
+        f'<tr><td class="email-body" style="padding:6px 22px 24px 22px;">{body}</td></tr>'
+        '<tr><td class="email-footer" style="padding:14px 22px;background:#F8FAFC;border-top:1px solid #E4E7EC;'
+        'color:#475467;font-size:12px;line-height:1.65;">'
+        '提醒信号，不是投资建议；系统不会自动下单，最终由你确认。'
+        '</td></tr></table></td></tr></table></body></html>'
+    )
+
+
+def _email_grid(items: list[tuple[str, str]]) -> str:
+    rows = []
+    for idx, (label, value) in enumerate(items):
+        border = "border-bottom:1px solid #EEF2F6;" if idx < len(items) - 1 else ""
+        rows.append(
+            '<tr>'
+            '<td width="38%" valign="top" style="padding:11px 0;'
+            f'{border}font-size:12px;line-height:1.55;color:#475467;">{_h(label)}</td>'
+            '<td width="62%" valign="top" align="right" style="padding:11px 0;'
+            f'{border}font-size:15px;line-height:1.55;color:#1F2937;font-weight:600;'
+            'word-break:break-word;">'
+            f'<span class="email-value">{_h(value)}</span></td>'
+            '</tr>'
+        )
+    return (
+        '<table role="presentation" class="email-grid" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="border-collapse:collapse;margin:12px 0 0 0;">'
+        + ''.join(rows) + '</table>'
+    )
+
+
+def _email_hero(accent: str, tint: str, border: str, eyebrow: str,
+                price_text: str, score_text: str, score_label: str = "AI 置信度") -> str:
+    return (
+        f'<div class="email-hero" style="background:{tint};border:1px solid {border};border-radius:12px;'
+        'padding:15px 16px;">'
+        f'<div style="font-size:11px;font-weight:700;color:{accent};letter-spacing:.4px;line-height:1.45;">'
+        f'{_h(eyebrow)}</div>'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:8px;">'
+        '<tr><td valign="bottom">'
+        '<div style="font-size:11px;color:#475467;line-height:1.4;">触发价</div>'
+        f'<div class="email-price" style="font-size:30px;line-height:1.2;font-weight:700;color:#1F2937;">'
+        f'{_h(price_text)}</div>'
+        '</td><td align="right" valign="bottom">'
+        f'<div style="font-size:11px;color:#475467;line-height:1.4;">{_h(score_label)}</div>'
+        '<div class="email-score" style="font-size:22px;line-height:1.2;font-weight:700;color:#1F2937;">'
+        f'{_h(score_text)}<span style="font-size:12px;color:#667085;font-weight:500;"> / 100</span></div>'
+        '</td></tr></table></div>'
+    )
+
+
+def _email_quote(label: str, text: str, accent: str) -> str:
+    return (
+        f'<div class="email-quote" style="background:#F8FAFC;border-left:3px solid {accent};border-radius:0 8px 8px 0;'
+        'padding:12px 14px;margin-top:14px;">'
+        f'<div style="font-size:12px;color:#475467;font-weight:700;">{_h(label)}</div>'
+        f'<div style="font-size:14px;line-height:1.75;color:#344054;margin-top:4px;'
+        f'white-space:pre-line;">{_h(text)}</div>'
+        '</div>'
+    )
+
+
+def _email_action(title: str, text: str) -> str:
+    return (
+        '<div class="email-action" style="background:#1D2939;border-radius:12px;padding:14px 16px;margin-top:14px;">'
+        f'<div style="font-size:12px;font-weight:700;color:#B3BDCC;letter-spacing:.5px;">{_h(title)}</div>'
+        f'<div style="font-size:14px;line-height:1.75;color:#F2F4F7;margin-top:5px;'
+        f'white-space:pre-line;">{_h(text)}</div>'
+        '</div>'
+    )
+
+
+def _qty_text(shares) -> str:
+    try:
+        sh = int(shares)
+    except (TypeError, ValueError):
+        return ""
+    if sh <= 0:
+        return ""
+    if sh % 100 == 0:
+        return f"{sh // 100} 手（{sh} 股）"
+    return f"{sh} 股"
+
+
+def _signal_email_html(sig: dict, title: str) -> str:
+    buy = sig["side"] == "BUY_T"
+    accent = _EMAIL_COLORS["red"] if buy else _EMAIL_COLORS["green"]
+    tint, border = ("#FEF3F2", "#FECDCA") if buy else ("#ECFDF3", "#A6F4C5")
+    side_label = "BUY_T · 正T低吸（先买后卖）" if buy else "SELL_T · 倒T高抛（先卖后买）"
+    code = sig.get("code")
+    price = float(sig["price"])
+    target = float(sig["target"])
+    stop = float(sig["stop"])
+    tp = target / price - 1
+    sl = stop / price - 1
+    if sig.get("win_rate") is not None:
+        sample = "样本外" if sig.get("out_of_sample") else "规则回放"
+        hist = f"{sig['win_rate']:.0%}（{sig.get('hist_n') or 0} 次，{sample}）"
+    else:
+        hist = "暂无历史样本"
+    items = [
+        ("触发算子", sig.get("op") or "--"),
+        ("止盈/接回价", f"{_fmt_price(target, code)}（{tp:+.2%}）"),
+        ("止损价", f"{_fmt_price(stop, code)}（{sl:+.2%}）"),
+    ]
+    if sig.get("breakeven_price") is not None:
+        items.append(("真实保本微盈位", _fmt_price(sig.get("breakeven_price"), code)))
+    items.extend([
+        ("有效至", sig.get("valid_until") or "--"),
+        ("VWAP 偏离", f"{float(sig.get('dev') or 0):+.2%}"),
+        ("落后龙头", f"{float(sig.get('spread') or 0):+.2%}"),
+        ("历史胜率", hist),
+    ])
+    if sig.get("shares"):
+        amt = float(sig.get("notional") or (price * int(sig["shares"])))
+        items.append(("建议做T仓位", f"{_qty_text(sig['shares'])} · 约 ¥{amt:,.0f}"))
+    if sig.get("cost_pct") is not None:
+        fee_desc = "ETF免印花税，限价0滑点" if costs.is_etf(code) else "万五最低5元+印花税，限价0滑点"
+        items.append(("估算往返成本", f"{float(sig['cost_pct']):.2%}（{fee_desc}）"))
+    tail = (
+        f"成交后立即挂好 {_fmt_price(target, code)} 的{'卖出' if buy else '买入'}限价单（0滑点）；"
+        f"硬止损 {_fmt_price(stop, code)}；若暂未在网页点确认，系统将先按触发价自动参考跟踪并推送动态改挂/保本提醒。"
+    )
+    body = (
+        _email_hero(accent, tint, border, side_label, _fmt_price(price, code), str(int(sig.get("score") or 0)))
+        + _email_grid(items)
+        + '<div style="font-size:12px;color:#667085;line-height:1.6;margin-top:8px;">'
+          '历史胜率为本地分钟回放口径，不含五档盘口；样本少时仅作参考。</div>'
+        + _email_quote("AI 判词", sig.get("reason") or "--", accent)
+        + _email_action("现在要做的", tail)
+    )
+    return _email_shell(title, accent, body, preheader=f"{side_label} {sig['name']} {sig['code']} 触发价 {_fmt_price(price, code)}")
+
+
+def _warn_email_html(sig: dict, title: str) -> str:
+    ai_ok = bool(sig.get("ai_approved"))
+    accent = _EMAIL_COLORS["orange"]
+    eyebrow = "规则已触发 · AI 已认可，等待复核" if ai_ok else "规则已触发 · AI 评分不足，需人工判断"
+    code = sig.get("code")
+    price = float(sig["price"])
+    target = float(sig["target"]) if sig.get("target") is not None else None
+    stop = float(sig["stop"]) if sig.get("stop") is not None else None
+    items = [
+        ("触发算子", sig.get("op") or "--"),
+        ("默认止盈价", _fmt_price(target, code) if target is not None else "--"),
+        ("默认止损价", _fmt_price(stop, code) if stop is not None else "--"),
+    ]
+    if sig.get("breakeven_price") is not None:
+        items.append(("真实保本微盈位", _fmt_price(sig.get("breakeven_price"), code)))
+    items.extend([
+        ("有效至", sig.get("valid_until") or "--"),
+        ("VWAP 偏离", f"{float(sig.get('dev') or 0):+.2%}"),
+        ("落后龙头", f"{float(sig.get('spread') or 0):+.2%}"),
+    ])
+    if sig.get("shares"):
+        amt = float(sig.get("notional") or (price * int(sig["shares"])))
+        items.append(("建议做T仓位", f"{_qty_text(sig['shares'])} · 约 ¥{amt:,.0f}"))
+    if ai_ok:
+        note = (
+            f"复核原因：{sig.get('soft_reason') or '价格小幅漂移或跨分钟波动'}\n"
+            f"AI 判词：{sig.get('reason') or '--'}\n"
+            "规则与 AI 均认可方向，但触发了追价/时效复核拦截。"
+        )
+        action = (
+            "回到工作台，在【仍按规则确认】或「06 今日信号」点【我跟了这笔】填成交价与手数即可开启陪跑。\n"
+            f"参考有效截止：{sig.get('valid_until') or '--'}；不要直接按邮件价格追单。"
+        )
+    else:
+        note = (
+            f"AI 提示：{sig.get('reason') or '评分低于自动放行线'}\n"
+            "量化硬规则已全部达标，但 AI 评分低于阈值，未自动放行。"
+        )
+        action = (
+            "回到工作台，在【忽略AI · 我已成交】或「06 今日信号」点【我跟了这笔】填成交价与手数即可开启陪跑。\n"
+            f"参考有效截止：{sig.get('valid_until') or '--'}；不要直接按邮件价格追单。"
+        )
+    body = (
+        _email_hero(accent, "#FFFAEB", "#FEDF89", eyebrow, _fmt_price(price, code),
+                    str(int(sig.get("score") or 0)), score_label="AI 评分")
+        + _email_grid(items)
+        + _email_quote("为什么需要你看一眼", note, accent)
+        + _email_action("这不是自动放行信号", action)
+    )
+    return _email_shell(title, accent, body, preheader=f"规则预警 {sig['name']} {sig['code']} 触发价 {_fmt_price(price, code)}")
+
+
+def _plain_email_html(title: str, text: str, color: str) -> str:
+    accent = _EMAIL_COLORS.get(color, _EMAIL_COLORS["blue"])
+    body_text = text
+    if body_text.startswith(title):
+        body_text = body_text[len(title):].lstrip("\n")
+    body = (
+        f'<div style="font-size:15px;line-height:1.9;color:#344054;white-space:pre-line;">{_h(body_text)}</div>'
+    )
+    return _email_shell(title, accent, body, preheader=body_text[:80])
+
+
+def _fmt_price(val, code: str | None = None) -> str:
+    try:
+        dec = costs.tick_decimals(code)
+        return f"¥{float(val):.{dec}f}"
+    except (TypeError, ValueError):
+        return "--"
+
+
+def _exit_alert_email_html(info: dict, email_title: str) -> str:
+    color = str(info.get("color") or "blue")
+    accent = _EMAIL_COLORS.get(color, _EMAIL_COLORS["blue"])
+    tint_map = {
+        "red": ("#FEF3F2", "#FECDCA"),
+        "orange": ("#FFFAEB", "#FEDF89"),
+        "green": ("#ECFDF3", "#ABEFC6"),
+        "grey": ("#F2F4F7", "#D0D5DD"),
+        "blue": ("#EFF8FF", "#B2DDFF"),
+    }
+    tint, border = tint_map.get(color, tint_map["blue"])
+    code = info.get("code")
+    side_cn = "正T先买后卖" if info.get("side") == "BUY_T" else "倒T先卖后买"
+    eyebrow = f"{info.get('badge') or '持仓动态出场'} · {side_cn} · {info.get('op') or '--'}"
+    hero_price = _fmt_price(info.get("hero_price") or info.get("price"), code)
+    net_pct = info.get("net_pct")
+    score_text = f"{float(net_pct):+.2%}" if net_pct is not None else (str(info.get("stage_label") or "陪跑中"))
+    score_label = "当前净浮盈" if net_pct is not None else "持仓状态"
+
+    items: list[tuple[str, str]] = [
+        ("当前现价 / 成交成本", f"{_fmt_price(info.get('price'), code)} / {_fmt_price(info.get('fill'), code)}"),
+    ]
+    if info.get("shares"):
+        items.append(("持仓仓位", _qty_text(info["shares"])))
+    if info.get("hang_price") is not None:
+        items.append(("当前券商挂单价", _fmt_price(info.get("hang_price"), code)))
+    if info.get("suggested_hang") is not None:
+        items.append(("建议改挂新价格", _fmt_price(info.get("suggested_hang"), code)))
+    if info.get("active_stop") is not None:
+        lbl = "动态保本/追踪防守线" if info.get("breakeven_armed") or info.get("mode") == "trailing" else "初始硬止损线"
+        items.append((lbl, _fmt_price(info.get("active_stop"), code)))
+    if info.get("breakeven_price") is not None:
+        fee_s = f"（真实费率 {float(info['cost_pct']):.2%}）" if info.get("cost_pct") is not None else ""
+        items.append(("真实保本微盈位", f"{_fmt_price(info.get('breakeven_price'), code)}{fee_s}"))
+    if info.get("peak_price") is not None and info.get("peak_fav_pct") is not None:
+        items.append(("持仓最高浮盈", f"+{float(info['peak_fav_pct']):.2%}（{_fmt_price(info.get('peak_price'), code)}）"))
+
+    action_text = str(info.get("action_text") or info.get("text") or "")
+    body = (
+        _email_hero(accent, tint, border, eyebrow, hero_price, score_text, score_label=score_label)
+        + _email_grid(items)
+        + _email_action(str(info.get("action_title") or "现在怎么做"), action_text)
+    )
+    pre = f"{info.get('name', '')} {code or ''} · {info.get('badge') or '持仓提醒'} · {hero_price}"
+    return _email_shell(email_title, accent, body, preheader=pre)
+
+
+def exit_alert_message(info: dict) -> dict:
+    """持仓陪跑「先挂再纠正」全流程邮件/卡片消息（预挂建仓、保本锁定、改挂建议、转追踪、移动/保护止盈、止损）。"""
+    code = info.get("code") or ""
+    name = info.get("name") or code
+    title = str(info.get("title") or f"📌 {name} ({code}) 持仓动态提醒")
+    color = str(info.get("color") or "blue")
+    text = str(info.get("text") or "")
+    side_cn = "正T" if info.get("side") == "BUY_T" else "倒T"
+    lines = [
+        title,
+        f"标的：{name} ({code}) · {side_cn} · 成本 {_fmt_price(info.get('fill'), code)}"
+        + (f" · {_qty_text(info['shares'])}" if info.get("shares") else ""),
+    ]
+    if info.get("price"):
+        lines.append(f"现价：{_fmt_price(info.get('price'), code)}")
+    if info.get("hang_price") is not None:
+        lines.append(f"当前挂单价：{_fmt_price(info.get('hang_price'), code)}")
+    if info.get("suggested_hang") is not None:
+        lines.append(f"建议改挂价：{_fmt_price(info.get('suggested_hang'), code)}")
+    if info.get("active_stop") is not None:
+        lines.append(f"动态防守线：{_fmt_price(info.get('active_stop'), code)}")
+    if info.get("breakeven_price") is not None:
+        fee_s = f"（真实费率 {float(info['cost_pct']):.2%}）" if info.get("cost_pct") is not None else ""
+        lines.append(f"保本微盈位：{_fmt_price(info.get('breakeven_price'), code)}{fee_s}")
+    lines.append(f"建议动作：{text}")
+    full_text = "\n".join(lines)
+    card = {"msg_type": "interactive", "card": {
+        "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
+        "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": full_text}}],
+    }}
+    email_subject = str(info.get("email_subject") or title)
+    email_title = f"{info.get('badge') or '持仓陪跑'} · {name} {code}"
+    return {
+        "title": title,
+        "text": full_text,
+        "feishu": card,
+        "email_subject": email_subject,
+        "email_html": _exit_alert_email_html(info, email_title),
+    }
 
 
 def email_ready(cfg: dict) -> bool:
@@ -45,6 +392,9 @@ def signal_message(sig: dict) -> dict:
     """sig: name, code, side, price, target, stop, dev, spread, win_rate, hist_n, score, reason, op, valid_until"""
     buy = sig["side"] == "BUY_T"
     title = f"🎯 [{'正T低吸信号' if buy else '倒T高抛信号'}] {sig['name']} ({sig['code']})"
+    side_label = "正T低吸" if buy else "倒T高抛"
+    email_title = f"{side_label} · {sig['name']} {sig['code']}"
+    email_subject = f"【{side_label}】{sig['name']} {sig['code']} · ¥{sig['price']:.2f} · AI {sig['score']}"
     hist = (f"{sig['win_rate']:.0%}（{sig['hist_n']}次样本）" if sig.get("win_rate") is not None
             else "暂无历史样本")
     sample = "样本外" if sig.get("out_of_sample") else "样本内/规则回放"
@@ -58,11 +408,14 @@ def signal_message(sig: dict) -> dict:
     ]
     if sig.get("shares"):
         amt = float(sig.get("notional") or (float(sig["price"]) * int(sig["shares"])))
-        fields.append(("建议做T股数", f"{int(sig['shares'])} 股（约 ¥{amt:,.0f}）"))
+        fields.append(("建议做T仓位", f"{_qty_text(sig['shares'])}（约 ¥{amt:,.0f}）"))
+    if sig.get("breakeven_price") is not None:
+        fields.append(("真实保本微盈位", _fmt_price(sig.get("breakeven_price"), sig.get("code"))))
     if sig.get("cost_pct") is not None:
         basis = (f"按 ¥{sig['notional']:,.0f} 名义金额" if sig.get("notional")
                  else "按默认 2 万元名义金额")
-        fields.append(("估算往返成本", f"{sig['cost_pct']:.2%}（{basis}，含佣金/印花税/滑点）"))
+        fee_desc = "ETF免印花税，限价挂单0滑点" if costs.is_etf(sig.get("code")) else "含佣金/印花税/过户费"
+        fields.append(("估算往返成本", f"{sig['cost_pct']:.2%}（{basis}，{fee_desc}）"))
     tail = (f"成交后请立即挂好 ¥{sig['target']:.2f} 的{'卖出' if buy else '买入'}条件单；"
             f"失效价 ¥{sig['stop']:.2f}；{sig['valid_until']} 前没成交就放弃，绝不追。")
     text_lines = [title, f"算子：{sig['op']}"] + [f"{k}：{v}" for k, v in fields] + \
@@ -77,14 +430,16 @@ def signal_message(sig: dict) -> dict:
                                     "content": f"**💡 AI 实时判词（{sig['op']}）**：\n{sig['reason']}\n*（铁律：{tail}）*"}},
             {"tag": "note", "elements": [{"tag": "plain_text", "content": "提醒信号，不是投资建议；下不下单你决定"}]},
         ]}}
-    return {"title": title, "text": "\n".join(text_lines), "feishu": card}
+    return {"title": title, "text": "\n".join(text_lines), "feishu": card,
+            "email_subject": email_subject, "email_html": _signal_email_html(sig, email_title)}
 
 
 def plain_message(title: str, text: str, color: str = "blue") -> dict:
     card = {"msg_type": "interactive", "card": {
         "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
         "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": text}}]}}
-    return {"title": title, "text": f"{title}\n{text}", "feishu": card}
+    return {"title": title, "text": f"{title}\n{text}", "feishu": card,
+            "email_subject": title, "email_html": _plain_email_html(title, text, color)}
 
 
 def rule_warn_message(sig: dict) -> dict:
@@ -95,6 +450,9 @@ def rule_warn_message(sig: dict) -> dict:
         title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI {sig['score']}分待复核] {sig['name']} ({sig['code']}) ¥{sig['price']:.2f}"
     else:
         title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI预警 {sig['score']}分] {sig['name']} ({sig['code']}) ¥{sig['price']:.2f}"
+    warn_label = "规则复核" if ai_ok else "规则预警"
+    email_title = f"{warn_label} · {sig['name']} {sig['code']}"
+    email_subject = f"【{warn_label}】{sig['name']} {sig['code']} · ¥{sig['price']:.2f} · AI {sig['score']}"
     fields = [
         ("触发算子", sig["op"]),
         ("当前触发价", f"¥{sig['price']:.2f}"),
@@ -105,7 +463,9 @@ def rule_warn_message(sig: dict) -> dict:
     ]
     if sig.get("shares"):
         amt = float(sig.get("notional") or (float(sig["price"]) * int(sig["shares"])))
-        fields.append(("建议做T股数", f"{int(sig['shares'])} 股（约 ¥{amt:,.0f}）"))
+        fields.append(("建议做T仓位", f"{_qty_text(sig['shares'])}（约 ¥{amt:,.0f}）"))
+    if sig.get("breakeven_price") is not None:
+        fields.append(("真实保本微盈位", _fmt_price(sig.get("breakeven_price"), sig.get("code"))))
     if ai_ok:
         note_txt = (
             f"复核原因：{sig.get('soft_reason') or '价格小幅漂移或跨分钟波动'}\n"
@@ -128,7 +488,8 @@ def rule_warn_message(sig: dict) -> dict:
             {"tag": "hr"},
             {"tag": "div", "text": {"tag": "lark_md", "content": note_txt}},
         ]}}
-    return {"title": title, "text": "\n".join(text_lines), "feishu": card}
+    return {"title": title, "text": "\n".join(text_lines), "feishu": card,
+            "email_subject": email_subject, "email_html": _warn_email_html(sig, email_title)}
 
 
 # --------------------------------------------------------------------------- #
@@ -143,22 +504,32 @@ def _echo(text: str) -> None:
         print(text.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
 
-def _email_attempts(port: int) -> list[tuple[int, bool]]:
-    """构造 SMTP 发送尝试顺序：首选配置端口，瞬时失败后重试一次并自动备选 465/587。"""
+_LAST_GOOD_SMTP: dict[str, tuple[int, bool, float]] = {}
+_SMTP_CACHE_TTL_SEC = 1800.0
+_SMTP_TIMEOUT_SEC = 6.0
+
+
+def _email_attempts(port: int, preferred: tuple[int, bool] | None = None) -> list[tuple[int, bool]]:
+    """构造 SMTP 发送尝试顺序：首次失败立即切换 465/587 备选端口，避免在同一阻塞端口连续卡死 20~30 秒。"""
     use_ssl = (port == 465)
-    attempts = [(port, use_ssl), (port, use_ssl)]
-    if port == 587:
-        attempts.append((465, True))
-    elif port == 465:
-        attempts.append((587, False))
-    return attempts
+    alt = (465, True) if port == 587 else ((587, False) if port == 465 else None)
+    seq: list[tuple[int, bool]] = []
+    if preferred is not None:
+        seq.append(preferred)
+    if (port, use_ssl) not in seq:
+        seq.append((port, use_ssl))
+    if alt is not None and alt not in seq:
+        seq.append(alt)
+    # 两个端口都失败时再给首选端口最后一次瞬时重试机会
+    seq.append(seq[0])
+    return seq
 
 
 def _send_email_once(host: str, port: int, use_ssl: bool, user: str, code: str, m: EmailMessage) -> None:
     if use_ssl:
-        server = smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context())
+        server = smtplib.SMTP_SSL(host, port, timeout=_SMTP_TIMEOUT_SEC, context=ssl.create_default_context())
     else:
-        server = smtplib.SMTP(host, port, timeout=10)
+        server = smtplib.SMTP(host, port, timeout=_SMTP_TIMEOUT_SEC)
         server.ehlo()
         server.starttls(context=ssl.create_default_context())
         server.ehlo()
@@ -167,6 +538,9 @@ def _send_email_once(host: str, port: int, use_ssl: bool, user: str, code: str, 
         server.send_message(m)
     finally:
         try:
+            sock = getattr(server, "sock", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                sock.settimeout(2.0)
             server.quit()
         except Exception:
             if hasattr(server, "close"):
@@ -177,7 +551,7 @@ def _send_email_once(host: str, port: int, use_ssl: bool, user: str, code: str, 
 
 
 def _send_email(cfg: dict, msg: dict) -> dict:
-    """QQ 邮箱 SMTP：授权码不是登录密码；默认端口失败时自动重试并在 465(SSL)/587(STARTTLS) 间切换兜底。"""
+    """QQ 邮箱 SMTP：授权码不是登录密码；默认端口失败时立即在 587(STARTTLS)/465(SSL) 间切换并缓存健康端口 30 分钟。"""
     p = cfg.get("push", {})
     t0 = datetime.now()
     user = str(p.get("email_user") or "").strip()
@@ -185,22 +559,30 @@ def _send_email(cfg: dict, msg: dict) -> dict:
     to = str(p.get("email_to") or user).strip()
     host = str(p.get("email_smtp_host") or "smtp.qq.com").strip()
     try:
-        port = int(p.get("email_smtp_port") or 465)
+        port = int(p.get("email_smtp_port") or 587)
     except (TypeError, ValueError):
-        port = 465
+        port = 587
     ok, err = False, ""
     if not (user and code and to):
         err = "邮箱未配置完整"
     else:
         m = EmailMessage()
-        m["Subject"] = msg["title"]
+        m["Subject"] = msg.get("email_subject") or msg["title"]
         m["From"] = user
         m["To"] = to
+        m["Date"] = formatdate(localtime=True)
         m.set_content(msg["text"])
-        attempts = _email_attempts(port)
+        if msg.get("email_html"):
+            m.add_alternative(str(msg["email_html"]), subtype="html")
+        cached = _LAST_GOOD_SMTP.get(host)
+        preferred = None
+        if cached is not None and (time.monotonic() - cached[2]) < _SMTP_CACHE_TTL_SEC:
+            preferred = (cached[0], cached[1])
+        attempts = _email_attempts(port, preferred=preferred)
         for idx, (try_port, try_ssl) in enumerate(attempts):
             try:
                 _send_email_once(host, try_port, try_ssl, user, code, m)
+                _LAST_GOOD_SMTP[host] = (try_port, try_ssl, time.monotonic())
                 if idx > 0:
                     logger.info("推送 QQ邮箱 在第 %d 次尝试（%s:%s）成功", idx + 1, host, try_port)
                 ok, err = True, ""
@@ -210,8 +592,10 @@ def _send_email(cfg: dict, msg: dict) -> dict:
                 break
             except Exception as exc:
                 err = f"{type(exc).__name__}: {str(exc)[:80]}"
+                if cached and (try_port, try_ssl) == (cached[0], cached[1]):
+                    _LAST_GOOD_SMTP.pop(host, None)
                 if idx + 1 < len(attempts):
-                    time.sleep(0.4)
+                    time.sleep(0.25)
     if not ok:
         logger.warning("推送 QQ邮箱 失败: %s", err)
     return {"channel": NAMES["email"], "ok": ok, "error": err,

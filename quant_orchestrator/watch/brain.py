@@ -204,3 +204,109 @@ def ask(context: str, cfg: dict) -> tuple[str, str]:
                 continue
             break
     return "", last
+
+
+EXIT_REVIEW_PROMPT = """你是一位实战派A股日内做T持仓管理顾问，用户已实盘成交并处于持仓待了结状态。
+系统底层的硬止损、保本线和移动回吐线由纯规则 3 秒自动盯盘守护，你只提供当前盘面的【出场节奏复核建议】，帮助用户判断是否应该改挂单价或切入移动追踪：
+
+可选动作（四选一）：
+- "HOLD"：继续按当前挂单/追踪计划持有；
+- "AMEND_HANG"：冲高受阻或走弱，建议撤原挂单并微调改挂到 suggested_price（给出合理限价，不得劣于保本位，除非明显破位止损前减损）；
+- "SWITCH_TRAIL"：脉冲很强且板块共振，建议撤原固定挂单，切入移动止盈追踪吃大波段；
+- "TAKE_PROFIT"：当前动能明显见顶/反转，建议直接按现价落袋了结。
+
+只输出一个 JSON 对象：
+{{"action": "HOLD"|"AMEND_HANG"|"SWITCH_TRAIL"|"TAKE_PROFIT",
+ "suggested_price": 建议改挂价数字或null,
+ "confidence": 0到100的整数,
+ "reason": "35字以内核心盘面理由"}}"""
+
+
+def build_exit_context(now_hm: str, profile: dict, pos: dict, row: dict, quote: dict) -> str:
+    buy = pos.get("side") == "BUY_T"
+    px = float(quote.get("最新价") or row.get("close") or pos.get("fill") or 0)
+    fill = float(pos.get("fill") or 0)
+    fav = ((px / fill - 1.0) if buy else (1.0 - px / fill)) if (fill > 0 and px > 0) else 0.0
+    cost_pct = float(pos.get("cost_pct") or 0.0)
+    a = profile.get("anchors") or {}
+    lines = [
+        f"当前时间：{now_hm}",
+        f"持仓标的：{profile.get('stock_name', pos.get('code'))}（{'正T 先买后卖' if buy else '倒T 先卖后买'} · 入场算子 {pos.get('op') or '--'}）",
+        f"【持仓现状】成交成本 {fill:.3f}，现价 {px:.3f}（毛浮盈 {fav:+.2%}，真实往返费率 {cost_pct:.2%}，净约 {fav - cost_pct:+.2%}）；"
+        f"持仓最高浮盈 +{float(pos.get('peak_fav_pct') or 0):.2%}（{pos.get('peak_price')} @ {str(pos.get('peak_at') or '')[11:19]}）",
+        f"【当前计划】模式 {pos.get('mode', 'prehang')} / 阶段 {pos.get('stage_label', pos.get('stage', '--'))}；"
+        f"当前挂单价 {pos.get('hang_price')}，保本微盈位 {pos.get('breakeven_price')}（{'已锁定' if pos.get('breakeven_armed') else '未激活'}），"
+        f"当前防守线 {pos.get('active_stop')}，原硬止损 {pos.get('stop')}",
+        f"【本股分时】涨跌 {_f(row.get('chg'))}，偏离VWAP {_f(row.get('dev'))}（VWAP {_f(row.get('vwap'), '{:.3f}')}），"
+        f"1分钟RSI {_f(row.get('rsi'), '{:.0f}')}，3分钟涨速 {_f(row.get('speed3'))}，距日高 {_f(row.get('pullback'))}",
+        f"【板块联动】{a.get('leader_name', '龙头')} 涨跌 {_f(row.get('l_chg'))} / 3分 {_f(row.get('l_speed3'))}（{_corr_tag(row.get('l_corr'))}）；"
+        f"{a.get('sector_etf_name', 'ETF')} 涨跌 {_f(row.get('e_chg'))} / 5分 {_f(row.get('e_speed5'))}（{_corr_tag(row.get('e_corr'))}）；"
+        f"{a.get('market_index_name', '大盘')} 涨跌 {_f(row.get('i_chg'))} / 5分 {_f(row.get('i_speed5'))}",
+    ]
+    book = quote.get("五档") or {}
+    if book:
+        bid = " ".join(f"{p}/{v}" for p, v in book.get("买", [])[:3])
+        ask = " ".join(f"{p}/{v}" for p, v in book.get("卖", [])[:3])
+        lines.append(f"【盘口】买一~三 {bid}；卖一~三 {ask}")
+    lines.append("\n请给出出场复核 JSON。")
+    return "\n".join(lines)
+
+
+def parse_exit(raw: str) -> dict:
+    text = (raw or "").strip()
+    try:
+        d = json.loads(text[text.find("{"): text.rfind("}") + 1])
+    except (ValueError, TypeError):
+        return {"action": "HOLD", "suggested_price": None, "confidence": 0,
+                "reason": "", "note": "AI 出场复核回复不是 JSON"}
+    action = str(d.get("action") or "HOLD").strip().upper()
+    if action not in ("HOLD", "AMEND_HANG", "SWITCH_TRAIL", "TAKE_PROFIT"):
+        action = "HOLD"
+    try:
+        conf = max(0, min(100, int(round(float(d.get("confidence") or 0)))))
+    except (TypeError, ValueError):
+        conf = 0
+    sug = None
+    if d.get("suggested_price") is not None:
+        try:
+            v = float(d["suggested_price"])
+            if v > 0:
+                sug = v
+        except (TypeError, ValueError):
+            sug = None
+    return {
+        "action": action,
+        "suggested_price": sug,
+        "confidence": conf,
+        "reason": str(d.get("reason") or "")[:80],
+        "note": "",
+    }
+
+
+def ask_exit(context: str, cfg: dict) -> tuple[str, str, str]:
+    """调用可选独立的 `exit_ai_model`（留空则沿用正式裁判 `model`）做持仓出场复核。"""
+    ok, err = llm.available(cfg)
+    if not ok:
+        return "", err, ""
+    use_model = str(cfg.get("exit_ai_model") or "").strip() or str(cfg.get("model") or "")
+    last = ""
+    for attempt in range(2):
+        try:
+            client = llm.client(cfg, timeout=float(cfg.get("ai_timeout_sec", 30)))
+            resp = client.chat.completions.create(
+                model=use_model, temperature=0.1,
+                max_tokens=min(int(cfg.get("ai_max_tokens", 1200)), 1200),
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": EXIT_REVIEW_PROMPT},
+                    {"role": "user", "content": context},
+                ],
+            )
+            return resp.choices[0].message.content or "", "", use_model
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {str(exc)[:100]}"
+            if attempt == 0 and _retryable(exc):
+                time.sleep(0.5)
+                continue
+            break
+    return "", last, use_model

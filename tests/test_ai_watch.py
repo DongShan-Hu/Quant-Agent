@@ -13,7 +13,7 @@ import pytest
 
 from quant_orchestrator.adapters import tencent_spot as tspot
 from quant_orchestrator.paper import fees
-from quant_orchestrator.watch import brain, engine as eng, history, indicators, journal, llm, notify, rules, settings
+from quant_orchestrator.watch import brain, costs, engine as eng, history, indicators, journal, llm, notify, rules, server as srv, settings
 
 
 def _cfg():
@@ -85,10 +85,86 @@ def test_from_tencent_converts_cumulative_volume():
     assert out["volume"].tolist() == [1000.0, 2000.0]   # 手 → 股，累计 → 每分钟
 
 
+def test_from_tencent_keeps_share_volume_for_star_anchor():
+    m = pd.DataFrame({"time": ["0930", "0931", "1500"],
+                      "price": [900.0, 905.0, 904.8],
+                      "cum_volume": [100.0, 300.0, 500.0],
+                      "cum_amount": [90000.0, 271000.0, 452400.0]})
+    out = indicators.from_tencent(m, "2026-11-17")
+    assert out["volume"].tolist() == [100.0, 200.0, 200.0]
+    assert out["amount"].tolist() == [90000.0, 181000.0, 181400.0]
+    ind = indicators.add(out)
+    assert ind["vwap"].iloc[-1] == pytest.approx(904.8)
+
+
+def test_daily_digest_is_idempotent_after_restart(tmp_path):
+    cfg = _cfg()
+    db = journal.conn(tmp_path / "digest.db")
+    journal.add_push_log(db, "2026-11-17 15:05:01", "📊 2026-11-17 做T日小结",
+                         [{"channel": "QQ邮箱", "ok": True, "error": "", "ms": 100}])
+    e = eng.Engine(cfg, db=db)
+    assert e._daily_digest_already_sent("2026-11-17") is True
+    assert e._daily_digest_already_sent("2026-11-18") is False
+
+
+def test_daily_digest_claim_is_atomic_and_failure_can_retry(tmp_path):
+    db = journal.conn(tmp_path / "digest_claim.db")
+    now = datetime(2026, 11, 17, 15, 5)
+    date, title = "2026-11-17", "📊 2026-11-17 做T日小结"
+    assert journal.claim_daily_digest(db, date, title, "body", now) is True
+    assert journal.claim_daily_digest(db, date, title, "body", now) is False   # 发送中，不能并发抢
+    journal.finish_daily_digest(db, date, False, "smtp timeout", now)
+    assert journal.daily_digest(db, date)["state"] == "failed"
+    assert journal.claim_daily_digest(db, date, title, "body", now + timedelta(seconds=1)) is True
+    journal.finish_daily_digest(db, date, True, "", now + timedelta(seconds=2))
+    row = journal.daily_digest(db, date)
+    assert row["state"] == "sent" and row["sent_at"]
+    assert journal.claim_daily_digest(db, date, title, "body", now + timedelta(minutes=10)) is False
+
+
+def test_daily_digest_end_of_day_sends_once_across_two_engines(tmp_path, monkeypatch):
+    from quant_orchestrator.watch import replay
+
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+    monkeypatch.setattr(history, "calibrate", lambda cfg, fetch=True: {})
+    monkeypatch.setattr(replay, "grade_forwards", lambda *a, **k: None)
+    db = journal.conn(tmp_path / "digest_two_engines.db")
+    journal.add_signal(
+        db, ts="2026-11-17 10:00:00", date="2026-11-17", code="002555", name="三七互娱",
+        op="急跌错杀", side="BUY_T", price=16.0, target=16.18, stop=15.76,
+        approved=1, graded=0, state="PENDING", cost_pct=0.003,
+    )
+    e1, e2 = eng.Engine(_cfg(), db=db), eng.Engine(_cfg(), db=db)
+    try:
+        e1.new_day("2026-11-17")
+        e2.new_day("2026-11-17")
+        e1.grade_date = lambda date: (1, 1)
+        e2.grade_date = lambda date: (1, 1)
+        e1.end_of_day(datetime(2026, 11, 17, 15, 6))
+        e2.end_of_day(datetime(2026, 11, 17, 15, 7))
+        assert sum("做T日小结" in m["title"] for m in sent) == 1
+        assert journal.daily_digest(db, "2026-11-17")["state"] == "sent"
+    finally:
+        e1.close()
+        e2.close()
+
+
+def test_digest_upgrade_seeds_sent_baseline_from_push_log(tmp_path):
+    db = journal.conn(tmp_path / "digest_seed.db")
+    title = "📊 2026-11-17 做T日小结"
+    journal.add_push_log(db, "2026-11-17 15:05:01", title,
+                         [{"channel": "Server酱", "ok": True, "error": "", "ms": 80}])
+    seeded = journal.seed_daily_digest_from_push_log(db, "2026-11-17", title, "historical body")
+    assert seeded and seeded["state"] == "sent"
+    assert journal.claim_daily_digest(db, "2026-11-17", title, "historical body",
+                                      datetime(2026, 11, 17, 20, 40)) is False
+
+
 def test_minute_fetch_falls_back_when_web_host_is_blocked(monkeypatch):
     calls = []
 
-    def fake(url, encoding="utf-8"):
+    def fake(url, encoding="utf-8", timeout=5):
         calls.append(url)
         if "//ifzq.gtimg.cn" in url:              # 主域名被 501 拦截
             raise OSError("HTTP 501")
@@ -319,12 +395,15 @@ def test_confirm_then_target_hit_is_done_for_today(engine):
 
 
 def test_buy_stop_is_hard_even_without_leader_dive(engine):
-    """PDF 的 -1.5% 是硬止损：龙头没跳水也要认亏，不能把亏损拖到尾盘。"""
+    """PDF 的 -1.5% 是硬止损：龙头没跳水也要认亏，不能把亏损拖到尾盘（D-032 2A 触发后进入待确认平仓，确认后落库止损）。"""
     r, sid = _approve(engine)
     engine.confirm(sid, 16.0, now=datetime(2026, 11, 11, 10, 0, 30))
     engine.quotes["002555"]["最新价"] = 15.70
     r.row["l_speed5"] = 0.002                      # 龙头还在涨
     engine.manage(datetime(2026, 11, 11, 10, 30))
+    assert r.state == "IN_POSITION" and r.position["pending_close"]["reason"] == "止损"
+    assert "止损" in engine.sent[-1]["title"]
+    assert engine.close_manual(sid, 15.70, now=datetime(2026, 11, 11, 10, 31)) == "ok"
     assert r.state == "DONE_TODAY" and journal.get_signal(engine.db, sid)["state"] == "止损"
 
 
@@ -409,6 +488,8 @@ def test_restart_restores_open_position_and_keeps_stop_guard(engine):
     assert r2.state == "IN_POSITION" and r2.position["fill"] == pytest.approx(16.0)
     e2.quotes = {"002555": {"最新价": 15.70}}
     e2.manage(datetime(2026, 11, 11, 10, 30))
+    assert r2.state == "IN_POSITION" and r2.position["pending_close"]["reason"] == "止损"
+    assert e2.close_manual(sid, 15.70, now=datetime(2026, 11, 11, 10, 31)) == "ok"
     assert r2.state == "DONE_TODAY" and journal.get_signal(engine.db, sid)["state"] == "止损"
 
 
@@ -596,11 +677,12 @@ def test_on_verdict_rejects_price_drift_and_lost_operator(engine):
 
 def test_confirm_uses_actual_fill_notional_for_cost(engine):
     r, sid = _approve(engine)
-    assert engine.confirm(sid, 10.0, 1000, now=datetime(2026, 11, 11, 10, 0, 30)) == "ok"
+    assert engine.confirm(sid, 10.0, 500, now=datetime(2026, 11, 11, 10, 0, 30)) == "ok"
     s = journal.get_signal(engine.db, sid)
-    assert s["notional"] == pytest.approx(10000.0)
-    assert s["cost_pct"] == pytest.approx(fees.round_trip_pct(10000.0))
-    assert s["cost_pct"] > 0.003                      # 比 2 万元默认金额更贵
+    assert s["notional"] == pytest.approx(5000.0)
+    # D-030 真实万五最低5元 + 印花税万五 + 过户费万0.2：5000元往返 10+2.5+0.1 = 12.6元 (0.252%)
+    assert s["cost_pct"] == pytest.approx(costs.round_trip_pct(engine.cfg, 10.0, 500, code="002555"))
+    assert s["cost_pct"] > costs.round_trip_pct(engine.cfg, 10.0, 2000, code="002555")  # 5元最低佣金导致小单费率更高
 
 
 def test_confirm_rejects_size_whose_cost_eats_the_target(engine):
@@ -633,7 +715,8 @@ def test_journal_migrates_old_db_and_reports_ungraded(tmp_path):
 
 def test_grade_date_uses_signal_entry_price(engine, monkeypatch):
     # 触发价 16.0，但当天随后只跌到 15.9：用分钟收盘价当成本会算成 0 附近，
-    # 用真实推送价当成本才会算出正确的亏损。
+    # 用真实推送价当成本才会算出正确的亏损（关闭隔夜护栏验证单日立即结算分支）。
+    engine.cfg["overnight_hold_enabled"] = False
     day = _day([15.8, 15.9], start="2026-11-11 10:00").assign(volume=1.0)
     monkeypatch.setattr(history, "load_store", lambda s: day)
     sid = journal.add_signal(engine.db, ts="2026-11-11 10:00:00", date="2026-11-11", code="002555",
@@ -753,7 +836,8 @@ def test_email_push_uses_qq_smtp(monkeypatch):
 
         def send_message(self, m):
             sent["to"], sent["subject"] = m["To"], m["Subject"]
-            sent["body"] = m.get_content()
+            sent["body"] = m.get_body(preferencelist=("plain",)).get_content()
+            sent["html"] = m.get_body(preferencelist=("html",)).get_content()
 
         def quit(self):
             sent["quit"] = True
@@ -767,7 +851,32 @@ def test_email_push_uses_qq_smtp(monkeypatch):
     assert sent["host"] == "smtp.qq.com" and sent["port"] == 465
     assert sent["login"] == ("me@qq.com", "auth-code")
     assert sent["to"] == "me@qq.com" and "测试正文" in sent["body"]
+    assert sent["html"] and "测试正文" in sent["html"] and "QUANT·T0" in sent["html"]
     assert sent["quit"] is True
+
+
+def test_email_signal_has_structured_html_and_short_subject():
+    s = _sig()
+    s.update(shares=1300, notional=20800, cost_pct=0.003)
+    m = notify.signal_message(s)
+    assert m["email_subject"] == "【正T低吸】三七互娱 002555 · ¥16.00 · AI 82"
+    html = m["email_html"]
+    assert "正T低吸 · 三七互娱 002555" in html
+    assert "止盈/接回价" in html and "¥16.18" in html
+    assert "止损价" in html and "¥15.76" in html
+    assert "AI 判词" in html and "板块翻红属错杀" in html
+    assert "现在要做的" in html and "1300 股" in html
+
+
+def test_email_warn_has_review_callout():
+    s = _sig()
+    s.update(ai_approved=False, soft_reason="", score=58)
+    m = notify.rule_warn_message(s)
+    assert m["email_subject"] == "【规则预警】三七互娱 002555 · ¥16.00 · AI 58"
+    html = m["email_html"]
+    assert "规则已触发 · AI 评分不足，需人工判断" in html
+    assert "忽略AI · 我已成交" in html
+    assert "这不是自动放行信号" in html
 
 
 # --------------------------------------------------------------------------- #
@@ -1064,9 +1173,9 @@ def test_hud_chart_and_anchor_payload_enrichment(engine):
     assert s0["chart_preview"] is False
     client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
     html = client.get("/").text
-    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=31" in html and "style.css?v=31" in html
-    assert client.get("/static/app.js?v=31").status_code == 200
-    assert client.get("/static/style.css?v=31").status_code == 200
+    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=40" in html and "style.css?v=40" in html
+    assert client.get("/static/app.js?v=40").status_code == 200
+    assert client.get("/static/style.css?v=40").status_code == 200
     state_resp = client.get("/api/state")
     assert state_resp.status_code == 200
     json.loads(state_resp.text)
@@ -1339,6 +1448,61 @@ def test_journal_report_deducts_round_trip_cost_from_real_ops(tmp_path):
     assert "净均益 +0.70%" in rep and "毛均益 +1.00%" in rep and "累计净盈亏 +140.0 元" in rep
 
 
+def test_journal_report_data_exposes_today_breakdowns_and_estimate(tmp_path):
+    db = journal.conn(tmp_path / "report-data.db")
+    today = datetime.now().strftime("%Y-%m-%d")
+    prev = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    journal.add_signal(
+        db, ts=f"{today} 10:00:00", date=today, code="002555", name="三七互娱",
+        op="急跌错杀", side="BUY_T", price=10.0, ai_score=82, approved=1, graded=1,
+        fill_price=10.0, close_price=10.10, shares=2000, notional=20000.0,
+        cost_pct=0.003, v_result="止盈", v_net=0.007, v_minutes=18,
+    )
+    journal.add_signal(
+        db, ts=f"{today} 10:20:00", date=today, code="002724", name="海洋王",
+        op="脉冲衰竭", side="SELL_T", price=10.0, ai_score=62, approved=1, graded=1,
+        fill_price=10.0, close_price=10.15, shares=2000, notional=20000.0,
+        cost_pct=0.003, v_result="止损", v_net=-0.018, v_minutes=22,
+    )
+    journal.add_signal(
+        db, ts=f"{prev} 10:30:00", date=prev, code="600111", name="北方稀土",
+        op="龙头补涨", side="BUY_T", price=20.0, ai_score=86, approved=1, graded=1,
+        fill_price=20.0, close_price=20.02, shares=1000, notional=20000.0,
+        cost_pct=0.003, v_result="尾盘了结", v_net=-0.001, v_minutes=40,
+    )
+
+    data = journal.report_data(db, since=today)
+    assert data["summary"] == {"wakes": 2, "approved": 2, "graded": 2, "ungraded": 0}
+    assert data["system"]["n"] == 2 and data["system"]["wins"] == 1
+    assert data["system"]["est_pnl"] == pytest.approx(20000.0 * (0.007 - 0.018))
+    assert data["today"]["stats"]["n"] == 2 and len(data["today"]["signals"]) == 2
+    assert {x["op"] for x in data["by_op"]} == {"急跌错杀", "脉冲衰竭"}
+    assert {x["name"] for x in data["by_stock"]} == {"三七互娱", "海洋王"}
+    assert data["ai_buckets"] and data["recent"][0]["est_pnl"] < 0
+    assert data["real"]["n"] == 2 and data["real"]["total_pnl"] < 0
+    assert "按记录仓位估算" in journal.report(db, data=data)
+
+
+def test_api_report_returns_structured_data_and_validates_since(engine):
+    from fastapi.testclient import TestClient
+    from quant_orchestrator.watch import server
+
+    _r, sid = _approve(engine)
+    journal.update_signal(
+        engine.db, sid, graded=1, v_result="止盈", v_net=0.008,
+        v_minutes=12, fill_price=16.0, close_price=16.18,
+    )
+    client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
+    res = client.get("/api/report")
+    assert res.status_code == 200
+    body = res.json()
+    assert "系统信号" in body["text"]
+    assert body["data"]["system"]["n"] == 1
+    assert body["data"]["recent"][0]["id"] == sid
+    assert client.get("/api/report?since=2026-11-11").status_code == 200
+    assert client.get("/api/report?since=2026/11/11").status_code == 400
+
+
 def test_webhook_secrets_masked_and_lan_auth_protects_remote_only(engine):
     from fastapi.testclient import TestClient
     from quant_orchestrator.watch import server
@@ -1504,7 +1668,8 @@ def test_morning_auction_capture_persists_and_switches_live_without_polluting_fr
         }
 
     monkeypatch.setattr(eng.feed, "quotes", fake_quotes)
-    monkeypatch.setattr(eng, "fetch_intraday_minutes", lambda sym: pytest.fail("09:30 前不应抓分钟线"))
+    monkeypatch.setattr(eng, "fetch_intraday_minutes_once",
+                        lambda sym, **kwargs: pytest.fail("09:30 前不应抓分钟线"))
 
     e.tick(datetime(2026, 11, 11, 9, 18))
     # 模拟 5 秒后早盘竞价仍在 3s 高频采样（不应被 60s 休市节流卡死）
@@ -1533,6 +1698,154 @@ def test_morning_auction_capture_persists_and_switches_live_without_polluting_fr
     e2.new_day("2026-11-11")
     pts2 = e2.payload()["stocks"][0]["chart"]
     assert [(round(pt["p"], 2), pt["phase"]) for pt in pts2] == [(10.12, "pre"), (10.15, "pre")]
+
+
+def test_closed_restart_prefers_today_auction_over_previous_day_preview(monkeypatch, tmp_path):
+    cfg = _cfg()
+    cfg["profiles"] = [cfg["profiles"][0]]
+    cfg["trade_cal_path"] = None
+    monkeypatch.setattr(eng.history, "load_store", lambda s: None)
+    monkeypatch.setattr(eng.llm, "available", lambda c: (False, ""))
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "closed_preview.db"))
+    e.date = "2026-11-17"
+    e.phase = "已收盘"
+    r = e.rt["002555"]
+    r.chart = [
+        {"t": eng._hm_ts("2026-11-16", 930), "p": 10.0, "v": 10.0, "vol": 100.0, "up": True, "phase": "open"},
+        {"t": eng._hm_ts("2026-11-16", 1500), "p": 10.2, "v": 10.1, "vol": 100.0, "up": True, "phase": "close"},
+    ]
+    r.chart_preview = True
+    r.preview_date = "2026-11-16"
+    e.auction_bars[("002555", "2026-11-17")] = {
+        915: {"price": 9.9, "phase": "pre", "chg": -1.0},
+        929: {"price": 9.95, "phase": "pre", "chg": -0.5},
+    }
+
+    pts, is_preview, preview_date = e._compose_payload_chart(r)
+
+    assert is_preview is False
+    assert preview_date is None
+    assert [pt["t"] for pt in pts] == [
+        eng._hm_ts("2026-11-17", 915), eng._hm_ts("2026-11-17", 929),
+    ]
+
+
+def test_chart_refresh_uses_today_frames_and_limit_down_quote(monkeypatch, tmp_path):
+    cfg = _cfg()
+    cfg["profiles"] = [cfg["profiles"][0]]
+    cfg["trade_cal_path"] = None
+    monkeypatch.setattr(eng.history, "load_store", lambda s: None)
+    monkeypatch.setattr(eng.llm, "available", lambda c: (False, ""))
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "chart_today.db"))
+    e.date = "2026-11-17"
+    e.phase = "已收盘"
+    r = e.rt["002555"]
+    r.chart = [{"t": eng._hm_ts("2026-11-16", 1500), "p": 11.71, "v": 13.21,
+                "vol": 100.0, "up": True, "chg": -9.99, "phase": "close"}]
+    r.chart_preview = True
+    r.preview_date = "2026-11-16"
+
+    def frame(prev, closes, is_index=False):
+        times = pd.date_range("2026-11-17 14:58", periods=len(closes), freq="1min")
+        df = pd.DataFrame({
+            "datetime": times,
+            "close": closes,
+            "high": closes,
+            "low": closes,
+            "volume": [1000.0] * len(closes),
+            "amount": [c * 1000.0 for c in closes],
+        })
+        out = indicators.add(df, is_index=is_index, prev_close_today=prev)
+        return out[out["day"] == pd.Timestamp("2026-11-17").date()].reset_index(drop=True)
+
+    e.frames["002555"] = frame(11.71, [10.60, 10.58, 10.54])
+    e.frames["002558"] = frame(22.27, [22.40, 22.35, 22.30])
+    e.frames["sz159869"] = frame(1.135, [1.13, 1.125, 1.12])
+    e.frames["sh000300"] = frame(3979.64, [3970.0, 3972.0, 3976.46], is_index=True)
+    e.quotes = {
+        "002555": {"最新价": 10.54, "昨收": 11.71, "涨跌幅": -9.99, "最高": 11.54,
+                   "最低": 10.54, "成交量_手": 813240, "成交额_万": 87318.0,
+                   "时间": "20261117161430", "五档": {}},
+        "002558": {"最新价": 22.30, "昨收": 22.27, "涨跌幅": 0.13,
+                   "时间": "20261117150000"},
+        "sz159869": {"最新价": 1.12, "昨收": 1.135, "涨跌幅": -1.32,
+                     "时间": "20261117150000"},
+        "sh000300": {"最新价": 3976.46, "昨收": 3979.64, "涨跌幅": -0.08,
+                     "时间": "20261117150000"},
+    }
+
+    e.refresh_charts(datetime(2026, 11, 17, 23, 42))
+    s0 = e.payload()["stocks"][0]
+    assert s0["chart_preview"] is False
+    assert s0["preview_date"] is None
+    assert s0["chart"][0]["t"] >= eng._hm_ts("2026-11-17", 930)
+    last = s0["chart"][-1]
+    assert last["t"] == eng._hm_ts("2026-11-17", 1500)
+    assert last["p"] == pytest.approx(10.54)
+    assert last["chg"] == pytest.approx(-9.99, abs=0.01)
+    assert last["v"] == pytest.approx(10.73705, abs=1e-4)
+    assert last["l"] == pytest.approx(11.71 * 1.0013, rel=1e-4)
+    assert last["ec"] == pytest.approx(-1.32, abs=0.01)
+
+
+def test_chart_quote_tail_advances_past_stale_minute_fetch(monkeypatch, tmp_path):
+    cfg = _cfg()
+    cfg["profiles"] = [cfg["profiles"][0]]
+    cfg["trade_cal_path"] = None
+    monkeypatch.setattr(eng.history, "load_store", lambda s: None)
+    monkeypatch.setattr(eng.llm, "available", lambda c: (False, ""))
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "chart_tail.db"))
+    e.date = "2026-11-17"
+    e.phase = "盘中"
+    df = pd.DataFrame({
+        "datetime": [pd.Timestamp("2026-11-17 13:16")],
+        "close": [10.55], "high": [10.55], "low": [10.55],
+        "volume": [1000.0], "amount": [10550.0],
+    })
+    out = indicators.add(df, prev_close_today=11.71)
+    e.frames["002555"] = out[out["day"] == pd.Timestamp("2026-11-17").date()].reset_index(drop=True)
+    e.quotes = {"002555": {
+        "最新价": 10.54, "昨收": 11.71, "涨跌幅": -9.99, "最高": 11.54,
+        "最低": 10.54, "成交量_手": 813240, "成交额_万": 87318.0,
+        "时间": "20261117145900", "五档": {},
+    }}
+
+    e.refresh_charts(datetime(2026, 11, 17, 14, 59, 30))
+    r = e.rt["002555"]
+    assert r.chart_preview is False and r.preview_date is None
+    assert r.chart[-1]["t"] == eng._hm_ts("2026-11-17", 1459)
+    assert r.chart[-1]["p"] == pytest.approx(10.54)
+    assert r.chart[-1]["chg"] == pytest.approx(-9.99, abs=0.01)
+    assert r.chart[-1]["vol"] is None            # 分时未到，不用 0 冒充真实成交量
+
+
+def test_new_day_restart_after_close_hydrates_today_not_yesterday(monkeypatch, tmp_path):
+    cfg = _cfg()
+    cfg["profiles"] = [cfg["profiles"][0]]
+    cfg["trade_cal_path"] = None
+
+    def fake_store(sym):
+        base = 4000.0 if sym == "sh000300" else 10.0
+        prev = 11.71 if sym == "002555" else base
+        closes = [10.60, 10.58, 10.54] if sym == "002555" else [base, base, base]
+        rows = [{"datetime": pd.Timestamp("2026-11-16 15:00"), "open": prev, "high": prev,
+                 "low": prev, "close": prev, "volume": 1000.0, "amount": prev * 1000.0}]
+        for t, c in zip(pd.date_range("2026-11-17 14:58", periods=3, freq="1min"), closes):
+            rows.append({"datetime": t, "open": c, "high": c, "low": c, "close": c,
+                         "volume": 1000.0, "amount": c * 1000.0})
+        return pd.DataFrame(rows)
+
+    monkeypatch.setattr(eng.history, "load_store", fake_store)
+    monkeypatch.setattr(eng.llm, "available", lambda c: (False, ""))
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "restart_today.db"))
+    e._clock_override = datetime(2026, 11, 17, 23, 42)
+    e.new_day("2026-11-17")
+
+    r = e.rt["002555"]
+    assert e.frames["002555"]["datetime"].iloc[-1] == pd.Timestamp("2026-11-17 15:00")
+    assert eng._chart_day(r.chart) == "2026-11-17"
+    assert r.chart_preview is False and r.preview_date is None
+    assert r.chart[-1]["p"] == pytest.approx(10.54)
 
 
 def test_closing_auction_live_tick_and_1500_fast_minute_settle(monkeypatch, tmp_path):
@@ -1579,8 +1892,8 @@ def test_closing_auction_live_tick_and_1500_fast_minute_settle(monkeypatch, tmp_
     minute_calls = []
     monkeypatch.setattr(
         eng,
-        "fetch_intraday_minutes",
-        lambda sym: (minute_calls.append(sym), _tx_minutes_242("20261111", 4000.0 if "000300" in sym else 10.0))[1],
+        "fetch_intraday_minutes_once",
+        lambda sym, **kwargs: (minute_calls.append(sym), _tx_minutes_242("20261111", 4000.0 if "000300" in sym else 10.0))[1],
     )
     e.last_minutes = _t.time() - 15.0
     e.tick(datetime(2026, 11, 11, 15, 1))
@@ -1650,7 +1963,7 @@ def test_static_edge_padding_and_zones_contract():
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     css = (static_dir / "style.css").read_text(encoding="utf-8")
     assert 'id="chart-zones"' in html
-    assert "style.css?v=31" in html and "app.js?v=31" in html
+    assert "style.css?v=40" in html and "app.js?v=40" in html
     assert "fixLeftEdge: false" in js
     assert "minimumHeight: 30" in js
     assert "_edgePad" in js and "_buildTimelineSlots" in js and "_renderZones" in js
@@ -1658,6 +1971,11 @@ def test_static_edge_padding_and_zones_contract():
     assert "app.layers.volume" in js and "app.layers.vol)" not in js and "app.layers.vol " not in js
     assert "早盘竞价" in js and "尾盘竞价" in js
     assert ".zone-band.pre" in css and ".zone-band.close" in css and ".vol-readout" in css
+    assert 'id="report-content"' in html and 'id="btn-report-copy"' in html and 'data-report-range="today"' in html
+    assert "function renderReport(" in js and "reportSignalRow" in js and "copyReportText" in js
+    assert ".report-rate-ring" in css and ".report-signal-row" in css and ".report-flow" in css
+    assert "#report-modal .report-modal-panel" in css and "scrollbar-gutter: stable" in css
+    assert "will-change: scroll-position" in css and "backdrop-filter: none" in css
 
 
 # --------------------------------------------------------------------------- #
@@ -1876,7 +2194,10 @@ def test_settings_ai_endpoints_hot_switch_lan_auth_and_restore_primary(engine, m
             }
 
     engine.futures.append(("002555", FakeTimeoutFut()))
-    monkeypatch.setattr(engine, "_deliver", lambda *a, **kw: "ok")
+    monkeypatch.setattr(
+        notify, "send",
+        lambda *a, **kw: [{"channel": "QQ邮箱", "ok": True, "error": "", "ms": 1}],
+    )
     engine.collect(datetime(2026, 11, 12, 10, 5, 2))
     assert engine.cfg["model"] == "deepseek-chat"
     assert engine.cfg["ai_failover_last"]["from_model"] == "marvis/gpt-4o"
@@ -1896,6 +2217,124 @@ def test_settings_ai_endpoints_hot_switch_lan_auth_and_restore_primary(engine, m
     assert lan_client.get("/api/llm/overview", headers={"Authorization": "Bearer secret-lan-token"}).status_code == 200
 
 
+def test_failover_notice_retries_and_tracks_delivery(tmp_path, monkeypatch):
+    cfg = _cfg()
+    cfg["ai_failover_last"] = {
+        "ts": "2026-11-17 11:03:00", "channel": "live", "reason": "429 quota exceeded",
+        "from_base_url": "http://127.0.0.1:3425/v1", "from_api_key_env": "MAGPIE_API_KEY",
+        "from_model": "codex/gpt-5.6-luna", "from_live_model": "marvis/deepseek-v4-1-flash-261017",
+        "to_base_url": "http://127.0.0.1:3425/v1", "to_api_key_env": "MAGPIE_API_KEY",
+        "to_model": "codearts/deepseek-v4.1-flash-1017",
+        "notify": {"state": "pending", "attempts": 0, "last_error": ""},
+    }
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "failover.db"))
+    results = [
+        [{"channel": "QQ邮箱", "ok": False, "error": "SMTP timeout", "ms": 8000}],
+        [{"channel": "QQ邮箱", "ok": True, "error": "", "ms": 120}],
+    ]
+    monkeypatch.setattr(notify, "send", lambda *a, **kw: results.pop(0))
+    now = datetime(2026, 11, 17, 11, 3, 2)
+    snap = copy.deepcopy(cfg["ai_failover_last"])
+    try:
+        e._deliver_failover_notice(snap, e._failover_message(snap), now)
+        rec = e.cfg["ai_failover_last"]["notify"]
+        assert rec["state"] == "failed" and rec["attempts"] == 1
+        assert "SMTP timeout" in rec["last_error"]
+        assert llm.public_ai_state(e.cfg)["ai_failover_last"]["notify"]["state"] == "failed"
+
+        e._deliver_failover_notice(snap, e._failover_message(snap), now + timedelta(seconds=30))
+        rec = e.cfg["ai_failover_last"]["notify"]
+        assert rec["state"] == "delivered" and rec["attempts"] == 2 and rec["sent_at"]
+        assert e._maybe_retry_failover_notice(now + timedelta(minutes=10)) is False
+    finally:
+        e.close()
+
+
+def test_failover_notice_in_app_only_and_not_resurrected_after_restore(tmp_path, monkeypatch):
+    cfg = _cfg()
+    cfg["ai_failover_last"] = {
+        "ts": "2026-11-17 11:03:00", "channel": "formal", "reason": "402 balance",
+        "from_model": "codex/gpt-5.6-luna", "from_live_model": "marvis/deepseek-v4-1-flash-261017",
+        "from_base_url": "http://127.0.0.1:3425/v1", "from_api_key_env": "MAGPIE_API_KEY",
+        "to_base_url": "http://127.0.0.1:3425/v1", "to_api_key_env": "MAGPIE_API_KEY",
+        "to_model": "codearts/deepseek-v4.1-flash-1017",
+        "notify": {"state": "pending", "attempts": 0, "last_error": ""},
+    }
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "failover_inapp.db"))
+    monkeypatch.setattr(notify, "send", lambda *a, **kw: [])
+    now = datetime(2026, 11, 17, 11, 3, 2)
+    snap = copy.deepcopy(cfg["ai_failover_last"])
+    try:
+        e._deliver_failover_notice(snap, e._failover_message(snap), now)
+        rec = e.cfg["ai_failover_last"]["notify"]
+        assert rec["state"] == "in_app_only" and "未配置" in rec["last_error"]
+        assert e._maybe_retry_failover_notice(now + timedelta(hours=1)) is False
+
+        e.cfg["ai_failover_last"] = None
+        e._deliver_failover_notice(snap, e._failover_message(snap), now + timedelta(seconds=30))
+        assert e.cfg["ai_failover_last"] is None
+    finally:
+        e.close()
+
+
+def test_failover_notice_retry_scheduler_respects_backoff(tmp_path, monkeypatch):
+    cfg = _cfg()
+    cfg["ai_failover_last"] = {
+        "ts": "2026-11-17 11:03:00", "channel": "live", "reason": "429",
+        "from_model": "a", "from_live_model": "a", "to_model": "b",
+        "notify": {"state": "failed", "attempts": 1, "last_attempt_at": "2026-11-17 11:03:00",
+                   "last_error": "timeout"},
+    }
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "failover_sched.db"))
+    calls = []
+    monkeypatch.setattr(e, "_queue_failover_notice",
+                        lambda now, force=False: calls.append(force) or True)
+    try:
+        assert e._maybe_retry_failover_notice(datetime(2026, 11, 17, 11, 3, 10)) is False
+        assert e._maybe_retry_failover_notice(datetime(2026, 11, 17, 11, 3, 31)) is True
+        assert calls == [False]
+    finally:
+        e.close()
+
+
+def test_manual_route_change_clears_resolved_failover_banner(engine):
+    engine.cfg["ai_failover_last"] = {
+        "ts": "2026-11-17 11:03:00", "channel": "live",
+        "from_model": "old", "from_live_model": "old", "to_model": "backup",
+        "notify": {"state": "delivered", "attempts": 1},
+    }
+    engine.apply_ai_settings({"model": "manual-new", "live_ai_model": "manual-new-live"},
+                             reset_breaker=False)
+    assert engine.cfg.get("ai_failover_last") is None
+
+
+def test_toggle_live_shadow_does_not_clear_failover_record(engine):
+    rec = {
+        "ts": "2026-11-17 11:03:00", "channel": "live",
+        "from_model": "old", "from_live_model": "old", "to_model": "backup",
+        "notify": {"state": "delivered", "attempts": 1},
+    }
+    engine.cfg["ai_failover_last"] = copy.deepcopy(rec)
+    engine.apply_ai_settings({"live_shadow_enabled": False}, reset_breaker=False)
+    assert engine.cfg["ai_failover_last"]["to_model"] == "backup"
+
+
+def test_report_exposes_digest_state_and_manual_resend(engine, monkeypatch):
+    from fastapi.testclient import TestClient
+    from quant_orchestrator.watch import server
+
+    date, title = engine.date, f"📊 {engine.date} 做T日小结"
+    assert journal.claim_daily_digest(engine.db, date, title, "body", datetime(2026, 11, 11, 15, 5))
+    journal.finish_daily_digest(engine.db, date, True, "", datetime(2026, 11, 11, 15, 5, 1))
+    client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
+    rep = client.get("/api/report")
+    assert rep.status_code == 200
+    assert rep.json()["digest"]["state"] == "sent"
+    assert rep.json()["digest_date"] == date
+    res = client.post("/api/digest/resend", json={"date": date})
+    assert res.status_code == 200 and res.json()["queued"] is True
+
+
 def test_settings_ui_separation_and_push_tabs_contract():
     from pathlib import Path
 
@@ -1913,14 +2352,19 @@ def test_settings_ui_separation_and_push_tabs_contract():
     assert "renderPushPanelInto" in js and "data-push-key" in js and '"setpush"' in js
     assert "set-live" in js and "set-formal" in js and "set-fb" in js and "renderVendorAndModelSelectors" in js
     assert "/api/llm/overview" in js and "/api/settings/ai" in js and "/api/settings/ai/restore_primary" in js
+    assert "/api/settings/ai/notify_retry" in js and "retry-ai-notice" in js and "btn-retry-ai-notice" in js
     assert "选用此厂商" in js and "切换模型" in js and "btn-restore-primary" in js
+    assert "ai_failover_last" in js and "模型已自动切换" in js and "settings-warn-dot" in js
     assert ".settings-modal-panel" in css and ".quota-card" in css and ".btn-warn-dot" in css
+    assert ".report-digest-state" in css and ".settings-alert-actions" in css
     assert "quota-ring-svg" in js and "storage-bar" in js and "trend-chart-host" in js and "route-flow" in js and "apple-switch" in js
     assert ".quota-ring-svg" in css and ".storage-bar" in css and ".trend-chart-host" in css and ".route-flow" in css and ".apple-switch" in css
     assert "enhanceAppleSelects" in js and "ap-sel-popover" in js and "vendorQuickPillsHtml" in js and "isSettingsDirty" in js
     assert "positionPopover" in js and "onWheel" in js and "overscroll-behavior: contain" in css
     assert "color-scheme: dark" in css and ".ap-sel-popover" in css and ".vendor-pill" in css
-    assert "Number(livePxRaw) > 0" in js and "app.js?v=31" in html
+    assert "Number(livePxRaw) > 0" in js and "app.js?v=40" in html
+    assert 'id="btn-report-digest"' in html and 'id="report-digest-state"' in html
+    assert "/api/digest/resend" in js and "renderDigestState" in js and "btn-report-digest" in js
 
 
 def test_monday_open_readiness_guards(tmp_path, monkeypatch):
@@ -1969,18 +2413,18 @@ def test_website_logo_and_favicon_routes(engine):
     app = server.create_app(engine.cfg, engine=engine, start_engine=False, lan_token="logo-pass")
     client = TestClient(app, client=("127.0.0.1", 50000))
     html = client.get("/").text
-    assert 'href="/static/favicon.svg?v=31"' in html
-    assert 'href="/static/favicon-32.png?v=31"' in html
-    assert 'href="/static/apple-touch-icon.png?v=31"' in html
+    assert 'href="/static/favicon.svg?v=35"' in html
+    assert 'href="/static/favicon-32.png?v=35"' in html
+    assert 'href="/static/apple-touch-icon.png?v=35"' in html
     assert 'class="brand-logo"' in html
     assert client.get("/favicon.ico").status_code == 200
-    assert "<svg" in client.get("/static/favicon.svg?v=31").text
-    assert client.get("/static/favicon-32.png?v=31").content[:4] == b"\x89PNG"
-    assert client.get("/static/apple-touch-icon.png?v=31").content[:4] == b"\x89PNG"
+    assert "<svg" in client.get("/static/favicon.svg?v=35").text
+    assert client.get("/static/favicon-32.png?v=35").content[:4] == b"\x89PNG"
+    assert client.get("/static/apple-touch-icon.png?v=35").content[:4] == b"\x89PNG"
     # LAN unauthenticated browsers may still fetch favicon cleanly before login
     lan_client = TestClient(app, client=("192.168.1.99", 50002))
     assert lan_client.get("/favicon.ico").status_code == 200
-    assert lan_client.get("/static/favicon.svg?v=31").status_code == 200
+    assert lan_client.get("/static/favicon.svg?v=35").status_code == 200
 
 
 def test_migration_bundle_roundtrip_wal_and_guards(tmp_path, monkeypatch):
@@ -2082,7 +2526,7 @@ def test_mobile_stream_notify_cache_and_live_max_tokens_3200(engine):
     app = server.create_app(engine.cfg, engine=engine, start_engine=False)
     client = TestClient(app, client=("127.0.0.1", 50000))
 
-    static_resp = client.get("/static/app.js?v=31")
+    static_resp = client.get("/static/app.js?v=40")
     assert static_resp.status_code == 200
     assert "max-age=86400" in static_resp.headers.get("cache-control", "")
     fav_resp = client.get("/favicon.ico")
@@ -2207,8 +2651,11 @@ def test_three_stage_guarded_overnight_outcome_and_engine_lifecycle(tmp_path, mo
     e.new_day("2026-11-12")
     e.quotes["002555"] = {"最新价": 9.79, "时间": "20261112094100"}
     e.manage(datetime(2026, 11, 12, 9, 41))
-    assert e.rt["002555"].overnight_positions == [] and journal.get_signal(db, sid2)["state"] == "止损"
+    assert len(e.rt["002555"].overnight_positions) == 1
+    assert e.rt["002555"].overnight_positions[0]["pending_close"]["reason"] == "止损"
     assert "隔夜护栏止损" in sent[-1]["title"]
+    assert e.close_manual(sid2, 9.79, now=datetime(2026, 11, 12, 9, 42)) == "ok"
+    assert e.rt["002555"].overnight_positions == [] and journal.get_signal(db, sid2)["state"] == "止损"
 
     sid3 = journal.add_signal(
         db, ts="2026-11-11 10:00:00", date="2026-11-11", code="002555", name="三七互娱",
@@ -2318,21 +2765,32 @@ def test_email_retry_and_port_fallback(monkeypatch):
             pass
 
     monkeypatch.setattr(notify.time, "sleep", lambda _: None)
+    notify._LAST_GOOD_SMTP.clear()
     monkeypatch.setattr(notify.smtplib, "SMTP", FakeStartTLS)
     monkeypatch.setattr(notify.smtplib, "SMTP_SSL", FakeSSL)
     cfg = {"push": {"email_user": "me@qq.com", "email_auth_code": "code16",
                     "email_to": "to@qq.com", "email_smtp_host": "smtp.qq.com", "email_smtp_port": 587}}
     res = notify.send(cfg, notify.plain_message("降级重发", "正文"), only="email")
     assert res[0]["ok"] is True
+    # D-031：首次失败立即切到备选端口 465，不再在同一阻塞端口连续卡死两次
     assert attempts == [
-        ("smtp.qq.com", 587, "STARTTLS"),
         ("smtp.qq.com", 587, "STARTTLS"),
         ("smtp.qq.com", 465, "SSL"),
         ("login", "me@qq.com", "code16"),
         ("sent", "降级重发"),
     ]
+    # 缓存健康端口后，第二封邮件直连 465，不再浪费时间去撞已失败的 587
+    attempts.clear()
+    res_cached = notify.send(cfg, notify.plain_message("缓存快发", "正文"), only="email")
+    assert res_cached[0]["ok"] is True
+    assert attempts == [
+        ("smtp.qq.com", 465, "SSL"),
+        ("login", "me@qq.com", "code16"),
+        ("sent", "缓存快发"),
+    ]
 
     # Auth error fails fast without retrying
+    notify._LAST_GOOD_SMTP.clear()
     auth_calls = []
 
     class BadAuthSSL:
@@ -2358,25 +2816,27 @@ def test_email_retry_and_port_fallback(monkeypatch):
 def test_fetch_minutes_timeout_resilience_and_stream_watchdog(tmp_path, monkeypatch):
     import threading
     from pathlib import Path
-    from quant_orchestrator.watch import engine as eng_mod, server
 
-    e = eng_mod.Engine(_cfg(), db=journal.conn(tmp_path / "timeout.db"))
+    e = eng.Engine(_cfg(), db=journal.conn(tmp_path / "timeout.db"))
     e.new_day("2026-11-16")
     unblock = threading.Event()
-    real_wait = eng_mod.wait_futures
+    frame = _tx_minutes_242("20261116", 10.0)
 
-    def fake_fetch(tsym):
+    def fake_fetch(tsym, *, timeout, fallback):
         if "002555" in tsym:
             unblock.wait(timeout=2.0)
             return None
-        return _minutes([10.0, 10.1])
+        return frame
 
-    monkeypatch.setattr(eng_mod, "fetch_intraday_minutes", fake_fetch)
-    monkeypatch.setattr(eng_mod, "wait_futures", lambda fs, timeout=None: real_wait(fs, timeout=0.08))
+    monkeypatch.setattr(eng, "fetch_intraday_minutes_once", fake_fetch)
+    monkeypatch.setattr(eng, "MINUTE_BATCH_TIMEOUT_SEC", 0.2)
     try:
         out = e.fetch_minutes()
         assert out["002555"] is None
-        assert any(v is not None for k, v in out.items() if k != "002555")
+        assert all(value is frame for sym, value in out.items() if sym != "002555")
+        assert e.payload()["minute_health"]["002555"] == {
+            "timeout_count": 1, "last_success_at": None, "consecutive_failures": 1,
+        }
     finally:
         unblock.set()
         e.close()
@@ -2386,6 +2846,65 @@ def test_fetch_minutes_timeout_resilience_and_stream_watchdog(tmp_path, monkeypa
     assert "lastStreamAt" in js and "visibilitychange" in js and "openStream" in js
     assert "仍按规则确认 · 我已成交" in js
     assert ": keepalive" in srv and "_LanAuthMiddleware" in srv
+
+
+def test_minute_retry_prioritizes_shared_anchor_and_tracks_failures(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.error import URLError
+
+    cfg = _cfg()
+    cfg["profiles"] = cfg["profiles"][:2]
+    for profile in cfg["profiles"]:
+        profile["anchors"]["market_index"] = "sh000300"
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "minute-health.db"))
+    e.fetch_pool.shutdown()
+    e.fetch_pool = ThreadPoolExecutor(max_workers=1)
+    e.new_day("2026-11-16")
+    today = _tx_minutes_242("20261116", 10.0)
+    stale = _tx_minutes_242("20261113", 10.0)
+    attempts = []
+    mode = "retry"
+
+    def fake_fetch(sym, *, timeout, fallback):
+        assert timeout == eng.MINUTE_REQUEST_TIMEOUT_SEC
+        attempts.append((sym, fallback))
+        if sym == "sz002555":
+            if mode == "retry" and not fallback:
+                raise URLError(TimeoutError())
+            if mode == "failure":
+                return None if fallback else stale
+        return today
+
+    monkeypatch.setattr(eng, "fetch_intraday_minutes_once", fake_fetch)
+    try:
+        fetched = e.fetch_minutes()
+        assert attempts[0] == ("sh000300", False)
+        assert [sym for sym, fallback in attempts if fallback] == ["sz002555"]
+        assert fetched["002555"] is today
+        e.apply_minutes(fetched)
+        initial_frame = e.frames["002555"]
+        first_health = e.payload()["minute_health"]["002555"]
+        assert first_health["timeout_count"] == 1
+        assert first_health["consecutive_failures"] == 0
+        assert first_health["last_success_at"]
+
+        mode = "failure"
+        for failures in (1, 2):
+            fetched = e.fetch_minutes()
+            assert fetched["002555"] is None
+            e.apply_minutes(fetched)
+            assert e.frames["002555"] is initial_frame
+            assert not e._frame_fresh(initial_frame, datetime(2026, 11, 16, 15, 10))
+            assert e.payload()["minute_health"]["002555"] == {**first_health, "consecutive_failures": failures}
+
+        mode = "recovered"
+        assert e.fetch_minutes()["002555"] is today
+        recovered = e.payload()["minute_health"]["002555"]
+        assert recovered["timeout_count"] == 1 and recovered["consecutive_failures"] == 0
+        e.new_day("2026-11-17")
+        assert not e.payload()["minute_health"]
+    finally:
+        e.close()
 
 
 def test_drift_soft_warn_force_confirm_and_isolated_live_failover(tmp_path, monkeypatch):
@@ -2544,6 +3063,465 @@ def test_morning_window_extended_to_1100():
     assert settings.in_windows(1315, wins) is True
     assert settings.in_windows(1420, wins) is True
     assert settings.in_windows(1421, wins) is False
+
+
+def test_grade_date_defers_overnight_until_future_days_or_timeout(tmp_path, monkeypatch):
+    """D-021：开启隔夜护栏时，当日 14:52 幸存虚拟信号延后至后续交易日补足后再定论，超期兜底。"""
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+    monkeypatch.setattr(history, "calibrate", lambda cfg, fetch=True: {})
+    db = journal.conn(tmp_path / "defer.db")
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    e = eng.Engine(cfg, db=db)
+
+    d0_surv = _day([10.00, 9.95, 9.96], start="2026-11-11 14:50")
+    d0_sl = _day([10.00, 9.84, 9.90], start="2026-11-11 14:00")
+    # 1. Day 0 (2026-11-11 15:05)：两只票，002555 未触止盈止损应延后；600111 已日内止损应立即结算
+    store = {"002555": d0_surv.assign(volume=1.0), "600111": d0_sl.assign(volume=1.0)}
+    monkeypatch.setattr(history, "load_store", lambda s: store.get(s))
+    e.new_day("2026-11-11")
+    e._clock_override = datetime(2026, 11, 11, 15, 6)
+    sid_surv = journal.add_signal(
+        db, ts="2026-11-11 14:50:00", date="2026-11-11", code="002555", name="三七互娱",
+        op="急跌错杀", side="BUY_T", price=10.0, target=10.11, stop=9.85,
+        approved=1, graded=0, state="未确认", cost_pct=0.003,
+    )
+    sid_sl = journal.add_signal(
+        db, ts="2026-11-11 14:00:00", date="2026-11-11", code="600111", name="北方稀土",
+        op="急跌错杀", side="BUY_T", price=10.0, target=10.11, stop=9.85,
+        approved=1, graded=0, state="未确认", cost_pct=0.003,
+    )
+    e.end_of_day(datetime(2026, 11, 11, 15, 6))
+    assert e.eod_done == "2026-11-11"
+    assert e.last_grade_deferred_ids == [sid_surv]
+    assert journal.get_signal(db, sid_surv)["graded"] == 0
+    assert journal.get_signal(db, sid_sl)["graded"] == 1
+    assert journal.get_signal(db, sid_sl)["v_result"] == "止损"
+    assert "隔夜观察中（待次日补对账）" in sent[-1]["text"]
+
+    # 2. Day 1 (2026-11-12)：002555 次日仍横盘未触及止盈/止损 → 继续延后；另加一笔次日触及止盈的信号验证立即结算
+    d1_flat = _day([9.96, 10.02], start="2026-11-12 10:00").assign(volume=1.0)
+    store["002555"] = pd.concat([d0_surv.assign(volume=1.0), d1_flat], ignore_index=True)
+    e.new_day("2026-11-12")
+    e._clock_override = datetime(2026, 11, 12, 15, 6)
+    e.end_of_day(datetime(2026, 11, 12, 15, 6))
+    assert journal.get_signal(db, sid_surv)["graded"] == 0
+
+    # 3. Day 2 (2026-11-13)：满 overnight_max_days=2 且 14:52 收在 10.05 → _settle_older 自动结算为 尾盘了结
+    d2_end = _day([10.01, 10.05], start="2026-11-13 14:51").assign(volume=1.0)
+    store["002555"] = pd.concat([store["002555"], d2_end], ignore_index=True)
+    e.new_day("2026-11-13")
+    e._clock_override = datetime(2026, 11, 13, 15, 6)
+    e.end_of_day(datetime(2026, 11, 13, 15, 6))
+    s_done = journal.get_signal(db, sid_surv)
+    assert s_done["graded"] == 1 and s_done["v_result"] == "尾盘了结"
+    assert s_done["v_net"] == pytest.approx(10.05 / 10.0 - 1.0 - 0.003)
+
+    # 4. Day 1 立即止盈分支 + 超过 GRADE_DEFER_MAX_CALENDAR_DAYS 兜底分支
+    sid_tp1 = journal.add_signal(
+        db, ts="2026-11-12 14:00:00", date="2026-11-12", code="600111", name="北方稀土",
+        op="急跌错杀", side="BUY_T", price=10.0, target=10.11, stop=9.85,
+        approved=1, graded=0, state="未确认", cost_pct=0.003,
+    )
+    store["600111"] = pd.concat([
+        _day([10.0, 9.95], start="2026-11-12 14:00").assign(volume=1.0),
+        _day([9.98, 10.15], start="2026-11-13 09:35").assign(volume=1.0),
+    ], ignore_index=True)
+    assert e._settle_older("2026-11-13") >= 1
+    s_tp1 = journal.get_signal(db, sid_tp1)
+    assert s_tp1["graded"] == 1 and s_tp1["v_result"] == "止盈"
+
+    # 超过 10 个自然日仍缺未来数据时兜底结算，不永久悬挂
+    sid_old = journal.add_signal(
+        db, ts="2026-11-01 14:50:00", date="2026-11-01", code="002555", name="三七互娱",
+        op="急跌错杀", side="BUY_T", price=10.0, target=10.11, stop=9.85,
+        approved=1, graded=0, state="未确认", cost_pct=0.003,
+    )
+    store["002555"] = _day([10.0, 9.94], start="2026-11-01 14:50").assign(volume=1.0)
+    e._clock_override = datetime(2026, 11, 13, 15, 6)
+    assert e.grade_date("2026-11-01") == (1, 1)
+    assert journal.get_signal(db, sid_old)["graded"] == 1
+    e.close()
+
+
+def test_real_fee_wan5_min5_and_etf_exemption():
+    """D-030 真实万五+最低5元+卖出印花税万五，以及 ETF 免印花税与 3 位小数价位。"""
+    cfg = _cfg()
+    # A股 20,000元：万五×2 (20元) + 印花税万五 (10元) + 过户费双边万0.2 (0.4元) = 30.4元 = 0.152%
+    assert costs.round_trip_pct(cfg, 10.0, 2000, code="002555") == pytest.approx(0.00152)
+    # A股 5,000元：单笔最低5元生效 → 佣金10元 (0.20%) + 印花税0.05% + 过户费0.002% = 0.252%
+    assert costs.round_trip_pct(cfg, 10.0, 500, code="002555") == pytest.approx(0.00252)
+    # 含滑点压力测试口径 = 0.152% + 0.20% = 0.352%
+    assert costs.stress_round_trip_pct(cfg, 10.0, 2000, code="002555") == pytest.approx(0.00352)
+    # ETF 513310（含 sh513310 前缀）：免印花税、免过户费，20,000元仅双边万五佣金 = 0.100%，最小价位 0.001
+    assert costs.is_etf("513310") is True and costs.is_etf("sh513310") is True and costs.is_etf("002555") is False
+    assert costs.round_trip_pct(cfg, 3.596, 5700, code="513310") == pytest.approx(0.001)
+    assert costs.round_price(3.5964, "513310") == pytest.approx(3.596)
+    assert costs.round_price(14.756, "002555") == pytest.approx(14.76)
+
+
+def test_dynamic_exit_prehang_breakeven_stall_trail_and_degrade(tmp_path, monkeypatch):
+    """D-030 持仓陪跑「先挂再纠正」完整版：保本上移、冲高受阻改挂、强脉冲转移动追踪、弱势久盘降级。"""
+    from fastapi.testclient import TestClient
+    from quant_orchestrator.watch import exit_rules
+
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "dyn_exit.db")
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-11-19")
+    app = srv.create_app(cfg, engine=e, start_engine=False)
+    cli = TestClient(app)
+
+    def _pend(code, side, op, px, tp, sl, when):
+        r_loc = e.rt[code]
+        r_loc.fired = [op]
+        e.quotes[code] = {"最新价": px, "涨停": px * 1.1, "跌停": px * 0.9, "时间": when.strftime("%Y%m%d%H%M%S")}
+        v_loc = brain.Verdict(action=side, confidence=82, target_pct=tp, stop_pct=sl, reason="ok")
+        sid_loc = e.on_verdict(
+            r_loc,
+            {"op": op, "side": side, "ctx": "", "raw": "{}", "err": "", "verdict": v_loc,
+             "stat": {"n": 3, "win_rate": 0.7}, "row": {}, "trigger_price": px,
+             "asked_at": when, "day": when.strftime("%Y-%m-%d"), "elapsed_ms": 100},
+            when,
+        )
+        return r_loc, sid_loc
+
+    # --- 情景 A：浮盈达 65% TP 自动锁定保本位，回落触发「保护止盈」且不重复刷屏 ---
+    r, sid = _pend("002555", "BUY_T", "急跌错杀", 10.0, 0.011, 0.015, datetime(2026, 11, 19, 10, 0, 0))
+    assert e.confirm(sid, price=10.0, shares=2000, now=datetime(2026, 11, 19, 10, 0, 10)) == "ok"
+    assert r.position["hang_price"] == pytest.approx(10.11)
+    assert r.position["breakeven_price"] == pytest.approx(10.03)
+    assert r.position["breakeven_armed"] is False
+
+    # 涨至 10.08 (+0.80% >= 0.715% 激活门槛) → 锁定保本位 10.03，且连续两轮不重复推送
+    e.quotes["002555"] = {"最新价": 10.08, "时间": "20261119100500"}
+    e.manage(datetime(2026, 11, 19, 10, 5, 0))
+    assert r.position["breakeven_armed"] is True
+    assert r.position["active_stop"] == pytest.approx(10.03)
+    protect_pushes = [m for m in sent if "已锁保本位" in m["title"]]
+    assert len(protect_pushes) == 1
+    e.manage(datetime(2026, 11, 19, 10, 5, 10))
+    assert len([m for m in sent if "已锁保本位" in m["title"]]) == 1
+
+    # 回落至 10.02 <= 10.03 → D-032 2A 触发「保护止盈」进入待确认平仓态（不静默清仓、不重复刷屏），确认后落库「保护止盈」
+    e.quotes["002555"] = {"最新价": 10.02, "时间": "20261119100800"}
+    e.manage(datetime(2026, 11, 19, 10, 8, 0))
+    assert r.position is not None and r.position["stage"] == "EXIT_PENDING"
+    assert r.position["pending_close"]["reason"] == "保护止盈"
+    assert "保本止盈" in sent[-1]["title"]
+    sent_n = len(sent)
+    e.manage(datetime(2026, 11, 19, 10, 8, 10))
+    assert len(sent) == sent_n  # 待确认期间绝不每 3 秒重复发邮件
+    assert e.close_manual(sid, 10.02, now=datetime(2026, 11, 19, 10, 8, 20)) == "ok"
+    assert r.position is None
+    assert journal.get_signal(db, sid)["state"] == "保护止盈"
+
+    # --- 情景 B：倒T冲高受阻（距挂价差2分、停滞3分钟且动能转弱）→ 建议改挂 + 接口同步 + 重启持久化 ---
+    e.new_day("2026-11-20")
+    r = e.rt["600111"]
+    sid_b = journal.add_signal(
+        db, ts="2026-11-20 10:00:00", date="2026-11-20", code="600111", name="北方稀土",
+        op="脉冲衰竭", side="SELL_T", price=32.27, target=32.04, stop=32.60,
+        valid_until="2026-11-20 10:03:00", approved=1, state="PENDING",
+    )
+    r.state = "PENDING"
+    r.pending = {"id": sid_b, "side": "SELL_T", "op": "脉冲衰竭", "price": 32.27, "target": 32.04,
+                 "stop": 32.60, "shares": 600, "expires": "10:03:00",
+                 "expires_dt": datetime(2026, 11, 20, 10, 3), "tp": 0.0071, "sl": 0.010}
+    assert e.confirm(sid_b, price=32.27, shares=600, now=datetime(2026, 11, 20, 10, 0, 30)) == "ok"
+    # 10:05 最低跌至 32.06（距 32.04 仅差 2 分钱，peak_fav=+0.65% >= 75% TP）
+    e.quotes["600111"] = {"最新价": 32.06, "时间": "20261120100500", "五档": {"买": [[32.05, 50]], "卖": [[32.06, 40]]}}
+    e.manage(datetime(2026, 11, 20, 10, 5, 0))
+    assert r.position["breakeven_armed"] is True
+    # 10:09 停滞 4 分钟未创新低，反弹到 32.10 且 speed3 转正（动能转弱）→ 推送微调改挂建议
+    r.row = {"speed3": 0.002, "rsi": 52.0}
+    e.quotes["600111"] = {"最新价": 32.10, "时间": "20261120100900", "五档": {"买": [[32.09, 90]], "卖": [[32.10, 20]]}}
+    e.manage(datetime(2026, 11, 20, 10, 9, 0))
+    assert r.position["stage"] == "STALL_AMEND"
+    assert r.position["suggested_hang"] is not None
+    assert "建议改挂" in sent[-1]["title"]
+
+    # 用户通过接口同步改挂价格 → 持久化并能重启恢复
+    resp_hang = cli.post("/api/position/hang", json={"id": sid_b, "hang_price": 32.10})
+    assert resp_hang.status_code == 200 and resp_hang.json()["result"] == "ok"
+    assert r.position["hang_price"] == pytest.approx(32.10)
+    e_reboot = eng.Engine(copy.deepcopy(cfg), db=db)
+    e_reboot.new_day("2026-11-20")
+    assert e_reboot.rt["600111"].position["hang_price"] == pytest.approx(32.10)
+    assert e_reboot.rt["600111"].position["breakeven_armed"] is True
+    e_reboot.close()
+
+    # --- 情景 C：强脉冲逼近挂单价 → 提示转追踪 → 用户切换 trailing → 吃到 +3.1% 移动止盈 ---
+    r_c, sid_c = _pend("002555", "BUY_T", "急跌错杀", 10.0, 0.011, 0.015, datetime(2026, 11, 20, 10, 15, 0))
+    assert e.confirm(sid_c, price=10.0, shares=2000, now=datetime(2026, 11, 20, 10, 15, 10)) == "ok"
+    r_c.row = {"speed3": 0.0045, "rsi": 74.0, "e_speed5": 0.002, "e_corr": 0.70}
+    e.quotes["002555"] = {"最新价": 10.095, "时间": "20261120101800", "五档": {"买": [[10.09, 200]], "卖": [[10.10, 40]]}}
+    e.manage(datetime(2026, 11, 20, 10, 18, 0))
+    assert r_c.position["stage"] == "STRONG_TRAIL_OFFER"
+    assert "转追踪" in sent[-1]["title"]
+
+    # 切入移动追踪模式，不封死在 10.11
+    resp_mode = cli.post("/api/position/mode", json={"id": sid_c, "mode": "trailing"})
+    assert resp_mode.status_code == 200 and resp_mode.json()["result"] == "ok"
+    assert r_c.position["mode"] == "trailing"
+    e.quotes["002555"] = {"最新价": 10.35, "时间": "20261120102200"}
+    e.manage(datetime(2026, 11, 20, 10, 22, 0))
+    assert r_c.position["peak_price"] == pytest.approx(10.35)
+    assert r_c.position["trail_stop"] == pytest.approx(10.32)
+    # 冲高回落触及 10.31 <= 10.32 → D-032 2A 移动止盈落袋进入待确认平仓，确认后落库「移动止盈」
+    e.quotes["002555"] = {"最新价": 10.31, "时间": "20261120102400"}
+    e.manage(datetime(2026, 11, 20, 10, 24, 0))
+    assert r_c.position is not None and r_c.position["pending_close"]["reason"] == "移动止盈"
+    assert "移动止盈" in sent[-1]["title"]
+    assert e.close_manual(sid_c, 10.31, now=datetime(2026, 11, 20, 10, 24, 30)) == "ok"
+    assert r_c.position is None
+    assert journal.get_signal(db, sid_c)["state"] == "移动止盈"
+
+    # --- 情景 D：持仓 >= 45 分钟偏弱且受压于 VWAP + 板块走差 → 建议降级预挂至保本微盈位 ---
+    pos_d = exit_rules.init_position_state(
+        sid=999, code="002594", side="BUY_T", op="急跌错杀", fill=80.0, shares=300,
+        target=80.88, stop=78.80, cost_pct=0.00152, cfg=cfg, now=datetime(2026, 11, 20, 10, 0, 0),
+    )
+    ev_d = exit_rules.evaluate_position(
+        pos_d, price=79.50, quote={"最新价": 79.50},
+        row={"vwap": 79.90, "e_chg": -0.008, "l_speed3": -0.004, "e_corr": 0.65},
+        cfg=cfg, now=datetime(2026, 11, 20, 10, 50, 0), name="比亚迪",
+    )
+    assert pos_d["stage"] == "WEAK_DEGRADE"
+    assert pos_d["suggested_hang"] == pytest.approx(pos_d["breakeven_price"])
+    assert any(x["key"] == "DEGRADE_WEAK" for x in ev_d["events"])
+    e.close()
+
+
+def test_exit_ai_review_low_amp_cap_and_day0_tail_tp(tmp_path, monkeypatch):
+    """验证可选独立 exit_ai_model 出场复核、low_amp 标的 AI 幅度封顶，以及 Day 0 14:53-14:57 止盈结算。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: [])
+    db = journal.conn(tmp_path / "exit_extras.db")
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    cfg["exit_ai_model"] = "trae-cn/deepseek-v4.1-flash-max"
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-11-19")
+
+    # 1. low_amp 标的 AI 返回 1.1%/1.2% 时必须封顶（防止像牧原股份一样被拉宽止损）
+    r = e.rt["002555"]
+    r.p["calib"] = {"tp_sl_tier": "low_amp"}
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.007
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.010
+    r.fired = ["急跌错杀"]
+    e.quotes["002555"] = {"最新价": 10.0, "涨停": 11.0, "跌停": 9.0, "时间": "20261119100000"}
+    v = brain.Verdict(action="BUY_T", confidence=78, target_pct=0.011, stop_pct=0.012, reason="ok")
+    sid = e.on_verdict(r, {"op": "急跌错杀", "side": "BUY_T", "ctx": "", "raw": "", "err": "", "verdict": v,
+                           "stat": {}, "row": {}, "asked_at": datetime(2026, 11, 19, 10, 0),
+                           "day": "2026-11-19", "trigger_price": 10.0, "model": "test"},
+                       datetime(2026, 11, 19, 10, 0, 5))
+    sig = journal.get_signal(db, sid)
+    assert sig["target"] <= 10.09 + 1e-6   # <= 0.90%
+    assert sig["stop"] >= 9.88 - 1e-6      # <= 1.15%
+
+    # 2. 持仓 AI 出场复核优先调用 exit_ai_model，不改规则止损线
+    assert e.confirm(sid, price=10.0, shares=2000, now=datetime(2026, 11, 19, 10, 1, 0)) == "ok"
+    captured = {}
+    def _fake_ask_exit(ctx, c):
+        captured["model"] = c.get("exit_ai_model") or c.get("model")
+        return '{"action":"AMEND_HANG","suggested_price":10.06,"confidence":82,"reason":"分时承压建议微调落袋"}', "", captured["model"]
+    monkeypatch.setattr(brain, "ask_exit", _fake_ask_exit)
+    app = srv.create_app(cfg, engine=e, start_engine=False)
+    cli = TestClient(app)
+    resp = cli.post("/api/position/review", json={"id": sid})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["review"]["model"] == "trae-cn/deepseek-v4.1-flash-max"
+    assert body["review"]["action"] == "AMEND_HANG"
+    assert body["review"]["suggested_price"] == pytest.approx(10.06)
+    assert r.position["ai_exit_review"]["action"] == "AMEND_HANG"
+
+    # 3. 开启隔夜护栏时，Day 0 14:55 连续竞价触达止盈价应直接结算为当日止盈（修复 #23 牧原股份）
+    d0 = _day([44.36, 44.40, 44.57, 44.68, 44.80, 44.86, 44.45], start="2026-11-19 14:50")
+    monkeypatch.setattr(history, "load_store", lambda s: d0.assign(volume=1.0) if s == "002714" else None)
+    sid_tail = journal.add_signal(
+        db, ts="2026-11-19 14:50:00", date="2026-11-19", code="002714", name="牧原股份",
+        op="急跌错杀", side="BUY_T", price=44.36, target=44.85, stop=43.83,
+        approved=1, graded=0, state="未确认", cost_pct=0.00152,
+    )
+    e._clock_override = datetime(2026, 11, 19, 15, 6)
+    e.grade_date("2026-11-19")
+    s_tail = journal.get_signal(db, sid_tail)
+    assert s_tail["graded"] == 1 and s_tail["v_result"] == "止盈"
+    e.close()
+
+
+def test_manual_open_custom_confirm_hang_and_exit_email_alerts(tmp_path, monkeypatch):
+    """D-030：验证手填成交价/股数/预挂价建仓（含手动录单）及所有动态出场信号均生成完整 HTML 邮箱提醒。"""
+    from fastapi.testclient import TestClient
+
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "manual_open.db")
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-11-19")
+    app = srv.create_app(cfg, engine=e, start_engine=False)
+    cli = TestClient(app)
+
+    # 1. 手动录单：自填方向、成交价、股数、预挂单价，立即进入 IN_POSITION 并发出建仓邮箱卡片
+    r_open = cli.post("/api/position/open", json={
+        "code": "002555", "side": "BUY_T", "price": 14.70, "shares": 1300, "hang_price": 14.88,
+    })
+    assert r_open.status_code == 200 and r_open.json()["result"] == "ok"
+    sid = r_open.json()["id"]
+    pos = e.rt["002555"].position
+    assert pos["fill"] == pytest.approx(14.70)
+    assert pos["shares"] == 1300
+    assert pos["hang_price"] == pytest.approx(14.88)
+    assert "手动录单陪跑已开启" in sent[-1]["title"]
+    assert "email_html" in sent[-1] and "14.88" in sent[-1]["email_html"] and "QUANT·T0" in sent[-1]["email_html"]
+
+    # 2. 浮盈触发保本锁定 → 发出保本 HTML 邮箱卡片
+    e.quotes["002555"] = {"最新价": 14.82, "时间": "20261119101000"}
+    e.manage(datetime(2026, 11, 19, 10, 10, 0))
+    assert "已锁保本位" in sent[-1]["title"]
+    assert "email_html" in sent[-1] and "保本防守已锁定" in sent[-1]["email_html"]
+
+    # 3. 同步改挂价与切追踪模式 → 均发出邮箱回执并落库
+    r_hang = cli.post("/api/position/hang", json={"id": sid, "hang_price": 14.85})
+    assert r_hang.status_code == 200 and "已同步改挂" in sent[-1]["title"]
+    r_mode = cli.post("/api/position/mode", json={"id": sid, "mode": "trailing"})
+    assert r_mode.status_code == 200 and "移动止盈追踪" in sent[-1]["title"]
+    assert "email_html" in sent[-1] and "移动止盈追踪" in sent[-1]["email_html"]
+
+    # 4. 校验非法小单被真实费率拦截（100股×14.7=1470元，最低10元佣金+印花税约0.73%）
+    r_bad = cli.post("/api/position/open", json={
+        "code": "600111", "side": "BUY_T", "price": 10.0, "shares": 100, "hang_price": 10.08,
+    })
+    assert r_bad.status_code == 400 and "费率" in r_bad.json()["error"]
+    e.close()
+
+
+def test_d032_lots_follow_signal_ref_track_and_2a_exit_lifecycle(tmp_path, monkeypatch):
+    """D-032 全闭环验收：手数(lots)入参、未确认信号 1A 参考自动跟踪、台账跨3分钟一键跟单、2A 预挂自动结/手动待核销/继续盯盘/纠错。"""
+    from fastapi.testclient import TestClient
+
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "d032.db")
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-11-20")
+    app = srv.create_app(cfg, engine=e, start_engine=False)
+    cli = TestClient(app)
+
+    def _emit_sig(code, side, op, px, tp, sl, when):
+        r_loc = e.rt[code]
+        r_loc.fired = [op]
+        e.quotes[code] = {"最新价": px, "涨停": px * 1.1, "跌停": px * 0.9, "时间": when.strftime("%Y%m%d%H%M%S")}
+        v_loc = brain.Verdict(action=side, confidence=84, target_pct=tp, stop_pct=sl, reason="信号有效")
+        return e.on_verdict(
+            r_loc,
+            {"op": op, "side": side, "ctx": "", "raw": "{}", "err": "", "verdict": v_loc,
+             "stat": {"n": 5, "win_rate": 0.8}, "row": {}, "trigger_price": px,
+             "asked_at": when, "day": when.strftime("%Y-%m-%d"), "elapsed_ms": 120},
+            when,
+        )
+
+    # 1. 1A 参考自动跟踪：发出正式信号后用户未在 3 分钟内点确认，超过 3 分钟后仍持续按触发价跟踪并发 [参考跟踪] 邮件，不污染实盘账单
+    sid1 = _emit_sig("002555", "BUY_T", "急跌错杀", 10.0, 0.011, 0.015, datetime(2026, 11, 20, 10, 0, 0))
+    assert "真实保本微盈位" in sent[-1]["email_html"] and "手（" in sent[-1]["email_html"]
+    e.manage(datetime(2026, 11, 20, 10, 3, 5))
+    assert e.rt["002555"].state == "IDLE"
+    assert journal.get_signal(db, sid1)["state"] == "未确认"
+    # 涨至 10.08 (+0.80%) → 参考跟踪自动锁定保本位并推送 [参考跟踪] 邮件，但不改 signals.state/fill_price
+    e.quotes["002555"] = {"最新价": 10.08, "时间": "20261120100600"}
+    e.manage(datetime(2026, 11, 20, 10, 6, 0))
+    assert "[参考跟踪]" in sent[-1]["title"] and "保本" in sent[-1]["title"]
+    assert journal.get_signal(db, sid1)["fill_price"] is None
+    st_json = cli.get("/api/state").json()
+    sig1_view = [x for x in st_json["stocks"][0]["signals"] if x["id"] == sid1][0]
+    assert sig1_view["can_follow"] is True
+    assert sig1_view["breakeven_price"] == pytest.approx(10.03)
+    assert sig1_view["ref_track"]["status"] == "tracking" and sig1_view["ref_track"]["breakeven_armed"] is True
+
+    # 重启也能恢复未确认信号的参考跟踪状态；点「不再跟踪」立即停止后续参考邮件
+    e_boot = eng.Engine(copy.deepcopy(cfg), db=db)
+    e_boot.new_day("2026-11-20")
+    assert sid1 in e_boot.rt["002555"].ref_tracks
+    assert e_boot.rt["002555"].ref_tracks[sid1]["breakeven_armed"] is True
+    e_boot.close()
+
+    # 2. 台账跨 3 分钟一键跟单（使用 lots 手数输入，直接挂回原 sid1，不重复建行，并自动撤销原参考跟踪）
+    bad_lots = cli.post("/api/signal/follow", json={"id": sid1, "price": 10.02, "lots": 1.5})
+    assert bad_lots.status_code == 400 and "手数" in bad_lots.json()["error"]
+    ok_follow = cli.post("/api/signal/follow", json={"id": sid1, "price": 10.02, "lots": 20, "hang_price": 10.14})
+    assert ok_follow.status_code == 200 and ok_follow.json()["id"] == sid1
+    assert sid1 not in e.rt["002555"].ref_tracks
+    pos1 = e.rt["002555"].position
+    assert pos1["id"] == sid1 and pos1["shares"] == 2000 and pos1["hang_price"] == pytest.approx(10.14)
+    assert len(journal.signals_on(db, "2026-11-20", "002555")) == 1  # 未重复插新行
+
+    # 3. 2A 预挂限价止盈：触价自动结单免报备（按挂单价 10.14 记账），并支持「没成交·继续盯」与「改平仓价」纠错
+    e.quotes["002555"] = {"最新价": 10.15, "时间": "20261120101500"}
+    e.manage(datetime(2026, 11, 20, 10, 15, 0))
+    assert e.rt["002555"].position is None
+    s1_closed = journal.get_signal(db, sid1)
+    assert s1_closed["state"] == "止盈" and s1_closed["close_price"] == pytest.approx(10.14)
+    # 现价仍在 10.15 >= 10.14 时点「没成交·继续盯」自动加 1 tick 缓冲至 10.16 防下一轮 3 秒立刻死循环
+    r_reopen = cli.post("/api/position/reopen", json={"id": sid1})
+    assert r_reopen.status_code == 200 and e.rt["002555"].position is not None
+    assert e.rt["002555"].position["hang_price"] == pytest.approx(10.16)
+    # 再次触及 10.16 自动止盈后修正平仓价为 10.17
+    e.quotes["002555"] = {"最新价": 10.16, "时间": "20261120101800"}
+    e.manage(datetime(2026, 11, 20, 10, 18, 0))
+    assert e.rt["002555"].position is None
+    r_edit = cli.post("/api/signal/close_price", json={"id": sid1, "price": 10.17})
+    assert r_edit.status_code == 200 and journal.get_signal(db, sid1)["close_price"] == pytest.approx(10.17)
+
+    # 4. 2A 手动出场待核销 + 「我没平·继续盯盘」防 3 秒死循环 + 重启持久化
+    r_open2 = cli.post("/api/position/open", json={"code": "600111", "side": "BUY_T", "price": 30.0, "lots": 6, "hang_price": 30.30, "stop_price": 29.70})
+    assert r_open2.status_code == 200
+    sid2 = r_open2.json()["id"]
+    assert e.rt["600111"].position["shares"] == 600
+    e.quotes["600111"] = {"最新价": 29.68, "时间": "20261120102500"}
+    e.manage(datetime(2026, 11, 20, 10, 25, 0))
+    assert e.rt["600111"].position["stage"] == "EXIT_PENDING"
+    assert e.rt["600111"].position["pending_close"]["reason"] == "止损"
+    # 重启仍保留 EXIT_PENDING
+    e_boot2 = eng.Engine(copy.deepcopy(cfg), db=db)
+    e_boot2.new_day("2026-11-20")
+    assert e_boot2.rt["600111"].position["pending_close"]["reason"] == "止损"
+    e_boot2.close()
+    # 现价仍在 29.68 < 29.70 时点「我没平·继续盯盘」自动顺延防守线，下一轮 3 秒不会死循环重报
+    r_res = cli.post("/api/position/resume", json={"id": sid2})
+    assert r_res.status_code == 200
+    assert e.rt["600111"].position["pending_close"] is None
+    assert e.rt["600111"].position["stop"] < 29.68
+    e.manage(datetime(2026, 11, 20, 10, 26, 0))
+    assert e.rt["600111"].position["pending_close"] is None
+
+    # 5. 「不再跟踪」立刻终止未确认信号的参考邮件
+    sid3 = _emit_sig("002594", "BUY_T", "急跌错杀", 80.0, 0.011, 0.015, datetime(2026, 11, 20, 10, 30, 0))
+    e.manage(datetime(2026, 11, 20, 10, 34, 0))  # 过 3 分钟窗，仍在参考跟踪
+    r_stop = cli.post("/api/signal/stop_ref", json={"id": sid3})
+    assert r_stop.status_code == 200
+    sent_before = len(sent)
+    e.quotes["002594"] = {"最新价": 80.90, "时间": "20261120104000"}
+    e.manage(datetime(2026, 11, 20, 10, 40, 0))
+    assert len(sent) == sent_before
+    e.close()
+
+
+
+
 
 
 

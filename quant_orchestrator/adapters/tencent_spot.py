@@ -33,7 +33,7 @@ def _tencent_symbol(symbol: str) -> str:
     return f"{market}{code}"
 
 
-def _http_get(url: str, encoding: str = "gbk", timeout: int = 5) -> str:
+def _http_get(url: str, encoding: str = "gbk", timeout: float = 5) -> str:
     req = urllib.request.Request(url, headers=_UA)
     return urllib.request.urlopen(req, timeout=timeout).read().decode(encoding, errors="ignore")
 
@@ -110,47 +110,67 @@ def get_tencent_spot(symbol: str) -> dict:
 # ------------------------------------------------------------------ #
 # Intraday minute series (tencent) + VWAP
 # ------------------------------------------------------------------ #
-def fetch_intraday_minutes(symbol: str) -> pd.DataFrame | None:
-    """Today's 1-minute series. Columns: time, price, cum_volume(手), cum_amount(元)."""
+def fetch_intraday_minutes_once(symbol: str, *, timeout: float = 5,
+                                fallback: bool = False) -> pd.DataFrame | None:
+    """从指定腾讯端点拉一次分时，让调用方处理失败与重试。"""
     import json
 
     tsym = _tencent_symbol(symbol)
-    # `web.ifzq` 在并发刷新时会返回 501 的 JS 挑战页；裸 `ifzq` 同一接口可用，留作回退。
-    for host in ("https://ifzq.gtimg.cn", "https://web.ifzq.gtimg.cn"):
+    host = "https://web.ifzq.gtimg.cn" if fallback else "https://ifzq.gtimg.cn"
+    raw = _http_get(f"{host}/appstock/app/minute/query?code={tsym}", encoding="utf-8", timeout=timeout)
+    payload = json.loads(raw)["data"][tsym]["data"]
+    records = []
+    for row in payload["data"]:
+        parts = row.split()
+        if len(parts) >= 4:
+            records.append({"time": parts[0], "price": float(parts[1]),
+                            "cum_volume": float(parts[2]), "cum_amount": float(parts[3])})
+    if not records:
+        return None
+    frame = pd.DataFrame(records)
+    frame.attrs["date"] = str(payload.get("date") or "")
+    return frame
+
+
+def fetch_intraday_minutes(symbol: str) -> pd.DataFrame | None:
+    """Today's 1-minute series. Columns: time, price, cum_volume, cum_amount(元).
+
+    Tencent 的 cum_volume 多数标的是「手」，但科创板部分标的是「股」；调用方用
+    ``volume_multiplier`` 根据成交额/成交量/价格关系推断真实单位。
+    """
+    for fallback in (False, True):
         try:
-            raw = _http_get(f"{host}/appstock/app/minute/query?code={tsym}", encoding="utf-8")
-            payload = json.loads(raw)["data"][tsym]["data"]
-            rows = payload["data"]
+            frame = fetch_intraday_minutes_once(symbol, fallback=fallback)
         except Exception:
             continue
-        recs = []
-        for r in rows:
-            parts = r.split()
-            if len(parts) >= 4:
-                recs.append({
-                    "time": parts[0],
-                    "price": float(parts[1]),
-                    "cum_volume": float(parts[2]),   # 手
-                    "cum_amount": float(parts[3]),   # 元
-                })
-        if not recs:
-            continue
-        df = pd.DataFrame(recs)
-        # 接口偶尔会返回上一交易日的分时；把真实日期带出去，调用方据此丢弃。
-        df.attrs["date"] = str(payload.get("date") or "")
-        return df
+        if frame is not None:
+            return frame
     return None
 
 
+def volume_multiplier(df: pd.DataFrame) -> float:
+    """推断腾讯分时累计成交量到「股」的换算倍数（多数为 100，科创板可为 1）。"""
+    if df is None or df.empty or not {"cum_volume", "cum_amount", "price"}.issubset(df.columns):
+        return 100.0
+    v = pd.to_numeric(df["cum_volume"], errors="coerce")
+    a = pd.to_numeric(df["cum_amount"], errors="coerce")
+    p = pd.to_numeric(df["price"], errors="coerce")
+    valid = (v > 0) & (a > 0) & (p > 0)
+    if not valid.any():
+        return 100.0
+    ratio = float((a[valid] / (v[valid] * p[valid])).median())
+    return 1.0 if ratio < 10.0 else 100.0
+
+
 def intraday_vwap(symbol: str) -> float | None:
-    """Today's VWAP = cum_amount / (cum_volume * 100)."""
+    """Today's VWAP = cum_amount / (cum_volume * inferred multiplier)."""
     df = fetch_intraday_minutes(symbol)
     if df is None or df.empty:
         return None
     last = df.iloc[-1]
     if last["cum_volume"] <= 0:
         return None
-    return float(last["cum_amount"] / (last["cum_volume"] * 100))
+    return float(last["cum_amount"] / (last["cum_volume"] * volume_multiplier(df)))
 
 
 # ------------------------------------------------------------------ #

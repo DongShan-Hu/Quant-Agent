@@ -16,7 +16,13 @@ from datetime import datetime, timedelta
 import pandas as pd
 import requests
 
-from ..adapters.tencent_spot import _http_get, _parse_spot, _tencent_symbol, fetch_intraday_minutes
+from ..adapters.tencent_spot import (
+    _http_get,
+    _parse_spot,
+    _tencent_symbol,
+    fetch_intraday_minutes,
+    volume_multiplier,
+)
 from ..log import get_logger
 
 logger = get_logger(__name__)
@@ -98,9 +104,10 @@ def minutes(code: str) -> pd.DataFrame | None:
     if df is None or df.empty:
         return None
     df = df[df["time"] <= "1500"].copy()
-    df["vwap"] = df["cum_amount"] / (df["cum_volume"] * 100).where(df["cum_volume"] > 0)
+    mult = volume_multiplier(df)
+    df["vwap"] = df["cum_amount"] / (df["cum_volume"] * mult).where(df["cum_volume"] > 0)
     df["vwap"] = df["vwap"].ffill()
-    df["vol"] = df["cum_volume"].diff().fillna(df["cum_volume"]).clip(lower=0)
+    df["vol"] = df["cum_volume"].diff().fillna(df["cum_volume"]).clip(lower=0) * mult
     return df.reset_index(drop=True)
 
 

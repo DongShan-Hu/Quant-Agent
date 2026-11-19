@@ -510,6 +510,7 @@ def public_ai_state(cfg: dict) -> dict:
         "ai_api_key_env": env_name,
         "ai_api_key_ready": bool(key),
         "model": str(cfg.get("model") or ""),
+        "exit_ai_model": str(cfg.get("exit_ai_model") or ""),
         "live_ai_model": str(cfg.get("live_ai_model") or cfg.get("model") or ""),
         "live_shadow_enabled": bool(cfg.get("live_shadow_enabled", True)),
         "live_ai_prompt_mode": str(cfg.get("live_ai_prompt_mode") or "full").lower(),
