@@ -830,6 +830,8 @@ def test_email_push_uses_qq_smtp(monkeypatch):
     class FakeSMTP:
         def __init__(self, host, port, timeout=10, **kw):
             sent["host"], sent["port"] = host, port
+            assert kw["local_hostname"] == "[127.0.0.1]"
+            assert kw["context"].check_hostname
 
         def login(self, user, code):
             sent["login"] = (user, code)
@@ -2740,12 +2742,14 @@ def test_email_retry_and_port_fallback(monkeypatch):
 
     class FakeStartTLS:
         def __init__(self, host, port, timeout=10, **kw):
+            assert kw["local_hostname"] == "[127.0.0.1]"
             attempts.append((host, port, "STARTTLS"))
 
         def ehlo(self):
             pass
 
         def starttls(self, context=None):
+            assert context.check_hostname
             raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
 
         def close(self):
