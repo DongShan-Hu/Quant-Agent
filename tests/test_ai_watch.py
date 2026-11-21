@@ -1175,9 +1175,9 @@ def test_hud_chart_and_anchor_payload_enrichment(engine):
     assert s0["chart_preview"] is False
     client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
     html = client.get("/").text
-    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=40" in html and "style.css?v=40" in html
-    assert client.get("/static/app.js?v=40").status_code == 200
-    assert client.get("/static/style.css?v=40").status_code == 200
+    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=57" in html and "style.css?v=42" in html
+    assert client.get("/static/app.js?v=57").status_code == 200
+    assert client.get("/static/style.css?v=42").status_code == 200
     state_resp = client.get("/api/state")
     assert state_resp.status_code == 200
     json.loads(state_resp.text)
@@ -1574,6 +1574,9 @@ def test_hot_reload_handles_modified_removed_and_global_settings(tmp_path):
 
 
 def test_static_assets_and_ui_semantics_bundle(engine):
+    from xml.etree import ElementTree
+
+    from bs4 import BeautifulSoup
     from fastapi.testclient import TestClient
     from quant_orchestrator.watch import server
 
@@ -1583,6 +1586,91 @@ def test_static_assets_and_ui_semantics_bundle(engine):
     assert "/static/vendor/lightweight-charts.standalone.production.js" in html
     assert "全部 (含 PASS)" in html
     assert "全部 (含 WAIT)" not in html
+
+    page = BeautifulSoup(html, "html.parser")
+    for name, version in (
+        ("workspace", 49), ("quote", 49), ("panels", "49.1"), ("execution", 47), ("history", 57),
+        ("settings", 57), ("usage", 56), ("report", 57),
+    ):
+        href = f"/static/{name}.css?v={version}"
+        assert page.select_one(f'link[rel="stylesheet"][href="{href}"]') is not None
+        stylesheet = client.get(href)
+        assert stylesheet.status_code == 200
+        assert stylesheet.headers["content-type"].startswith("text/css") and stylesheet.content.strip()
+
+    icon_urls = {use["href"] for use in page.select("svg.work-icon use")}
+    sprites = {url.partition("#")[0] for url in icon_urls}
+    assert sprites == {"/static/vendor/workspace-icons.svg?v=46", "/static/vendor/settings-icons.svg?v=54.1"}
+    for sprite in sprites:
+        icons = client.get(sprite)
+        assert icons.status_code == 200 and icons.headers["content-type"].startswith("image/svg+xml")
+        symbols = ElementTree.fromstring(icons.content).findall("{http://www.w3.org/2000/svg}symbol")
+        available = {f"{sprite}#{symbol.attrib['id']}" for symbol in symbols}
+        assert {url for url in icon_urls if url.startswith(sprite + "#")} <= available
+    ribbon = client.get("/static/vendor/settings-ribbon.png?v=54")
+    assert ribbon.status_code == 200 and ribbon.headers["content-type"].startswith("image/png")
+
+    for view, contents in {
+        "market": ("chart", "orderbook-body", "anchors-body"),
+        "execution": ("exec-body", "signals-body"),
+        "research": ("ops-body", "shadow-body"),
+    }.items():
+        assert page.select_one(f'nav [data-view-link="{view}"][aria-controls="view-{view}"]') is not None
+        panel = page.select_one(f"main #view-{view}")
+        assert panel is not None
+        for element_id in contents:
+            assert panel.select_one(f"#{element_id}") is not None
+
+    chart_readout = page.select_one("#view-market .chart-card #chart-wrap + #chart-dock")
+    assert chart_readout is not None
+    touch_detail = chart_readout.find_next_sibling()
+    assert touch_detail.get("id") == "chart-touch-detail" and touch_detail.has_attr("hidden")
+    assert touch_detail.select_one("#chart-touch-values") is not None
+    assert touch_detail.select_one('button[type="button"][aria-controls="chart-touch-detail"]') is not None
+
+    notice = page.select_one("body > header #notice-center")
+    assert notice is not None and notice.find("summary") is not None and not notice.has_attr("open")
+    assert len(page.select("#alert-banner")) == 1
+    assert notice.select_one("#alert-banner") is not None
+    for trigger_id, dialog_id in (
+        ("btn-history", "ai-history-modal"), ("btn-report", "report-modal"),
+        ("btn-push", "push-modal"), ("btn-settings", "settings-modal"),
+    ):
+        trigger = page.select_one(f'header #{trigger_id}[aria-haspopup="dialog"]')
+        assert trigger is not None and trigger.get("aria-controls") == dialog_id
+        dialog = page.select_one(f'#{dialog_id}[role="dialog"]')
+        assert dialog is not None and dialog.select_one(f'button[data-close="{dialog_id}"]') is not None
+
+    history = page.select_one("#ai-history-modal")
+    assert history.select_one('label select#hist-date') is not None
+    assert history.select_one('#hist-stock-pills[role="group"]') is not None
+    assert {btn["data-hist-tab"] for btn in history.select("button[data-hist-tab]")} == {"shadow", "formal", "report"}
+    assert {btn["data-hist-mode"] for btn in history.select("button[data-hist-mode]")} == {"auto", "key", "candidate", "all"}
+    assert history.select_one("#hist-body") is not None
+    assert page.select_one("#push-modal #push-body") is not None
+
+    report = page.select_one("#report-modal")
+    assert {el["data-report-range"] for el in report.select("#report-range button[data-report-range]")} == {
+        "today", "5", "30", "all",
+    }
+    for control in ("refresh", "copy", "digest"):
+        assert report.select_one(f"button#btn-report-{control}") is not None
+    assert report.select_one("#report-digest-state[role=status]") is not None
+    assert report.select_one("#report-content") is not None and report.select_one("pre#report-text") is not None
+    settings_dialog = page.select_one("#settings-modal")
+    assert {el["data-settings-tab"] for el in settings_dialog.select("#settings-tabs button[data-settings-tab]")} == {
+        "models", "tokens", "push",
+    }
+    assert settings_dialog.select_one("button#btn-settings-refresh") is not None
+    assert settings_dialog.select_one("#settings-probe-error[role=status]") is not None
+    assert settings_dialog.select_one("#settings-body") is not None
+
+    motion_url = "/static/chart-motion.js?v=45"
+    scripts = [script.get("src") for script in page.find_all("script")]
+    assert scripts == ["/static/vendor/lightweight-charts.standalone.production.js", motion_url, "/static/app.js?v=57"]
+    motion = client.get(motion_url)
+    assert motion.status_code == 200 and "javascript" in motion.headers["content-type"]
+    assert page.select_one("#chart-reveal") is None
 
     vendor = client.get("/static/vendor/lightweight-charts.standalone.production.js")
     assert vendor.status_code == 200 and "createChart" in vendor.text
@@ -1598,7 +1686,7 @@ def test_static_assets_and_ui_semantics_bundle(engine):
     for needle in (
         "email_smtp_host", "email_smtp_port", "/api/live/reset_breaker",
         "overnight_positions", "bandBuy", "bandSell", "观望 (PASS)",
-        "v.confidence ?? v.score", "l.title || l.code", "l.error || l.detail",
+        "v.confidence ?? v.score", "l.title || l.code", "l.error", "l.detail", "l.ms",
         "setHtmlIfChanged", "hasSelectionInside", "折算¥", "resolveStockTone",
     ):
         assert needle in js
@@ -1965,7 +2053,7 @@ def test_static_edge_padding_and_zones_contract():
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     css = (static_dir / "style.css").read_text(encoding="utf-8")
     assert 'id="chart-zones"' in html
-    assert "style.css?v=40" in html and "app.js?v=40" in html
+    assert "style.css?v=42" in html and "app.js?v=57" in html
     assert "fixLeftEdge: false" in js
     assert "minimumHeight: 30" in js
     assert "_edgePad" in js and "_buildTimelineSlots" in js and "_renderZones" in js
@@ -2095,6 +2183,55 @@ def test_llm_telemetry_masking_and_env_secret_hygiene(monkeypatch):
     assert v_stats["workbuddy"]["status"] == "exhausted" and v_stats["workbuddy"]["usable_accounts"] == 0
     assert mag["usage"]["avg_ttft_ms"] == 500
     assert mag["usage"]["top_models"][0]["model"] == "marvis/gpt-4o"
+
+
+def test_quota_display_preserves_magpie_window_boundaries():
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("额度展示回归需要 Node.js")
+    script = Path("quant_orchestrator/watch/static/app.js").read_text(encoding="utf-8")
+    helpers = script[script.index("  function normalizedQuotaPct("):script.index("  function quotaRingSvg(")]
+    sorting = script[script.index("  function sortedVendorsWithQuotas("):script.index("  function vendorOptionText(")]
+    # 以实际探针产生的一位小数汇总值和原始窗口，一起验证旧版服务的前端显示。
+    cases = []
+    for windows, raw, label, tone in [
+        ([("hourly", 0.01), ("Total Credits", 69.99)], 69.99, "69.99%", "low"),
+        ([("hourly", 80), ("weekly", 0.04)], 0.04, "0.04%", "low"),
+        ([("总积分", 99.99), ("令牌用量", 0.01)], 99.99, "99.99%", "ok"),
+        ([("weekly", 0.00001)], 0.00001, "<0.01%", "low"),
+        ([("weekly", 69.99999999)], 69.99999999, "<70%", "low"),
+        ([("weekly", 99.99999999)], 99.99999999, "<100%", "ok"),
+        ([("weekly", 83.123456789)], 83.1, "83.1%", "ok"),
+        ([("weekly", 0)], 0, "0%", "exhausted"),
+        ([("weekly", 70)], 70, "70%", "ok"),
+    ]:
+        rows = [{"name": name, "remaining": pct} for name, pct in windows]
+        account = {"windows": rows, "remaining_pct": llm._pick_account_remaining(rows, False)}
+        cases.append([account, raw, label, tone])
+    checks = """
+const assert = require("node:assert/strict");
+for (const [account, raw, label, tone] of cases) {
+  const vendor = {accounts: [account], best_remaining_pct: account.remaining_pct};
+  assert.equal(vendorQuotaPct(vendor), raw);
+  assert.equal(quotaPctText(raw), label);
+  assert.equal(vendorQuotaTone(vendor), tone);
+}
+assert.equal(accountQuotaPct({remaining_pct: 0, error: "login", windows: [{remaining: 0.04}]}), null);
+assert.equal(accountQuotaPct({remaining_pct: 0, windows: [{remaining: 43}]}), 0);
+assert.equal(accountQuotaPct({remaining_pct: null, windows: []}), null);
+const ranked = sortedVendorsWithQuotas({vendors: [{vendor: "a"}, {vendor: "b"}]}, {vendors: [
+  {provider: "a", status: "ok", best_remaining_pct: 70, accounts: [cases[0][0]]},
+  {provider: "b", status: "low", best_remaining_pct: 100, accounts: []}
+]});
+assert.deepEqual(ranked.map(v => [v.vendor, v.quotaStatus]), [["a", "low"], ["b", "ok"]]);
+"""
+    subprocess.run([node], input="const finite = Number.isFinite;\n" + helpers + sorting
+                   + "\nconst cases = " + json.dumps(cases) + ";\n" + checks,
+                   text=True, encoding="utf-8", check=True, timeout=15)
 
 
 def test_settings_ai_endpoints_hot_switch_lan_auth_and_restore_primary(engine, monkeypatch, tmp_path):
@@ -2348,7 +2485,6 @@ def test_settings_ui_separation_and_push_tabs_contract():
     # 顶栏推送与设置分开，各自具备独立弹窗，同时设置内带通知与 QQ 邮箱标签页
     assert 'id="btn-push"' in html and 'id="btn-settings"' in html and 'id="settings-warn-dot"' in html
     assert 'id="push-modal"' in html and 'id="settings-modal"' in html
-    assert html.count("</script>") == 2
     assert 'data-settings-tab="models"' in html and 'data-settings-tab="tokens"' in html and 'data-settings-tab="push"' in html
     assert "#E2E8F0" not in js and "#e2e8f0" not in js.lower()
     assert "renderPushPanelInto" in js and "data-push-key" in js and '"setpush"' in js
@@ -2364,7 +2500,7 @@ def test_settings_ui_separation_and_push_tabs_contract():
     assert "enhanceAppleSelects" in js and "ap-sel-popover" in js and "vendorQuickPillsHtml" in js and "isSettingsDirty" in js
     assert "positionPopover" in js and "onWheel" in js and "overscroll-behavior: contain" in css
     assert "color-scheme: dark" in css and ".ap-sel-popover" in css and ".vendor-pill" in css
-    assert "Number(livePxRaw) > 0" in js and "app.js?v=40" in html
+    assert "Number(livePxRaw) > 0" in js and "app.js?v=57" in html
     assert 'id="btn-report-digest"' in html and 'id="report-digest-state"' in html
     assert "/api/digest/resend" in js and "renderDigestState" in js and "btn-report-digest" in js
 
@@ -2528,7 +2664,7 @@ def test_mobile_stream_notify_cache_and_live_max_tokens_3200(engine):
     app = server.create_app(engine.cfg, engine=engine, start_engine=False)
     client = TestClient(app, client=("127.0.0.1", 50000))
 
-    static_resp = client.get("/static/app.js?v=40")
+    static_resp = client.get("/static/app.js?v=57")
     assert static_resp.status_code == 200
     assert "max-age=86400" in static_resp.headers.get("cache-control", "")
     fav_resp = client.get("/favicon.ico")

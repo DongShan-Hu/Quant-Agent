@@ -2,16 +2,16 @@
   "use strict";
 
   const STATE_LABELS = {
-    IDLE: "空闲狙击",
+    IDLE: "等待信号",
     PENDING: "待确认成交",
     IN_POSITION: "持仓盯盘",
-    DONE_TODAY: "今日收工",
+    DONE_TODAY: "今日已完成",
   };
 
   const OP_TITLES = {
-    "急跌错杀": "① 急跌错杀 · 正T",
-    "龙头补涨": "② 龙头补涨 · 正T",
-    "脉冲衰竭": "③ 脉冲衰竭 · 倒T",
+    "急跌错杀": "急跌错杀 · 正T",
+    "龙头补涨": "龙头补涨 · 正T",
+    "脉冲衰竭": "脉冲衰竭 · 倒T",
   };
 
   const LAYER_DEFS = [
@@ -24,15 +24,22 @@
     { key: "volume", label: "成交量",   color: "#64748B", dashed: false, primary: false, isVol: true },
   ];
 
+  const PUSH_CHANNELS = [
+    { key: "email", name: "QQ邮箱", title: "QQ 邮箱" },
+    { key: "feishu_webhook", name: "飞书", title: "飞书" },
+    { key: "wecom_webhook", name: "企业微信", title: "企业微信" },
+    { key: "serverchan_key", name: "Server酱", title: "Server酱" },
+  ];
+
   const PUSH_FIELDS = [
-    { group: "bot",   key: "feishu_webhook",  label: "飞书自定义机器人 Webhook", full: true, type: "url",      placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..." },
-    { group: "bot",   key: "wecom_webhook",   label: "企业微信机器人 Webhook",   full: true, type: "url",      placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." },
-    { group: "bot",   key: "serverchan_key",  label: "Server酱 SendKey（微信）", full: false, type: "password", placeholder: "SCT..." },
-    { group: "email", key: "email_user",      label: "发件 QQ 邮箱",            full: false, type: "email",    placeholder: "123456@qq.com" },
-    { group: "email", key: "email_auth_code", label: "QQ 邮箱 SMTP 授权码",     full: false, type: "password", placeholder: "16位授权码（非QQ密码）" },
-    { group: "email", key: "email_to",        label: "收件邮箱（默认同发件箱）", full: false, type: "email",    placeholder: "target@qq.com" },
-    { group: "email", key: "email_smtp_host", label: "SMTP 服务器",             full: false, type: "text",     placeholder: "smtp.qq.com" },
-    { group: "email", key: "email_smtp_port", label: "SMTP 端口",               full: false, type: "number",   placeholder: "465" },
+    { channel: "feishu_webhook", key: "feishu_webhook", label: "机器人 Webhook", type: "password", placeholder: "粘贴飞书机器人的 Webhook 地址" },
+    { channel: "wecom_webhook", key: "wecom_webhook", label: "机器人 Webhook", type: "password", placeholder: "粘贴企业微信机器人的 Webhook 地址" },
+    { channel: "serverchan_key", key: "serverchan_key", label: "SendKey", type: "password", placeholder: "输入 Server酱的 SendKey" },
+    { channel: "email", key: "email_user", label: "发件邮箱", type: "email", placeholder: "输入 QQ 邮箱地址" },
+    { channel: "email", key: "email_auth_code", label: "SMTP 授权码", type: "password", placeholder: "输入 16 位邮箱授权码" },
+    { channel: "email", key: "email_to", label: "收件邮箱", type: "email", placeholder: "默认使用发件邮箱" },
+    { channel: "email", key: "email_smtp_host", label: "SMTP 服务器", type: "text", advanced: true, placeholder: "smtp.qq.com" },
+    { channel: "email", key: "email_smtp_port", label: "SMTP 端口", type: "number", advanced: true, placeholder: "端口号" },
   ];
 
   const app = {
@@ -48,6 +55,7 @@
       tab: "models",
       period: "today",
       loading: false,
+      requestId: 0,
       overview: null,
       form: null,
       feedback: null,
@@ -445,6 +453,14 @@
 
   function notifyAction(text, level = "danger") {
     app.actionNotice = { text: String(text || "操作提示"), level, ts: Date.now() };
+    const feedback = $("action-feedback");
+    feedback.textContent = app.actionNotice.text;
+    feedback.dataset.level = level;
+    feedback.hidden = false;
+    const notice = app.actionNotice;
+    setTimeout(() => {
+      if (app.actionNotice === notice || !app.actionNotice) feedback.hidden = true;
+    }, 8000);
     app.domSigs.banner = "";
     const st = currentStock();
     if (st) renderBanner(st);
@@ -504,6 +520,8 @@
       this.tooltip = $("chart-tooltip");
       this.dock = $("chart-dock");
       this.emptyEl = $("chart-empty");
+      this.motion = new window.ChartSeriesMotion();
+      this.awaitingSeries = false;
 
       this.bars = [];
       this.barMap = new Map();
@@ -522,8 +540,37 @@
 
       this.fallbackCanvas = null;
       this.fallbackBox = null;
+      this.tooltipPointer = null;
+      this.tooltipDetails = false;
 
+      this.touchDetailTime = null;
+      this.detailPress = null;
+      this.lastDetailTap = null;
       this._initEngine();
+      $("chart-touch-close").addEventListener("click", () => this._closeTouchDetail());
+      const rememberPointer = (ev) => { this.wrap.dataset.pointer = ev.pointerType; };
+      this.wrap.addEventListener("pointerdown", rememberPointer, { capture: true, passive: true });
+      this.wrap.addEventListener("pointerenter", rememberPointer, { passive: true });
+      this._bindTouchDetail();
+      // Chart gestures take priority over entrance playback.
+      for (const event of ["pointerdown", "wheel"]) {
+        this.wrap.addEventListener(event, () => this.motion.finish(), { passive: true, capture: true });
+      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) this.motion.finish();
+      });
+      const toggleDetails = (event) => {
+        if (event.key !== "Shift" || event.repeat) return;
+        this.tooltipDetails = event.type === "keydown";
+        const point = this.barMap.get(this.hoveredTime);
+        if (this.tooltipPointer && point) this._showTooltip(point, this.tooltipPointer.x, this.tooltipPointer.y);
+      };
+      window.addEventListener("keydown", toggleDetails);
+      window.addEventListener("keyup", toggleDetails);
+      window.addEventListener("blur", () => {
+        this.tooltipDetails = false;
+        this._hideTooltip();
+      });
     }
 
     _initEngine() {
@@ -533,19 +580,19 @@
           autoSize: true,
           layout: {
             background: { color: "transparent" },
-            textColor: "#8ca0bd",
-            fontFamily: "ui-monospace, Consolas, monospace",
+            textColor: "#b7c7db",
+            fontFamily: "ui-monospace, 'Cascadia Mono', Consolas, monospace",
             fontSize: 11,
             attributionLogo: false,
           },
           grid: {
-            vertLines: { color: "rgba(255, 255, 255, 0.035)" },
-            horzLines: { color: "rgba(255, 255, 255, 0.035)" },
+            vertLines: { color: "rgba(109, 143, 187, 0.13)" },
+            horzLines: { color: "rgba(109, 143, 187, 0.15)" },
           },
           crosshair: {
             mode: window.LightweightCharts.CrosshairMode.Normal,
-            vertLine: { color: "rgba(10, 132, 255, 0.52)", width: 1, style: 2, labelBackgroundColor: "#16181f" },
-            horzLine: { color: "rgba(10, 132, 255, 0.52)", width: 1, style: 2, labelBackgroundColor: "#16181f" },
+            vertLine: { color: "rgba(171, 201, 243, 0.66)", width: 1, style: 2, labelBackgroundColor: "#344d6e" },
+            horzLine: { color: "rgba(171, 201, 243, 0.66)", width: 1, style: 2, labelBackgroundColor: "#344d6e" },
           },
           handleScale: {
             mouseWheel: true,
@@ -728,13 +775,7 @@
         this.fallbackCanvas.style.display = "block";
         this.host.appendChild(this.fallbackCanvas);
 
-        this.fallbackCanvas.addEventListener("mousemove", (ev) => this._onCanvasMove(ev));
-        this.fallbackCanvas.addEventListener("mouseleave", () => {
-          this.hoveredTime = null;
-          this._hideTooltip();
-          this._renderDock(this._latestBar(), false);
-          this._drawFallbackCanvas(null);
-        });
+        this._bindFallbackPointer();
         const ro = new ResizeObserver(() => this._drawFallbackCanvas(null));
         ro.observe(this.host);
       }
@@ -973,6 +1014,7 @@
     }
 
     syncLayersVisibility() {
+      this.motion.finish();
       if (!this.lwChart) {
         this._drawFallbackCanvas(null);
         return;
@@ -1047,6 +1089,18 @@
       this.lastMode = app.chartMode;
       this.hadData = !empty;
 
+      if (codeChanged || empty) {
+        this._resetTouchDetailInteraction();
+      } else if (this.touchDetailTime !== null) {
+        const pinned = this.barMap.get(this.touchDetailTime);
+        if (pinned) this._renderTouchDetail(pinned);
+        else this._resetTouchDetailInteraction();
+      }
+
+      if (codeChanged) this.awaitingSeries = true;
+      const startSeries = this.awaitingSeries && !empty;
+      if (startSeries) this.awaitingSeries = false;
+
       const firstB = this.bars[0] || null;
       const lastB = this._latestBar();
       const th = stock?.thresholds || {};
@@ -1062,9 +1116,11 @@
         stock?.position?.breakeven_armed, stock?.position?.overnight_notified,
         (stock?.overnight_positions || []).map((x) => `${x.id}:${x.hang_price ?? x.target}:${x.active_stop ?? x.overnight_stop}`).join(","),
       ]);
-      if (!codeChanged && !modeChanged && !becameNonEmpty && !slotsChanged && this.lastChartSig === chartSig) {
+      if (!startSeries && !codeChanged && !modeChanged && !becameNonEmpty && !slotsChanged && this.lastChartSig === chartSig) {
         return;
       }
+      // Restore native paint before installing another symbol or a newer tick.
+      this.motion.finish();
       this.lastChartSig = chartSig;
 
       if (this.lwChart) {
@@ -1159,6 +1215,16 @@
       } else {
         if (this.zonesEl) this.zonesEl.innerHTML = "";
         this._drawFallbackCanvas(null);
+      }
+
+      if (startSeries && this.motion.canPlay(this.bars.length)) {
+        const width = this.lwChart ? this.lwChart.timeScale().width() : this.fallbackBox?.plotW;
+        if (this.lwChart) {
+          this.motion.playNative(this.lwChart, this.lwSeries, this.bars, width);
+        } else {
+          const redraw = () => this._drawFallbackCanvas(null);
+          this.motion.play(this.bars.length, redraw, redraw, width);
+        }
       }
 
       const activePt = (this.hoveredTime !== null && this.barMap.get(this.hoveredTime)) || this._latestBar();
@@ -1267,14 +1333,137 @@
       }
     }
 
+    _bindTouchDetail() {
+      const capture = { capture: true, passive: true };
+      const forget = () => {
+        this.detailPress = null;
+        this.lastDetailTap = null;
+      };
+      document.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType !== "touch" || !ev.isPrimary || !this.host.contains(ev.target)) {
+          forget();
+          return;
+        }
+        this.detailPress = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, at: ev.timeStamp };
+      }, capture);
+      this.host.addEventListener("pointermove", (ev) => {
+        const press = this.detailPress;
+        if (press?.id === ev.pointerId && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) >= 7) forget();
+      }, capture);
+      this.host.addEventListener("pointercancel", forget, capture);
+      this.host.addEventListener("pointerup", (ev) => {
+        const press = this.detailPress;
+        if (press?.id !== ev.pointerId) return;
+        this.detailPress = null;
+        if (ev.timeStamp - press.at > 220 || Math.hypot(ev.clientX - press.x, ev.clientY - press.y) >= 7) {
+          forget();
+          return;
+        }
+        const point = this._touchBarAt(ev.clientX, ev.clientY);
+        if (!point) { forget(); return; }
+
+        const last = this.lastDetailTap;
+        if (!last || ev.timeStamp - last.at > 360 || Math.hypot(ev.clientX - last.x, ev.clientY - last.y) > 22) {
+          this.lastDetailTap = { x: ev.clientX, y: ev.clientY, at: ev.timeStamp };
+          return;
+        }
+        this.lastDetailTap = null;
+        if (this.touchDetailTime !== null) {
+          this._closeTouchDetail();
+        } else {
+          this.touchDetailTime = point.t;
+          this._renderTouchDetail(point);
+        }
+      }, capture);
+    }
+
+    _touchBarAt(clientX, clientY) {
+      const rect = this.host.getBoundingClientRect();
+      const x = clientX - rect.left, y = clientY - rect.top;
+      if (!this.bars.length || y < 0 || x < 0) return null;
+      if (this.lwChart) {
+        const scale = this.lwChart.timeScale();
+        if (x >= scale.width() || y >= rect.height - scale.height()) return null;
+        return this.barMap.get(scale.coordinateToTime(x)) || null;
+      }
+      const box = this.fallbackBox;
+      if (!box || x < box.padL || x > box.padL + box.plotW || y < box.padT || y > rect.height - box.padB) return null;
+      return this.bars[this._fallbackBarIndex(x)] || null;
+    }
+
+    _resetTouchDetailInteraction() {
+      this.detailPress = null;
+      this.lastDetailTap = null;
+      if (this.touchDetailTime !== null) this._closeTouchDetail();
+    }
+
+    _fallbackBarIndex(x) {
+      const { padL, plotW } = this.fallbackBox;
+      const ratio = Math.max(0, Math.min(1, (x - padL) / Math.max(plotW, 1)));
+      return Math.round(ratio * (this.bars.length - 1));
+    }
+
+    _bindFallbackPointer() {
+      const canvas = this.fallbackCanvas;
+      canvas.style.touchAction = "pan-y pinch-zoom";
+      let touch = null;
+      const clearTouch = () => {
+        clearTimeout(touch?.timer);
+        touch = null;
+      };
+      const resetReadout = () => {
+        this.hoveredTime = null;
+        this._hideTooltip();
+        this._renderDock(this._latestBar(), false);
+        this._drawFallbackCanvas(null);
+      };
+      canvas.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType !== "touch") return;
+        clearTouch();
+        if (!ev.isPrimary) return;
+        touch = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, tracking: false };
+        touch.timer = setTimeout(() => {
+          touch.tracking = true;
+          this._onCanvasMove(ev);
+        }, 350);
+      });
+      canvas.addEventListener("pointermove", (ev) => {
+        if (ev.pointerType !== "touch") {
+          this._onCanvasMove(ev);
+          return;
+        }
+        if (touch?.id !== ev.pointerId) return;
+        if (!touch.tracking) {
+          const dx = Math.abs(ev.clientX - touch.x);
+          const dy = Math.abs(ev.clientY - touch.y);
+          if (Math.max(dx, dy) < 7) return;
+          if (dy > dx) { clearTouch(); return; }
+          clearTimeout(touch.timer);
+          touch.tracking = true;
+        }
+        this._onCanvasMove(ev);
+      });
+      canvas.addEventListener("pointerup", (ev) => {
+        if (touch?.id !== ev.pointerId) return;
+        if (!touch.tracking) resetReadout();
+        clearTouch();
+      });
+      canvas.addEventListener("pointercancel", () => {
+        clearTouch();
+        resetReadout();
+      });
+      canvas.addEventListener("pointerleave", (ev) => {
+        if (ev.pointerType !== "touch") resetReadout();
+      });
+    }
+
     _onCanvasMove(ev) {
       if (!this.fallbackCanvas || !this.bars.length || !this.fallbackBox) return;
+      this.motion.finish();
       const rect = this.fallbackCanvas.getBoundingClientRect();
       const x = ev.clientX - rect.left;
       const y = ev.clientY - rect.top;
-      const { padL, plotW } = this.fallbackBox;
-      const ratio = Math.max(0, Math.min(1, (x - padL) / Math.max(plotW, 1)));
-      const idx = Math.round(ratio * (this.bars.length - 1));
+      const idx = this._fallbackBarIndex(x);
       const pt = this.bars[idx];
       if (!pt) return;
       this.hoveredTime = pt.t;
@@ -1289,13 +1478,16 @@
       const w = this.host.clientWidth || 640;
       const h = this.host.clientHeight || 400;
       const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
+      const backingWidth = Math.round(w * dpr);
+      const backingHeight = Math.round(h * dpr);
+      if (canvas.width !== backingWidth) canvas.width = backingWidth;
+      if (canvas.height !== backingHeight) canvas.height = backingHeight;
       const ctx = canvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
       if (!this.bars.length) return;
+      const cursor = this.motion.active ? this.motion.cursor : Infinity;
       const isPct = app.chartMode === "pct";
       const padL = 12;
       const padR = 62;
@@ -1317,9 +1509,9 @@
       }
       for (const p of bands.buyPts) vals.push(p.value);
       for (const p of bands.sellPts) vals.push(p.value);
-      if (!vals.length) return;
-      let minV = Math.min(...vals);
-      let maxV = Math.max(...vals);
+      if (!vals.length && !volH) return;
+      let minV = vals.length ? Math.min(...vals) : 0;
+      let maxV = vals.length ? Math.max(...vals) : 1;
       if (maxV - minV < 1e-6) { minV -= 1; maxV += 1; }
       const margin = (maxV - minV) * 0.08;
       minV -= margin;
@@ -1327,13 +1519,46 @@
 
       const xOf = (i) => padL + (this.bars.length === 1 ? plotW / 2 : (i / (this.bars.length - 1)) * plotW);
       const yOf = (v) => padT + ((maxV - v) / (maxV - minV)) * plotH;
+      const lineInk = (color) => {
+        if (!this.motion.active) return color;
+        const from = xOf(this.motion.exposedCursor), to = xOf(cursor);
+        if (to - from <= 0.5) return color;
+        const ramp = ctx.createLinearGradient(from, 0, to, 0);
+        ramp.addColorStop(0, color);
+        ramp.addColorStop(1, "transparent");
+        return ramp;
+      };
+
+      // 所有曲线共用真实分钟索引。参考线缺值时，末端在相邻有效点间插值。
+      const traceLine = (points, indexOf, valueOf) => {
+        let lastIndex = -1;
+        let lastValue;
+        ctx.beginPath();
+        for (let i = 0; i < points.length; i++) {
+          const index = indexOf(points[i], i);
+          const value = valueOf(points[i]);
+          if (index === undefined || !finite(value)) continue;
+          if (index > cursor) {
+            if (lastIndex >= 0 && cursor > lastIndex) {
+              const fraction = (cursor - lastIndex) / (index - lastIndex);
+              ctx.lineTo(xOf(cursor), yOf(lastValue + (value - lastValue) * fraction));
+            }
+            break;
+          }
+          if (lastIndex < 0) ctx.moveTo(xOf(index), yOf(value));
+          else ctx.lineTo(xOf(index), yOf(value));
+          lastIndex = index;
+          lastValue = value;
+        }
+        ctx.stroke();
+      };
 
       // 网格与右轴标签
       ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
-      ctx.fillStyle = "#617492";
+      ctx.fillStyle = "#a8bad3";
       ctx.font = "10.5px ui-monospace, Consolas, monospace";
       ctx.lineWidth = 1;
-      for (let g = 0; g <= 4; g++) {
+      for (let g = 0; vals.length && g <= 4; g++) {
         const y = padT + (g / 4) * plotH;
         const val = maxV - (g / 4) * (maxV - minV);
         ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
@@ -1346,7 +1571,9 @@
         const vTop = padT + plotH + 8;
         const bw = Math.max(1.5, plotW / Math.max(this.bars.length, 1) * 0.72);
         this.bars.forEach((b, i) => {
-          const bh = ((b.vol || 0) / maxVol) * volH;
+          const fraction = this.motion.active ? this.motion.barFraction(i) : 1;
+          const bh = ((b.vol || 0) / maxVol) * volH * fraction;
+          if (!bh) return;
           ctx.fillStyle = b.up ? "rgba(255, 77, 94, 0.45)" : "rgba(0, 229, 153, 0.4)";
           ctx.fillRect(xOf(i) - bw / 2, vTop + volH - bh, bw, bh);
         });
@@ -1358,20 +1585,11 @@
       for (const def of drawOrder) {
         const k = isPct ? def.pctKey : def.priceKey;
         ctx.save();
-        ctx.strokeStyle = def.key === "stock" ? stockTone.line : def.color;
+        ctx.strokeStyle = lineInk(def.key === "stock" ? stockTone.line : def.color);
         ctx.globalAlpha = def.primary ? 1.0 : (def.key === "leader" ? 0.85 : 0.65);
         ctx.lineWidth = def.key === "stock" ? 1.8 : (def.key === "vwap" ? 1.45 : (def.key === "leader" ? 1.2 : 1.0));
         if (def.dashed) ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        let started = false;
-        this.bars.forEach((b, i) => {
-          if (!finite(b[k])) return;
-          const x = xOf(i);
-          const y = yOf(b[k]);
-          if (!started) { ctx.moveTo(x, y); started = true; }
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
+        traceLine(this.bars, (_, i) => i, (bar) => bar[k]);
         ctx.restore();
       }
       if (app.layers.vwap) {
@@ -1379,27 +1597,17 @@
         for (const [pts, color] of [[bands.buyPts, "rgba(244, 63, 94, 0.58)"], [bands.sellPts, "rgba(16, 185, 129, 0.58)"]]) {
           if (!pts.length) continue;
           ctx.save();
-          ctx.strokeStyle = color;
+          ctx.strokeStyle = lineInk(color);
           ctx.lineWidth = 1.0;
           ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          let started = false;
-          for (const p of pts) {
-            const idx = timeToIdx.get(p.time);
-            if (idx === undefined) continue;
-            const x = xOf(idx);
-            const y = yOf(p.value);
-            if (!started) { ctx.moveTo(x, y); started = true; }
-            else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
+          traceLine(pts, (point) => timeToIdx.get(point.time), (point) => point.value);
           ctx.restore();
         }
       }
 
       // 底部时间刻度
       const step = Math.max(1, Math.floor(this.bars.length / 5));
-      ctx.fillStyle = "#617492";
+      ctx.fillStyle = "#a8bad3";
       for (let i = 0; i < this.bars.length; i += step) {
         ctx.fillText(fmtTime(this.bars[i].t), xOf(i) - 14, h - 8);
       }
@@ -1429,7 +1637,11 @@
       const vwapTxt = finite(pt.v) ? `¥${fpx(pt.v)} (${fpct(pt.vc)})` : "--";
       const lotTxt = fmtShou(pt.vol);
       const amtTxt = fmtBarAmt(pt.vol, pt.p);
-      const volLine = amtTxt !== "--" ? `${lotTxt} · ${amtTxt}` : lotTxt;
+      let volLine = amtTxt !== "--" ? `${lotTxt} · ${amtTxt}` : lotTxt;
+      if (this.fallbackCanvas && isHover && window.matchMedia("(hover: none)").matches) {
+        const ratio = this._barVolRatio(pt);
+        if (ratio !== null) volLine += ` · ${ratio.toFixed(1)}×均量`;
+      }
       const items = [
         `<span class="dock-time">${isHover ? "悬停" : (this.stock?.chart_preview ? "回看" : "最新")} ${fmtTime(pt.t, true)}${phTag}</span>`,
         `<span class="dock-item"><span class="dock-k">底仓</span><span class="dock-v ${cls(pt.chg)}">¥${fpx(pt.p)} (${fpct(pt.chg)})</span></span>`,
@@ -1438,26 +1650,65 @@
         `<span class="dock-item"><span class="dock-k">${esc(leaderName)}差</span><span class="dock-v ${cls(spread)}">${fpct(spread)}</span></span>`,
         `<span class="dock-item"><span class="dock-k">成交</span><span class="dock-v ${pt.up ? "up" : "down"}">${volLine}</span></span>`,
       ];
-      this.dock.innerHTML = items.join("");
+      this.dock.innerHTML = items.join("") + '<span class="chart-touch-hint">双击图中分钟看明细</span>';
+    }
+
+    _renderTouchDetail(pt) {
+      const values = $("chart-touch-values");
+      const html = this._tooltipDetailHtml(pt, fmtShou(pt.vol), fmtBarAmt(pt.vol, pt.p), this._barVolRatio(pt));
+      if (this.touchDetailMarkup !== html) {
+        values.innerHTML = html;
+        this.touchDetailMarkup = html;
+      }
+      $("chart-touch-detail").hidden = false;
+    }
+
+    _closeTouchDetail() {
+      this.touchDetailTime = null;
+      $("chart-touch-detail").hidden = true;
     }
 
     _showTooltip(pt, x, y) {
-      if (window.innerWidth <= 640 || (window.matchMedia && window.matchMedia("(hover: none)").matches)) {
+      if (this.wrap.dataset.pointer === "touch" || window.innerWidth <= 640 || window.matchMedia("(hover: none)").matches) {
         this._hideTooltip();
         return;
       }
+      this.tooltipPointer = { x, y };
+      this.tooltip.classList.toggle("detail-tip", this.tooltipDetails);
+      const lotTxt = fmtShou(pt.vol);
+      const amtTxt = fmtBarAmt(pt.vol, pt.p);
+      const ratio = this._barVolRatio(pt);
+      const quotePrice = (price) => finite(price) ? `¥${fpxCode(price, this.stock?.code)}` : "—";
+      const summary = `
+        <div class="tt-head"><time>${fmtTime(pt.t)}</time><span class="tt-disclosure">按住 Shift 看明细</span></div>
+        <div class="tt-compact-row"><span>底仓</span><b class="${cls(pt.chg)}">${quotePrice(pt.p)}　${fpct(pt.chg)}</b></div>
+        <div class="tt-compact-row"><span>均线</span><b>${quotePrice(pt.v)}</b></div>
+        <div class="tt-compact-row"><span>成交</span><b>${lotTxt}${ratio === null ? "" : ` · ${ratio.toFixed(1)}×均量`}</b></div>
+        <div class="tt-compact-row"><span>金额</span><b>${amtTxt}</b></div>`;
+      const markup = this.tooltipDetails ? this._tooltipDetailHtml(pt, lotTxt, amtTxt, ratio) : summary;
+      if (this.tooltipMarkup !== markup) {
+        this.tooltip.innerHTML = markup;
+        this.tooltipMarkup = markup;
+      }
+      this.tooltip.classList.remove("hidden");
+      const margin = 4;
+      const width = this.tooltip.offsetWidth, height = this.tooltip.offsetHeight;
+      const maxLeft = this.wrap.clientWidth - width - margin;
+      const preferredLeft = x + 12 <= maxLeft ? x + 12 : x - width - 12;
+      this.tooltip.style.left = `${Math.max(margin, Math.min(maxLeft, preferredLeft))}px`;
+      this.tooltip.style.top = `${Math.max(margin, Math.min(this.wrap.clientHeight - height - margin, y - 12))}px`;
+    }
+
+    _tooltipDetailHtml(pt, lotTxt, amtTxt, ratio) {
       const names = anchorNamesMap(this.stock);
       const spread = finite(pt.lc) && finite(pt.chg) ? pt.lc - pt.chg : null;
       const stockDot = resolveStockTone(this.stock, this._latestBar()).line;
       const ph = this._phaseMeta(pt);
       const phTag = ph ? ` <span class="chart-phase-pill ${ph.cls}">${ph.text}</span>` : "";
-      const vwapTxt = finite(pt.v) ? `¥${fpx(pt.v)} (${fpct(pt.vc)})` : "--";
-      const maTxt = finite(pt.ma) ? `¥${fpx(pt.ma)} (${fpct(pt.mac)})` : "--";
-      const lotTxt = fmtShou(pt.vol);
-      const amtTxt = fmtBarAmt(pt.vol, pt.p);
-      const ratio = this._barVolRatio(pt);
+      const vwapTxt = finite(pt.v) ? `¥${fpxCode(pt.v, this.stock?.code)} (${fpct(pt.vc)})` : "--";
+      const maTxt = finite(pt.ma) ? `¥${fpxCode(pt.ma, this.stock?.code)} (${fpct(pt.mac)})` : "--";
       const amtRatioTxt = ratio !== null ? `${amtTxt} (${ratio.toFixed(1)}x)` : amtTxt;
-      this.tooltip.innerHTML = `
+      return `
         <div class="tt-head">
           <span>${fmtTime(pt.t, true)}${phTag}</span>
           <span class="${cls(pt.chg)}">${fpct(pt.chg)}</span>
@@ -1465,7 +1716,7 @@
         <div class="tt-grid">
           <div class="tt-row">
             <span class="tt-name"><span class="tt-dot" style="background:${stockDot}"></span>底仓价</span>
-            <span class="tt-val ${cls(pt.chg)}">¥${fpx(pt.p)} (${fpct(pt.chg)})</span>
+            <span class="tt-val ${cls(pt.chg)}">¥${fpxCode(pt.p, this.stock?.code)} (${fpct(pt.chg)})</span>
           </div>
           <div class="tt-row">
             <span class="tt-name"><span class="tt-dot" style="background:#FFE042"></span>分时均线</span>
@@ -1502,19 +1753,10 @@
           <span>ETF3分速: <b class="${cls(pt.es3)}">${fpct(pt.es3)}</b></span>
         </div>
       `;
-      this.tooltip.classList.remove("hidden");
-
-      const wrapW = this.wrap.clientWidth || 700;
-      const wrapH = this.wrap.clientHeight || 410;
-      const ttW = this.tooltip.offsetWidth || 255;
-      const ttH = this.tooltip.offsetHeight || 220;
-      const left = x + 18 + ttW > wrapW ? Math.max(8, x - ttW - 14) : x + 16;
-      const top = y + 14 + ttH > wrapH ? Math.max(8, wrapH - ttH - 10) : Math.max(8, y - 10);
-      this.tooltip.style.left = `${left}px`;
-      this.tooltip.style.top = `${top}px`;
     }
 
     _hideTooltip() {
+      this.tooltipPointer = null;
       this.tooltip.classList.add("hidden");
     }
   }
@@ -1624,33 +1866,53 @@
     setHtmlIfChanged("sys-meta", $("sys-meta"), metaHtml, metaHtml);
 
     const active = currentStock();
+    if ($("watch-count")) $("watch-count").textContent = String((data.stocks || []).length);
     const tabsHtml = (data.stocks || []).map((s) => {
       const q = s.quote || {};
       const chg = q["涨跌幅"];
       const badge = stateBadgeMeta(s);
-      const isAct = active && s.code === active.code;
       const fireTag = (s.fired || []).length ? ` · 触发:${s.fired[0]}` : "";
       return `
-        <button type="button" class="stock-tab ${isAct ? "active" : ""}" data-code="${esc(s.code)}">
-          <div class="st-main">
+        <button type="button" class="stock-tab" data-code="${esc(s.code)}"
+            title="${esc(s.name + " · " + s.code)}">
+          <span class="st-main">
             <span class="st-name">${esc(s.name)}</span>
+            <span class="st-price ${cls(chg)}">${q["最新价"] > 0 ? fpxCode(q["最新价"], s.code) : "--"}</span>
+          </span>
+          <span class="st-quote">
             <span class="st-code">${esc(s.code)}</span>
-          </div>
-          <div class="st-quote">
-            <span class="st-price ${cls(chg)}">${fpx(q["最新价"])}</span>
+            <span class="st-badge ${badge.cls}">${esc(badge.text + fireTag)}</span>
             <span class="st-chg ${cls(chg)}">${fpct(chg)}</span>
-          </div>
-          <span class="st-badge ${badge.cls}">${esc(badge.text + fireTag)}</span>
+          </span>
         </button>
       `;
     }).join("");
-    setHtmlIfChanged("tabs", $("tabs"), tabsHtml, tabsHtml);
+    const tabs = $("tabs");
+    const oldActive = tabs.querySelector(".active")?.dataset.code;
+    const focusedCode = tabs.contains(document.activeElement) ? document.activeElement.dataset.code : null;
+    setHtmlIfChanged("tabs", tabs, tabsHtml, tabsHtml);
+    for (const button of tabs.children) {
+      const selected = button.dataset.code === active?.code;
+      button.classList.toggle("active", selected);
+      if (button.getAttribute("aria-pressed") !== String(selected)) button.setAttribute("aria-pressed", String(selected));
+    }
+    if (focusedCode && !tabs.contains(document.activeElement)) {
+      Array.from(tabs.children).find((btn) => btn.dataset.code === focusedCode)?.focus({ preventScroll: true });
+    }
+    if (active && oldActive !== active.code && tabs.scrollWidth > tabs.clientWidth) {
+      const button = tabs.querySelector(".active")?.getBoundingClientRect();
+      const list = tabs.getBoundingClientRect();
+      if (button && button.left < list.left) tabs.scrollLeft -= list.left - button.left;
+      if (button && button.right > list.right) tabs.scrollLeft += button.right - list.right;
+    }
   }
 
   function renderBanner(stock) {
     const el = $("alert-banner");
     const msgs = [];
     const actions = [];
+    const details = [];
+    let detailTitle = "";
     let hasDanger = false;
     let hasWarn = false;
     let hasInfo = false;
@@ -1685,7 +1947,8 @@
       } else noticeText = "告警发送中";
       if (foState === "failed") hasDanger = true;
       else hasWarn = true;
-      msgs.push(`模型已自动切换（${channelLabel}）：${fromModel} → ${fo.to_model || "--"}（${fo.reason || "限流/熔断"}）· ${noticeText}`);
+      detailTitle = `${channelLabel}模型已自动切换 · ${noticeText.split("：")[0]}`;
+      details.push(`${fromModel} → ${fo.to_model || "--"}（${fo.reason || "限流/熔断"}）· ${noticeText}`);
       actions.push(`<button type="button" class="hud-btn-mini" data-action="open-ai-settings">查看设置</button>`);
       if (foState !== "delivered" && foState !== "in_app_only") {
         actions.push(`<button type="button" class="hud-btn-mini" data-action="retry-ai-notice">重试告警</button>`);
@@ -1700,7 +1963,7 @@
       msgs.push(
         ovEnabled
           ? `跨日接回盯盘中：${stock.name} 有 ${overnight} 笔隔夜单（止盈全天有效，${ovSlAt} 后启用宽止损护栏）。`
-          : `发现 ${overnight} 笔跨日未平做 T 单（${stock.name}），请优先在右侧「正式规则 AI & 执行」核对了结。`
+          : `${stock.name} 有 ${overnight} 笔跨日未平做 T 单，请在「信号与持仓」核对。`
       );
     }
 
@@ -1710,30 +1973,40 @@
     }
     if (stock.stale) {
       if (isOffMarketMode(app.data)) {
-        msgs.push(offMarketNotice(app.data, stock));
+        if (!detailTitle) detailTitle = `${offMarketLabel(app.data)} · 自动信号暂停`;
+        details.push(offMarketNotice(app.data, stock));
       } else {
         hasDanger = true;
-        msgs.push("盘中非实时分时或数据已过时，当前进入 fail-closed 保护模式（暂停自动信号生成）。");
+        msgs.push("分时行情已过期，自动信号已暂停。");
       }
     }
     if ((stock.fired || []).length) {
       hasDanger = true;
-      msgs.push(`算子条件触发：${stock.fired.join(" / ")}，请查看右侧正式审核状态与位置。`);
+      msgs.push(`${stock.fired.join(" / ")} 已触发，请查看正式审核结果。`);
     }
     if (stock.pending) {
       hasInfo = true;
       msgs.push(`待确认信号【${stock.pending.op} @ ¥${fpx(stock.pending.price)}】，请在 3 分钟有效期内确认或放弃。`);
     }
-    if (!msgs.length) {
-      el.classList.add("hidden");
-      app.domSigs.banner = "";
-      return;
+    if (stock.pending || overnight || (stock.fired || []).length) {
+      actions.push('<button type="button" class="hud-btn-mini" data-view-link="execution">查看信号与持仓</button>');
+    }
+    const attentionCount = msgs.length + (fo ? 1 : 0);
+    const count = $("notice-count");
+    if (count) {
+      count.textContent = String(attentionCount);
+      count.classList.toggle("hidden", attentionCount === 0);
     }
     const level = hasDanger ? "danger" : (hasWarn ? "warn" : (hasInfo ? "info" : "info offmarket"));
-    const html = `<span>${msgs.map(esc).join(" ｜ ")}</span>${actions.length ? `<span class="banner-actions">${actions.join("")}</span>` : ""}`;
-    const sig = `${level}|${html}`;
+    const noticeList = msgs.map((m) => `<p class="notice-line">${esc(m)}</p>`).join("");
+    const detailBody = details.map((m) => `<p>${esc(m)}</p>`).join("");
+    const actionBar = actions.length ? `<div class="banner-actions">${actions.join("")}</div>` : "";
+    const statusDetails = details.length ? `<div class="notice-detail">
+      <strong>${esc(detailTitle)}</strong><div class="notice-detail-body">${detailBody}</div>
+    </div>` : "";
+    const html = `<div class="notice-copy">${noticeList}${statusDetails || (!msgs.length ? "暂无运行提醒" : "")}</div>${actionBar}`;
     el.className = `alert-banner ${level}`;
-    setHtmlIfChanged("banner", el, sig, html);
+    setHtmlIfChanged("banner", el, html, html);
   }
 
   function renderKpiRibbon(stock) {
@@ -1761,43 +2034,36 @@
 
     const tiles = [
       {
-        label: "最新价 / 日内涨跌",
-        val: `¥${fpx(q["最新价"])}`,
-        valCls: cls(chg),
-        sub: `${fpct(chg)}  (${finite(q["涨跌额"]) ? `${q["涨跌额"] > 0 ? "+" : ""}${fpx(q["涨跌额"])}` : "--"})`,
-        glow: finite(chg) ? (chg > 0 ? "up-glow" : chg < 0 ? "down-glow" : "") : "",
-      },
-      {
-        label: "偏离分时均线 (Dev)",
+        label: "均价偏离",
         val: fpct(dev, true),
         valCls: cls(dev),
         sub: `买<=${fpct(th.vwap_bias_buy, true, 1)} | 卖>=${fpct(th.vwap_bias_sell, true, 1)}`,
         glow: finite(dev) && ((finite(th.vwap_bias_buy) && dev <= th.vwap_bias_buy) || (finite(th.vwap_bias_sell) && dev >= th.vwap_bias_sell)) ? "alert" : "",
       },
       {
-        label: "龙头比价差 (龙头-底仓)",
+        label: "龙头与底仓涨幅差",
         val: fpct(spread, true),
         valCls: cls(spread),
         sub: `滞涨线 >=${fpct(spreadNeed, true, 1)} · 龙头${fpct(lChgDec, true, 1)}`,
         glow: finite(spread) && finite(spreadNeed) && spread >= spreadNeed ? "alert" : "",
       },
       {
-        label: "日内回落 & 1m RSI",
+        label: "日内回落 / 1 分钟 RSI",
         val: `${fpct(pullback, true)} / ${finite(rsiVal) ? Math.round(rsiVal) : "--"}`,
         valCls: cls(pullback),
         sub: `3分涨速 ${fpct(speed3, true)} · RSI超卖<${th.rsi_oversold ?? "--"}`,
       },
       {
         label: "今开 / 昨收",
-        val: `¥${fpx(q["今开"])}`,
+        val: `¥${fpxCode(q["今开"], stock.code)}`,
         valCls: finite(q["今开"]) && finite(q["昨收"]) ? cls(q["今开"] - q["昨收"]) : "flat",
-        sub: `昨收 ¥${fpx(q["昨收"])} · 涨停 ${fpx(q["涨停价"])}`,
+        sub: `昨收 ¥${fpxCode(q["昨收"], stock.code)} · 涨停 ${fpxCode(q["涨停价"], stock.code)}`,
       },
       {
         label: "最高 / 最低 / 振幅",
-        val: `${fpx(q["最高"])} / ${fpx(q["最低"])}`,
+        val: `${fpxCode(q["最高"], stock.code)} / ${fpxCode(q["最低"], stock.code)}`,
         valCls: "flat",
-        sub: `振幅 ${finite(q["振幅"]) ? `${q["振幅"].toFixed(2)}%` : "--"} · 均价 ¥${fpx(vwapPx)}`,
+        sub: `振幅 ${finite(q["振幅"]) ? `${q["振幅"].toFixed(2)}%` : "--"} · 均价 ¥${fpxCode(vwapPx, stock.code)}`,
       },
       {
         label: "成交额 / 换手 / 量比",
@@ -1822,10 +2088,45 @@
     }
     if (finite(livePx)) app.lastPrices[stock.code] = livePx;
 
-    const kpiHtml = tiles.map((t, idx) => `
+    const symbol = String(stock.code);
+    const code = symbol.match(/\d{6}/)?.[0] || symbol;
+    const prefix = symbol.match(/^(sh|sz|bj)|\.(sh|sz|bj|ss)$/i)?.[0].replace(".", "").toUpperCase();
+    const market = prefix === "SS" ? "SH" : (prefix || (/^[569]/.test(code) ? "SH" : /^[0123]/.test(code) ? "SZ" : "BJ"));
+    const stamp = String(q["时间"] || "").match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
+    const usePreview = !(livePx > 0) && stock.chart_preview && latest?.p > 0;
+    const displayPx = usePreview ? latest.p : livePx;
+    const displayChg = usePreview ? latest.chg : chg;
+    const changePx = !usePreview && finite(q["涨跌额"]) && livePx > 0 ? q["涨跌额"] : null;
+    let quoteStamp = "等待报价";
+    if (usePreview) quoteStamp = `分时回看 ${stock.preview_date || ""} ${fmtTime(latest.t)}`;
+    else if (stamp) quoteStamp = `报价 ${stamp[1]}-${stamp[2]}-${stamp[3]} ${stamp[4]}:${stamp[5]}:${stamp[6]}`;
+    else if (livePx > 0) quoteStamp = "报价时间未提供";
+    const glance = [
+      ["今开", fpxCode(q["今开"], stock.code)], ["最高", fpxCode(q["最高"], stock.code)],
+      ["最低", fpxCode(q["最低"], stock.code)], ["成交额", fmtAmtWan(q["成交额_万"])],
+    ];
+    const headingHtml = `
+      <div class="quote-topline">
+        <div class="quote-security">
+          <h1>${esc(stock.name)}</h1>
+          <div class="quote-trade ${displayPx > 0 ? cls(displayChg) : "flat"}">
+            <span class="quote-price ${priceFlash}" aria-label="${usePreview ? "回看末价" : "最新价"}">${displayPx > 0 ? fpxCode(displayPx, stock.code) : "—"}</span>
+            <span class="quote-change">${changePx === null ? "" : `<span>${changePx > 0 ? "+" : ""}${fpxCode(changePx, stock.code)}</span>`}
+              <b>${displayPx > 0 ? fpct(displayChg) : "--"}</b></span>
+          </div>
+        </div>
+        <dl class="quote-glance">${glance.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+      </div>
+      <div class="quote-meta">
+        <span class="quote-symbol"><span class="quote-exchange">${esc(market)}</span> ${esc(code)}</span>
+        <span class="quote-stamp">${esc(quoteStamp)}</span>
+      </div>`;
+    setHtmlIfChanged("quote-heading", $("quote-heading"), headingHtml, headingHtml);
+
+    const kpiHtml = tiles.map((t) => `
       <div class="kpi-tile ${t.glow || ""}">
         <div class="kpi-label">${esc(t.label)}</div>
-        <div class="kpi-val ${t.valCls} ${idx === 0 ? priceFlash : ""}">${esc(t.val)}</div>
+        <div class="kpi-val ${t.valCls}">${esc(t.val)}</div>
         <div class="kpi-sub">${esc(t.sub)}</div>
       </div>
     `).join("");
@@ -1839,13 +2140,11 @@
     const names = anchorNamesMap(stock);
     const realPrices = anchorRealPriceMap(stock);
 
-    $("chart-title").textContent = `${stock.name} (${stock.code}) · 分时协同态势图`;
-
     const vwapPx = finite(r.vwap) ? r.vwap : (latest ? latest.v : null);
     const buyPx = finite(vwapPx) && finite(th.vwap_bias_buy) ? vwapPx * (1 + th.vwap_bias_buy) : null;
     const sellPx = finite(vwapPx) && finite(th.vwap_bias_sell) ? vwapPx * (1 + th.vwap_bias_sell) : null;
     const previewTag = stock.chart_preview
-      ? `<span class="band-pill" style="color:var(--accent);border-color:rgba(56,189,248,0.35)">回看 ${esc(stock.preview_date || "最近交易日")}</span>`
+      ? `<span class="band-pill band-preview">回看 ${esc(stock.preview_date || "最近交易日")}</span>`
       : "";
     const bandsHtml = [
       previewTag,
@@ -1856,14 +2155,16 @@
 
     // 更新模式按钮状态
     $("chart-mode-switch").querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mode === app.chartMode);
+      const selected = btn.dataset.mode === app.chartMode;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-pressed", String(selected));
     });
 
     // 更新交互式图层切换条 + 每条线最新数值与涨幅%
     const stockTone = resolveStockTone(stock, latest);
     const layersHtml = LAYER_DEFS.map((def) => {
       const on = Boolean(app.layers[def.key]);
-      const name = def.anchorKey && names[def.anchorKey] ? `${def.label}:${names[def.anchorKey]}` : def.label;
+      const name = def.anchorKey && names[def.anchorKey] ? `${def.label} · ${names[def.anchorKey]}` : def.label;
       let valStr = "--";
       let tip = "点击显示/隐藏该曲线";
       if (latest) {
@@ -1890,7 +2191,7 @@
       }
       const swatchColor = def.key === "stock" ? stockTone.line : def.color;
       return `
-        <button type="button" class="layer-chip ${on ? "" : "off"}" data-layer="${def.key}" title="${esc(tip)}">
+        <button type="button" class="layer-chip ${on ? "" : "off"}" data-layer="${def.key}" title="${esc(tip)}" aria-pressed="${on}">
           <span class="layer-swatch ${def.primary ? "primary" : ""} ${def.dashed ? "dashed" : ""}" style="background:${swatchColor};border-color:${swatchColor}"></span>
           <span>${esc(name)}</span>
           <span class="layer-val">${esc(valStr)}</span>
@@ -1906,10 +2207,10 @@
     const bs = resolveBidSupport(stock);
     const tag = $("book-support-tag");
     if (bs === true) {
-      tag.textContent = "买1~3 托单 ✓";
+      tag.textContent = "买盘占优";
       tag.style.color = "var(--up)";
     } else if (bs === false) {
-      tag.textContent = "卖压较重 ✗";
+      tag.textContent = "卖压较重";
       tag.style.color = "var(--down)";
     } else {
       tag.textContent = "无五档";
@@ -1949,16 +2250,17 @@
         <div class="book-row ${side}">
           <span class="book-bar" style="width:${w}%"></span>
           <span class="book-lvl">${row.lvl}</span>
-          <span class="book-px ${side === "bid" ? "up" : "down"}">${finite(row.px) && row.px > 0 ? row.px.toFixed(2) : "--"}</span>
-          <span class="book-vol">${finite(row.vol) ? Math.round(row.vol) : "--"}</span>
+          <span class="book-px ${side === "bid" ? "up" : "down"}">${finite(row.px) && row.px > 0 ? fpxCode(row.px, stock.code) : "--"}</span>
+          <span class="book-vol">${finite(row.vol) ? Math.round(row.vol).toLocaleString("zh-CN") : "--"}</span>
         </div>
       `;
     };
 
     const bookHtml = `
+      <div class="book-columns"><span>档位</span><span>价格</span><span>挂单量（手）</span></div>
       <div class="book-sides">${asks.slice().reverse().map((r) => renderRow(r, "ask")).join("")}</div>
       <div class="book-mid">
-        <span>卖一/买一价差: <b>${spread !== null ? spread.toFixed(2) : "--"}</b></span>
+        <span>买卖价差 <b>${fpxCode(spread, stock.code)}</b></span>
         <span>外 ${fmtVol(outer)} / 内 ${fmtVol(inner)}</span>
       </div>
       <div class="book-sides">${bids.map((r) => renderRow(r, "bid")).join("")}</div>
@@ -1968,8 +2270,8 @@
           <div class="battle-ask"></div>
         </div>
         <div class="battle-labels">
-          <span class="up">买1~3: ${Math.round(bid3)}手 (${bidPct}%)</span>
-          <span class="down">卖1~3: ${Math.round(ask3)}手 (${100 - bidPct}%)</span>
+          <span class="up">买前三档 ${Math.round(bid3)}手 · ${bidPct}%</span>
+          <span class="down">卖前三档 ${Math.round(ask3)}手 · ${100 - bidPct}%</span>
         </div>
       </div>
     `;
@@ -2006,14 +2308,14 @@
         </thead>
         <tbody>
           ${anchors.map((a) => `
-            <tr>
+            <tr${a.code === stock.code ? ' class="is-holding"' : ""}>
               <td>
                 <div class="anchor-name-cell">
-                  <span class="anchor-role">${esc(a.role)} <span class="anchor-code">${esc(a.code)}</span>${corrBadge(a)}</span>
                   <span class="anchor-title">${esc(a.name)}</span>
+                  <span class="anchor-role">${esc(String(a.role || "").replace(/^[^\p{L}\p{N}]+/u, ""))} <span class="anchor-code">${esc(a.code)}</span>${corrBadge(a)}</span>
                 </div>
               </td>
-              <td class="${cls(a.chg)}">${fpx(a.price)}</td>
+              <td class="${cls(a.chg)}">${fpxCode(a.price, a.code)}</td>
               <td class="${cls(a.chg)}"><b>${fpct(a.chg)}</b></td>
               <td class="${cls(a.dev)}">${fpct(a.dev, true)}</td>
               <td class="${cls(a.speed3)}">${fpct(a.speed3, true)}</td>
@@ -2087,7 +2389,7 @@
       ? `<span class="calib-chip">振幅 ${(calib.amp_median * 100).toFixed(2)}% (${esc(calib.tp_sl_tier || "--")})</span>`
       : "";
     const weakChip = calib.weak_reversion
-      ? `<span class="calib-chip" style="border-color:rgba(245,158,11,0.4);color:#fcd34d;">⚠ 近期回归胜率偏弱</span>`
+      ? `<span class="calib-chip" style="color:var(--amber);">近期回归胜率偏弱</span>`
       : "";
     const sampleChip = calib.small_sample
       ? `<span class="calib-chip" style="color:var(--text-mute);">小样本仅参考</span>`
@@ -2104,8 +2406,8 @@
               style="stroke:${fired.has(app.focusedOp) ? "var(--up)" : (pct >= 70 ? "var(--accent)" : "var(--cyan)")}"></circle>
           </svg>
           <div class="ring-text">
-            <span class="ring-num">${okCount}/${total}</span>
-            <span class="ring-sub">${pct}%</span>
+            <span class="ring-num">${list.length ? `${okCount}/${list.length}` : "—"}</span>
+            <span class="ring-sub">${list.length ? "条件达成" : "待计算"}</span>
           </div>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px;">
@@ -2187,7 +2489,7 @@
     const br = g.breaker || {};
 
     $("shadow-meta").textContent = g.enabled
-      ? `${br.tripped ? "退避熔断中 · " : ""}总在途 ${g.queue_depth ?? 0} · 待评估 ${g.waiting_depth ?? 0} · ${g.workers ?? 6}并发 · 有效 ${counts.current ?? 0}/${counts.returned ?? 0}`
+      ? `${br.tripped ? "退避中 · " : ""}分析中 ${g.queue_depth ?? 0} · 排队 ${g.waiting_depth ?? 0} · 并发 ${g.workers ?? 6} · 有效 ${counts.current ?? 0}/${counts.returned ?? 0}`
       : "实时影子通道已关闭";
 
     const breakerHtml = br.tripped
@@ -2246,12 +2548,12 @@
             </div>
             ${lastRow ? `<div class="standby-msg">${esc(lastRow.name || lastRow.code)} (${esc(lastRow.action || "--")})：${esc(shadowSummary(lastRow, lvj) || "--")}</div>` : ""}
             <div>
-              <button type="button" class="hud-btn-mini" data-open-history="shadow" data-date="${esc(hp.selected_date)}">查看 ${esc(hp.selected_date)} 全部影子 AI 记录 →</button>
+              <button type="button" class="hud-btn-mini" data-open-history="shadow" data-date="${esc(hp.selected_date)}">查看 ${esc(hp.selected_date)} 影子记录</button>
             </div>
           </div>
         `;
       } else {
-        previewCard = `<div><button type="button" class="hud-btn-mini" data-open-history="shadow">查看历史 AI 主判记录 →</button></div>`;
+        previewCard = `<div><button type="button" class="hud-btn-mini" data-open-history="shadow">历史观察记录</button></div>`;
       }
       const standbyHtml = `
         ${breakerHtml}
@@ -2383,7 +2685,6 @@
       return;
     }
 
-    const badge = stateBadgeMeta(stock);
     const rules = app.data?.rules || {};
     const qpx = finite(stock.quote?.["最新价"]) ? stock.quote["最新价"] : "";
     const defLots = defaultLotsFor(stock);
@@ -2432,7 +2733,7 @@
       actionCard = `
         <div class="action-box" data-order-form="confirm" data-of-side="${esc(p.side)}" data-of-tp="${p.tp ?? ""}" data-of-sl="${p.sl ?? ""}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-            <b>🎯 指令 #${p.id} · ${esc(p.op)} (${p.side === "BUY_T" ? "正T买入" : "倒T卖出"})</b>
+            <b>待确认 · ${esc(p.op)}（${p.side === "BUY_T" ? "正T买入" : "倒T卖出"}） #${p.id}</b>
             <span class="mono">触发 ¥${fpxCode(p.price, stock.code)} · 截止 ${esc(p.valid_until || p.expires || "--")}</span>
           </div>
           <div class="hud-sub">已按触发价算好预挂 ¥${fpxCode(p.target, stock.code)} / 保本 ¥${fpxCode(p.breakeven_price, stock.code)} / 止损 ¥${fpxCode(p.stop, stock.code)}；若暂未点确认，后台将先按触发价自动参考跟踪。</div>
@@ -2496,13 +2797,13 @@
       const aiRev = pos.ai_exit_review;
       const aiRevHtml = aiRev ? `
         <div class="pos-ai-review">
-          <b>🤖 AI 出场复核（${esc(aiRev.action || "HOLD")} · ${aiRev.confidence ?? "--"}分 · ${esc(aiRev.model || "--")}）</b>：${esc(aiRev.reason || aiRev.note || aiRev.error || "--")}
+          <b>AI 出场复核（${esc(aiRev.action || "HOLD")} · ${aiRev.confidence ?? "--"}分 · ${esc(aiRev.model || "--")}）</b>：${esc(aiRev.reason || aiRev.note || aiRev.error || "--")}
           ${finite(aiRev.suggested_price) ? ` · <button type="button" class="hud-btn-mini" data-apply-hang="${pos.id}" data-price="${aiRev.suggested_price}">采纳改挂 ¥${fpxCode(aiRev.suggested_price, stock.code)}</button>` : ""}
         </div>
       ` : "";
       const exitPendingHtml = pc ? `
         <div class="exit-pending-banner">
-          <b>⚠️ 已触发【${esc(pc.reason)}】· 触发价 ¥${fpxCode(pc.trigger_price, stock.code)}（${esc(String(pc.triggered_at || "").slice(11, 19))}）</b>
+          <b>${esc(pc.reason)}已触发 · ¥${fpxCode(pc.trigger_price, stock.code)}（${esc(String(pc.triggered_at || "").slice(11, 19))}）</b>
           <div>本出场需你在券商手动撤原限价单并平仓；平完后核对下方成交价点「确认已平仓」完成精准记账，若未平仓可点「我没平·继续盯盘」。</div>
         </div>
         <div class="form-inline">
@@ -2550,7 +2851,7 @@
             </div>
           </div>
           ${(!pc && pos.advice_text) ? `<div class="pos-advice ${advCls}">${esc(pos.advice_text)}</div>` : ""}
-          ${pos.overnight_notified ? `<div class="hud-sub" style="color:var(--cyan);">🌙 已转尾盘留仓跨日（次日宽止损 ¥${fpxCode(pos.overnight_stop, stock.code)}）</div>` : ""}
+          ${pos.overnight_notified ? `<div class="hud-sub" style="color:var(--accent);">已转隔夜持仓，次日宽止损 ¥${fpxCode(pos.overnight_stop, stock.code)}</div>` : ""}
           ${aiRevHtml}
           ${exitPendingHtml}
         </div>
@@ -2576,7 +2877,7 @@
               : `<span class="mono">${esc(fmtLotsText(ov.shares))}</span>`}
           </div>
           <div class="hud-sub">${esc(ovQtyTxt)}成本 ¥${fpxCode(ov.fill, stock.code)} · 预挂止盈 ¥${fpxCode(ov.hang_price ?? ov.target, stock.code)} (全天自动结) · 宽止损 ¥${fpxCode(ovStopPx, stock.code)} (${esc(slStartAt)}后)</div>
-          ${ovPc ? `<div class="exit-pending-banner">⚠️ 隔夜单已触发【${esc(ovPc.reason)}】（触发价 ¥${fpxCode(ovPc.trigger_price, stock.code)}），请去券商撤单平仓后确认。</div>` : ""}
+          ${ovPc ? `<div class="exit-pending-banner">隔夜单已触发${esc(ovPc.reason)}（¥${fpxCode(ovPc.trigger_price, stock.code)}），请在券商撤单平仓后确认。</div>` : ""}
           <div class="form-inline">
             <input class="hud-input narrow" id="ov-close-px-${ov.id}" data-draft="${esc(ovKey)}" type="number" step="${pxStep}" value="${esc(ovVal)}" placeholder="平仓价">
             <button type="button" class="hud-btn-mini hud-btn-sell" data-close-overnight="${ov.id}">${ovPc ? `确认已平仓 (${esc(ovPc.reason)})` : "了结此跨日单"}</button>
@@ -2595,10 +2896,10 @@
       followSigHtml = `
         <div class="follow-sig-box" data-order-form="follow" data-of-side="${esc(s.side)}" data-of-tp="${sigTp ?? ""}" data-of-sl="${sigSl ?? ""}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-            <b>🎯 对着指令 #${s.id} 补录成交 · ${esc(s.op)} (${s.side === "BUY_T" ? "正T买入" : "倒T卖出"})</b>
+            <b>补录成交 · ${esc(s.op)}（${s.side === "BUY_T" ? "正T买入" : "倒T卖出"}） #${s.id}</b>
             <button type="button" class="hud-btn-mini" data-cancel-follow>取消</button>
           </div>
-          <div class="hud-sub">指令时间 ${esc(String(s.ts || "").slice(11, 19))} · 触发价 ¥${fpxCode(s.price, stock.code)}；核对你的真实成交价与手数后立即无缝接管 3 秒精确陪跑。</div>
+          <div class="hud-sub">${esc(String(s.ts || "").slice(11, 19))} 触发于 ¥${fpxCode(s.price, stock.code)}。填写券商实际成交价和手数后，即可跟踪这笔持仓。</div>
           <div class="confirm-grid cols-2">
             <div class="confirm-field">
               <label for="follow-px">实际成交价</label>
@@ -2666,21 +2967,25 @@
         </div>
       `;
     }
+    const closedReason = /休市/.test(sched.reason || "") ? sched.reason.split("，")[0] : "";
+    const standbyText = sched.active ? "策略条件满足后自动审核。" : (closedReason
+      ? `${closedReason}，自动审核已暂停。`
+      : (sched.start && sched.end ? `当前不在自动审核时段（${sched.start}–${sched.end}）。` : "自动审核已暂停。"));
     const verdictHtml = v
       ? `
-        <div class="verdict-box">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <div class="verdict-box exec-review">
+          <div class="exec-review-head">
             <span><b>${esc(v.op || "人工复核")}</b> · <span class="mono">${esc(v.action || "--")}</span></span>
             <span class="mono" style="color:${(vScore || 0) >= (rules.ai_min_score || 60) ? "var(--accent)" : "var(--amber)"}">${vScore ?? "--"} 分 ${v.ai_ms ? `(${v.ai_ms}ms)` : ""}</span>
           </div>
-          <div class="hud-sub" style="color:var(--text-main)">${esc(vMsg)}</div>
+          <div class="exec-review-copy">${esc(vMsg)}</div>
           ${forceHtml}
         </div>
       `
       : `
-        <div class="verdict-box">
-          <div class="standby-msg">${sched.active ? "今日暂未唤醒规则 AI；三算子任一全条件满足时自动审核，或点击右上角“即时分析”。" : esc(sched.reason || "盘外时段暂不自动触发规则 AI，避免空耗 token。")}</div>
-          <div style="margin-top:6px;"><button type="button" class="hud-btn-mini" data-open-history="formal">查看过往正式审核记录 →</button></div>
+        <div class="verdict-box exec-standby">
+          <p class="standby-msg">${stock.ai_busy ? "正在分析当前标的…" : esc(standbyText)}</p>
+          <button type="button" class="exec-text-action" data-open-history="formal">历史审核记录<svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-right"></use></svg></button>
         </div>
       `;
 
@@ -2701,10 +3006,10 @@
       manualOpenHtml = `
         <div class="manual-open-box" data-order-form="manual" data-of-side="${esc(mSide)}">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <b>自主录单（无系统信号）· 实时算价与陪跑</b>
+            <b>自主录单</b>
             <button type="button" class="hud-btn-mini" data-toggle-manual-open="${esc(stock.code)}">收起</button>
           </div>
-          <div class="hud-sub">若跟着系统信号做的，请直接点下方「06 今日信号」对应行右侧的【我跟了这笔】；这里用于系统未发信号、你自己盘感做单时借用盯盘算子。</div>
+          <div class="hud-sub">在这里记录自行成交的交易。跟随系统信号成交时，在今日台账中选择「我跟了这笔」。</div>
           <div class="confirm-grid">
             <div class="confirm-field">
               <label for="mopen-side">做T方向</label>
@@ -2740,13 +3045,25 @@
       `;
     }
     const tl = stock.timeline || [];
+    const overnight = stock.overnight_positions || [];
+    let executionState = STATE_LABELS[stock.state] || stock.state || "等待信号";
+    let needsAction = false;
+    if (stock.position?.pending_close || stock.state === "EXIT_PENDING" || overnight.some(p => p.pending_close)) {
+      executionState = "待确认平仓";
+      needsAction = true;
+    } else if (stock.pending || forceHtml) {
+      executionState = stock.pending ? "待确认成交" : "待人工复核";
+      needsAction = true;
+    } else if (overnight.length && !stock.position) {
+      executionState = "隔夜持仓";
+    }
     const execHtml = `
       <div class="state-strip">
-        <span class="state-pill ${badge.cls}">${esc(STATE_LABELS[stock.state] || stock.state)}</span>
-        <span style="display:flex;align-items:center;gap:6px;">
-          <span class="mono hud-sub">今日成交 ${stock.t_count ?? 0} 次 · 触发 ${stock.signal_count ?? 0} 次</span>
-          ${canManualOpen ? `<button type="button" class="hud-btn-mini" data-toggle-manual-open="${esc(stock.code)}">${isManualOpenShown ? "收起录单" : "+ 自主录单(无信号)"}</button>` : ""}
-        </span>
+        <strong class="exec-state${needsAction ? " needs-action" : ""}">${esc(executionState)}</strong>
+        <div class="exec-state-tools">
+          <div class="exec-counts"><span>今日成交 <b>${stock.t_count ?? 0}</b> 次</span><span>今日触发 <b>${stock.signal_count ?? 0}</b> 次</span></div>
+          ${canManualOpen ? `<button type="button" class="hud-btn-mini exec-entry" aria-expanded="${isManualOpenShown}" data-toggle-manual-open="${esc(stock.code)}" title="记录没有关联信号的实际成交"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#notebook-pen"></use></svg>${isManualOpenShown ? "收起录单" : "自主录单"}</button>` : ""}
+        </div>
       </div>
       ${overnightHtml}
       ${actionCard}
@@ -2762,7 +3079,7 @@
               <span>${esc(item.text)}</span>
             </div>
           `;
-        }).join("") : `<div class="hud-sub">今日暂无状态流转事件</div>`}
+        }).join("") : `<div class="exec-log-empty"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#clock-3"></use></svg>今日暂无操作记录</div>`}
       </div>
     `;
     const execEl = $("exec-body");
@@ -2788,9 +3105,11 @@
     const bodyEl = $("signals-body");
     if (!sigs.length) {
       const hp = app.historyPreview;
-      const prevN = hp?.formal?.length ?? 0;
-      const prevHint = prevN > 0 && hp?.selected_date ? `（${hp.selected_date} 有 ${prevN} 条历史审核，点击右侧「查看历史台账」回看）` : "";
-      const emptySig = `<div class="hud-sub" style="padding:4px 0;">今日暂未触发正式做T信号${esc(prevHint)}。</div>`;
+      const prevHint = hp?.formal?.length && hp.selected_date ? `历史预览 · ${hp.selected_date} · ${hp.formal.length} 条审核` : "";
+      const emptySig = `<div class="ledger-empty">
+        <svg class="work-icon ledger-empty-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#list-checks"></use></svg>
+        <div><strong>今日暂无正式信号</strong>${prevHint ? `<span>${esc(prevHint)}</span>` : ""}</div>
+      </div>`;
       setHtmlIfChanged("signals-body", bodyEl, `${stock.code}|empty|${prevHint}`, emptySig);
       return;
     }
@@ -2846,18 +3165,18 @@
                 actBtns.push(`<button type="button" class="hud-btn-mini" data-edit-close="${s.id}" data-cur-close="${s.close_price ?? ""}">改平仓价</button>`);
               }
               return `
-                <tr data-op="${esc(s.op)}" style="cursor:pointer" title="点击切至该算子条件雷达">
-                  <td class="mono" style="white-space:nowrap;">${esc(String(s.ts || "").slice(11, 19) || s.ts)}</td>
-                  <td style="white-space:nowrap;"><b>${esc(s.op)}</b> · <span class="${s.side === "BUY_T" ? "up" : "down"}">${s.side === "BUY_T" ? "正T买" : "倒T卖"}</span></td>
-                  <td class="mono" style="white-space:nowrap;">¥${fpxCode(s.price, stock.code)}</td>
-                  <td class="mono" style="white-space:nowrap;">
+                <tr data-op="${esc(s.op)}" title="查看该策略的触发条件">
+                  <td class="mono ledger-time">${esc(String(s.ts || "").slice(11, 19) || s.ts)}</td>
+                  <td class="ledger-side"><button type="button" class="ledger-op" title="查看触发条件">${esc(s.op)}</button> · <span class="${s.side === "BUY_T" ? "up" : "down"}">${s.side === "BUY_T" ? "正T买" : "倒T卖"}</span></td>
+                  <td class="mono" data-label="触发价">¥${fpxCode(s.price, stock.code)}</td>
+                  <td class="mono ledger-prices" data-label="预挂 / 保本 / 止损">
                     <span class="up">¥${fpxCode(s.target, stock.code)}</span> /
                     <span style="color:#fcd34d;">¥${fpxCode(s.breakeven_price, stock.code)}</span> /
                     <span class="down">¥${fpxCode(s.stop, stock.code)}</span>
                   </td>
-                  <td class="mono">${s.ai_score ?? "--"}分 (${esc(s.ai_action || "--")}) ${s.approved ? "✓" : "✗"}<div class="hud-sub" style="font-family:inherit;max-width:220px;white-space:normal;">${esc(s.ai_reason || "--")}</div></td>
-                  <td><span class="hud-tag">${esc(s.state || "--")}</span>${dynHtml}</td>
-                  <td><div class="sig-act-btns">${actBtns.join("") || `<span class="hud-sub">--</span>`}</div></td>
+                  <td data-label="正式审核"><span class="mono">${s.ai_score ?? "--"} 分 · ${esc(s.ai_action || "--")} · ${s.approved ? "已放行" : "未放行"}</span><div class="hud-sub ledger-reason">${esc(s.ai_reason || "--")}</div></td>
+                  <td data-label="跟踪状态"><span class="hud-tag">${esc(STATE_LABELS[s.state] || s.state || "--")}</span>${dynHtml}</td>
+                  <td class="ledger-actions"><div class="sig-act-btns">${actBtns.join("") || `<span class="hud-sub">—</span>`}</div></td>
                 </tr>
               `;
             }).join("")}
@@ -2870,92 +3189,112 @@
 
   /* -------------------- 推送模态窗、系统设置与 Token 看板 -------------------- */
 
+  function selectPushChannel(bodyEl, key) {
+    for (const btn of bodyEl.querySelectorAll("[data-push-channel]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.pushChannel === key));
+    }
+    for (const editor of bodyEl.querySelectorAll("[data-push-editor]")) {
+      editor.hidden = editor.dataset.pushEditor !== key;
+    }
+  }
+
+  function updatePushField(input, field, config) {
+    const stored = config[field.key];
+    const configured = stored != null && stored !== "";
+    const clearing = Boolean(app.clearedPush[field.key]);
+    const editing = Boolean(app.dirtyPush[field.key]?.trim());
+    const note = clearing ? "待清空" : editing ? "待保存" : configured ? "已设置" : "";
+    const placeholder = clearing ? "保存后清空" : configured
+      ? (field.advanced ? String(stored) : "留空保留当前设置") : field.placeholder;
+    const group = input.closest(".field-group");
+    const hint = group.querySelector("small");
+    const clear = group.querySelector("[data-clear-push]");
+    if (input.placeholder !== placeholder) input.placeholder = placeholder;
+    if (hint.textContent !== note) hint.textContent = note;
+    clear.hidden = !(configured || editing || clearing);
+    clear.textContent = clearing ? "撤销清空" : "清空";
+  }
+
   function renderPushPanelInto(bodyEl, forceRebuildForm = false, prefix = "push") {
     const data = app.data;
     if (!data || !bodyEl) return;
-    const pcfg = data.push_cfg || {};
-    const activeChans = new Set(data.channels || []);
-    const allChans = [
-      { key: "feishu_webhook", name: "飞书" },
-      { key: "wecom_webhook", name: "企业微信" },
-      { key: "serverchan_key", name: "Server酱" },
-      { key: "email", name: "QQ邮箱" },
-    ];
+    const config = data.push_cfg || {};
+    const ready = new Set(data.channels || []);
     const rowId = `${prefix}-channels-row`;
     const logId = `${prefix}-log-box`;
-    const testChanId = `${prefix}-test-channel`;
-    const saveId = prefix === "push" ? "btn-push-save" : `btn-${prefix}-save`;
-    const testId = prefix === "push" ? "btn-push-test" : `btn-${prefix}-test`;
-    const fbId = `${prefix}-feedback`;
-
-    if (!forceRebuildForm && bodyEl.querySelector(`#${rowId}`)) {
-      const statusRow = $(rowId);
-      if (statusRow) {
-        statusRow.innerHTML = allChans.map((c) => {
-          const ok = activeChans.has(c.name);
-          return `<div class="ch-pill ${ok ? "ready" : ""}"><span>${esc(c.name)}</span><span class="mono">${ok ? "就绪 ✓" : "未配置"}</span></div>`;
-        }).join("");
+    if (forceRebuildForm || !bodyEl.querySelector(`#${rowId}`)) {
+      const channels = PUSH_CHANNELS.slice().sort((a, b) => Number(ready.has(b.name)) - Number(ready.has(a.name)));
+      const fieldHtml = (field) => {
+        const id = `${prefix}-field-${field.key}`;
+        return `<div class="field-group">
+          <div class="field-label"><label for="${id}">${field.label} <small></small></label>
+            <button type="button" class="field-clear" data-clear-push="${field.key}" aria-label="清空或撤销清空${field.label}" hidden>清空</button></div>
+          <input class="hud-input push-input" id="${id}" data-push-key="${field.key}" type="${field.type}"
+            autocomplete="${field.type === "password" ? "new-password" : "off"}" spellcheck="false">
+        </div>`;
+      };
+      bodyEl.innerHTML = `<div class="push-workspace">
+        <div class="push-config">
+          <div class="push-directory">
+            <h4>通知渠道</h4>
+            <div class="push-channel-list" id="${rowId}" role="group" aria-label="选择通知渠道">
+              ${channels.map((c) => `<button type="button" data-push-channel="${c.key}" aria-controls="${prefix}-editor-${c.key}">
+                <span>${c.title}</span><small></small></button>`).join("")}
+            </div>
+          </div>
+          <div class="push-editor">
+            ${channels.map((c) => {
+              const fields = PUSH_FIELDS.filter((f) => f.channel === c.key);
+              const advanced = fields.filter((f) => f.advanced);
+              return `<section id="${prefix}-editor-${c.key}" data-push-editor="${c.key}" aria-labelledby="${prefix}-title-${c.key}" hidden>
+                <h4 id="${prefix}-title-${c.key}">${c.title}</h4>
+                <div class="push-fields">${fields.filter((f) => !f.advanced).map(fieldHtml).join("")}</div>
+                ${advanced.length ? `<details class="push-smtp"><summary>高级 SMTP 设置</summary>
+                  <div class="push-fields">${advanced.map(fieldHtml).join("")}</div></details>` : ""}
+              </section>`;
+            }).join("")}
+            <button type="button" class="hud-btn" id="btn-${prefix}-save" data-push-act="save">保存更改</button>
+          </div>
+        </div>
+        <section class="push-delivery">
+          <h4>测试投递</h4><div class="push-test-controls">
+            <select class="hud-input" id="${prefix}-test-channel" data-push-role="test-channel" aria-label="测试投递渠道">
+              <option value="">全部已配置通道</option>
+              ${channels.map((c) => `<option value="${c.key}">${c.title}</option>`).join("")}
+            </select>
+            <button type="button" class="hud-btn" id="btn-${prefix}-test" data-push-act="test">发送测试卡</button>
+          </div>
+        </section>
+        <span id="${prefix}-feedback" data-push-role="feedback" class="hud-sub push-feedback" role="status"></span>
+        <section class="push-records">
+          <h4>最近推送记录</h4><div id="${logId}" class="push-log"></div>
+        </section>
+      </div>`;
+      selectPushChannel(bodyEl, channels[0].key);
+      for (const input of bodyEl.querySelectorAll("[data-push-key]")) {
+        input.value = app.dirtyPush[input.dataset.pushKey] || "";
       }
-      const logEl = $(logId);
-      if (logEl) logEl.innerHTML = renderPushLogHtml(data.push_log || []);
-      return;
     }
 
-    const renderGroup = (grp, title) => {
-      const fields = PUSH_FIELDS.filter((f) => f.group === grp);
-      return `
-        <div class="push-section-title">${esc(title)}</div>
-        <div class="push-form-grid">
-          ${fields.map((f) => {
-            const cur = pcfg[f.key];
-            const hasCur = cur !== "" && cur !== null && cur !== undefined;
-            const configuredHint = cur === "已配置" || hasCur ? `当前：${cur}` : "未设置";
-            const cleared = Boolean(app.clearedPush[f.key]);
-            const dirtyVal = typeof app.dirtyPush[f.key] === "string" ? app.dirtyPush[f.key] : "";
-            return `
-              <div class="field-group ${f.full ? "full" : ""}">
-                <div class="field-label">
-                  <span>${esc(f.label)} <small style="color:var(--text-mute)">(${esc(cleared ? "将在保存时清空" : configuredHint)})</small></span>
-                  <button type="button" class="field-clear" data-clear-push="${f.key}">清空</button>
-                </div>
-                <input class="hud-input push-input" data-push-key="${f.key}" type="${f.type}" value="${esc(dirtyVal)}" placeholder="${esc(cleared ? "将在保存时清空此项" : f.placeholder)}">
-              </div>
-            `;
-          }).join("")}
-        </div>
-      `;
-    };
-
-    bodyEl.innerHTML = `
-      <div class="push-channels-grid" id="${rowId}">
-        ${allChans.map((c) => {
-          const ok = activeChans.has(c.name);
-          return `<div class="ch-pill ${ok ? "ready" : ""}"><span>${esc(c.name)}</span><span class="mono">${ok ? "就绪 ✓" : "未配置"}</span></div>`;
-        }).join("")}
-      </div>
-
-      ${renderGroup("bot", "即时告警机器人（飞书 / 企业微信 / Server酱）")}
-      ${renderGroup("email", "QQ 邮箱 SMTP 提醒（发件邮箱与 16 位授权码）")}
-
-      <div class="form-inline" style="justify-content:space-between;">
-        <div class="form-inline">
-          <button type="button" class="hud-btn hud-btn-cyan" id="${saveId}" data-push-act="save">保存推送与邮箱</button>
-          <select class="hud-input" id="${testChanId}" data-push-role="test-channel">
-            <option value="">全部已配置通道</option>
-            ${allChans.map((c) => `<option value="${c.key}">${esc(c.name)}</option>`).join("")}
-          </select>
-          <button type="button" class="hud-btn" id="${testId}" data-push-act="test">发一张测试卡</button>
-        </div>
-        <span id="${fbId}" data-push-role="feedback" class="hud-sub"></span>
-      </div>
-
-      <div>
-        <div class="field-label" style="margin-bottom:6px;"><span>最近推送流水</span></div>
-        <div id="${logId}" class="timeline-box" style="max-height:170px;">
-          ${renderPushLogHtml(data.push_log || [])}
-        </div>
-      </div>
-    `;
+    for (const channel of PUSH_CHANNELS) {
+      const btn = bodyEl.querySelector(`[data-push-channel="${channel.key}"]`);
+      const channelReady = ready.has(channel.name);
+      const status = channelReady ? "就绪" : "未配置";
+      const label = btn.querySelector("small");
+      if (label.textContent !== status) label.textContent = status;
+      btn.classList.toggle("ready", channelReady);
+      btn.classList.toggle("unconfigured", !channelReady);
+    }
+    for (const f of PUSH_FIELDS) {
+      updatePushField(bodyEl.querySelector(`[data-push-key="${f.key}"]`), f, config);
+    }
+    const log = bodyEl.querySelector(`#${logId}`);
+    const logs = data.push_log || [];
+    const signature = JSON.stringify(logs);
+    if (log._pushSignature !== signature) {
+      log.innerHTML = renderPushLogHtml(logs);
+      log._pushSignature = signature;
+    }
   }
 
   function renderPushModal(forceRebuildForm = false) {
@@ -3037,8 +3376,8 @@
     for (const v of (magpieObj?.vendors || [])) qMap.set(v.provider, v);
     const items = rawVendors.map((v) => {
       const q = qMap.get(v.vendor);
-      const rem = q?.best_remaining_pct;
-      const status = q?.status || "unknown";
+      const rem = q ? vendorQuotaPct(q) : null;
+      const status = accountQuotaTone(rem);
       return {
         ...v,
         quotaStatus: status,
@@ -3049,11 +3388,14 @@
     });
     const rank = { ok: 0, low: 1, unknown: 2, exhausted: 3 };
     items.sort((a, b) => {
-      const ra = rank[a.quotaStatus] ?? 2;
-      const rb = rank[b.quotaStatus] ?? 2;
+      // 自动预填沿用探针提供的排序口径，余量标签单独按显示阈值计算。
+      const aProbe = qMap.get(a.vendor);
+      const bProbe = qMap.get(b.vendor);
+      const ra = rank[aProbe?.status] ?? 2;
+      const rb = rank[bProbe?.status] ?? 2;
       if (ra !== rb) return ra - rb;
-      const remA = finite(a.remainingPct) ? a.remainingPct : -1;
-      const remB = finite(b.remainingPct) ? b.remainingPct : -1;
+      const remA = aProbe?.best_remaining_pct ?? -1;
+      const remB = bProbe?.best_remaining_pct ?? -1;
       return remB - remA;
     });
     return items;
@@ -3062,7 +3404,7 @@
   function vendorOptionText(v) {
     const base = `${v.label} (${v.vendor}) · ${v.count}模型`;
     if (v.quotaStatus === "exhausted") return `${base} · 已耗尽 0%`;
-    if (finite(v.remainingPct)) return `${base} · 剩 ${v.remainingPct}%`;
+    if (finite(v.remainingPct)) return `${base} · 剩 ${quotaPctText(v.remainingPct)}`;
     return base;
   }
 
@@ -3090,7 +3432,7 @@
       return `
         <div class="field-group">
           <div class="field-label"><span>厂商</span><small style="color:var(--text-mute)">(未能在线拉取)</small></div>
-          <select class="hud-select" id="${prefix}-vendor" disabled><option value="__all__">未拉取到厂商列表</option></select>
+          <select class="hud-select" id="${prefix}-vendor" data-ap-icon="cube" disabled><option value="__all__">未拉取到厂商列表</option></select>
         </div>
         <div class="field-group">
           <div class="field-label"><span>模型 ID（手动输入或刷新探测）</span></div>
@@ -3104,7 +3446,7 @@
       ...vendors.map((v) => {
         const badge = v.quotaStatus === "exhausted"
           ? "已耗尽 0%"
-          : (finite(v.remainingPct) ? `剩 ${v.remainingPct}%` : `${v.count}模型`);
+          : (finite(v.remainingPct) ? `剩 ${quotaPctText(v.remainingPct)}` : `${v.count}模型`);
         const tone = v.quotaStatus === "exhausted"
           ? "exhausted"
           : (v.quotaStatus === "low" ? "low" : (v.quotaStatus === "ok" ? "ok" : ""));
@@ -3130,11 +3472,11 @@
     return `
       <div class="field-group">
         <div class="field-label"><span>模型厂商</span></div>
-        <select class="hud-select" id="${prefix}-vendor" ${disAttr}>${vendorOpts}</select>
+        <select class="hud-select" id="${prefix}-vendor" data-ap-icon="cube" ${disAttr}>${vendorOpts}</select>
       </div>
       <div class="field-group">
         <div class="field-label"><span>模型选择</span></div>
-        <select class="hud-select" id="${prefix}-model" ${disAttr}>${modelOpts}</select>
+        <select class="hud-select" id="${prefix}-model" data-ap-icon="layers" ${disAttr}>${modelOpts}</select>
       </div>
     `;
   }
@@ -3151,7 +3493,7 @@
         </button>
         ${vendors.map((v) => {
           const stCls = v.quotaStatus === "exhausted" ? "exhausted" : (v.quotaStatus === "low" ? "low" : (v.quotaStatus === "ok" ? "ok" : ""));
-          const pctTxt = finite(v.remainingPct) ? `${v.remainingPct}%` : `${v.count}款`;
+          const pctTxt = finite(v.remainingPct) ? quotaPctText(v.remainingPct) : `${v.count}款`;
           return `
             <button type="button" class="vendor-pill ${stCls} ${activeVendor === v.vendor ? "active" : ""}" data-quick-vendor="${esc(targetPrefix)}:${esc(v.vendor)}">
               <span class="vp-dot ${stCls}"></span>
@@ -3240,12 +3582,13 @@
         };
       };
 
+      const typeIcon = sel.dataset.apIcon ? `<svg class="work-icon select-type-icon" aria-hidden="true" focusable="false" pointer-events="none"><use href="/static/vendor/settings-icons.svg?v=54.1#${esc(sel.dataset.apIcon)}"></use></svg>` : "";
       const syncTrigger = () => {
         trigger.disabled = Boolean(sel.disabled);
         const opt = sel.options[sel.selectedIndex] || sel.options[0];
         const m = getMeta(opt);
         trigger.innerHTML = `
-          <span class="ap-sel-val">
+          ${typeIcon}<span class="ap-sel-val">
             <span class="ap-sel-title">${esc(m.title)}</span>
             ${!isCompact && m.sub ? `<span class="ap-sel-sub">${esc(m.sub)}</span>` : ""}
           </span>
@@ -3483,6 +3826,7 @@
 
   async function loadLlmOverview(opts = {}) {
     const st = app.settings;
+    const requestId = ++st.requestId;
     st.loading = true;
     if (opts.renderLoading) renderSettingsModal();
     const f = st.form;
@@ -3494,8 +3838,13 @@
       params.set("fallback_api_key_env", f.ai_fallback_api_key_env || "");
     }
     try {
-      const ov = await fetch(`/api/llm/overview?${params.toString()}`).then((r) => r.json());
+      const response = await fetch(`/api/llm/overview?${params.toString()}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const ov = await response.json();
+      if (requestId !== st.requestId) return;
       st.overview = ov;
+      st.lastOverviewPeriod = params.get("period");
+      st.probeError = "";
       syncSettingsFormFromOverview(ov, Boolean(opts.resetForm));
       // 若切换服务源后原有选中模型不在新列表且需要自动贴合首个可用模型
       if (opts.autoPickFirst && ov?.probe?.models?.length && st.form) {
@@ -3521,10 +3870,12 @@
         }
       }
     } catch (e) {
-      st.feedback = { level: "danger", text: `探测失败：${e.message}` };
+      if (requestId === st.requestId) st.probeError = `探测失败：${e.message}`;
     } finally {
-      st.loading = false;
-      renderSettingsModal();
+      if (requestId === st.requestId) {
+        st.loading = false;
+        renderSettingsModal();
+      }
     }
   }
 
@@ -3567,20 +3918,78 @@
     return raw || "额度窗口";
   }
 
+  function normalizedQuotaPct(value) {
+    if (typeof value === "string" && value.trim() !== "") value = Number(value);
+    return finite(value) && value >= 0 && value <= 100 ? value : null;
+  }
+
+  function accountQuotaPct(acc) {
+    if (acc.error) return null;
+    const reported = normalizedQuotaPct(acc.remaining_pct);
+    if (reported !== 0 && reported !== 70 && reported !== 100) return reported;
+
+    // 探针汇总只留一位小数。原始窗口的选取顺序与 _pick_account_remaining 相同。
+    const windows = (acc.windows || []).map(w => ({
+      name: String(w.name || "").trim().toLowerCase(),
+      pct: normalizedQuotaPct(w.remaining),
+    })).filter(w => w.pct !== null);
+    const preferred = ["total credits", "总积分", "令牌用量"]
+      .map(name => windows.find(w => w.name === name)).find(Boolean);
+    const raw = preferred?.pct ?? Math.min(...windows.map(w => w.pct));
+    if (Math.abs(raw - reported) > 0.05 + 100 * Number.EPSILON) return reported;
+    return reported === 0 || raw < reported ? raw : reported;
+  }
+
+  function quotaPctText(pct) {
+    if (pct === null) return "—";
+    for (const precision of [1, 2]) {
+      const rounded = Number(pct.toFixed(precision));
+      if ((rounded === 0 && pct > 0) || (rounded === 70 && pct < 70) || (rounded === 100 && pct < 100)) continue;
+      return `${rounded}%`;
+    }
+    if (pct < 1) return "<0.01%";
+    return pct < 70 ? "<70%" : "<100%";
+  }
+
+  function quotaVendorMark(v) {
+    const shortNames = {mobileclaw: "MC", marvis: "M", qoder: "Q", "qoder-cn": "Q", codex: "CX", codearts: "CA",
+      trae: "T", "trae-cn": "T", workbuddy: "WB", "workbuddy-ai": "WB", deepseek: "DS", openai: "OA"};
+    const provider = String(v.provider || "").toLowerCase();
+    if (Object.hasOwn(shortNames, provider)) return shortNames[provider];
+    return Array.from(provider || v.name || "—").slice(0, 2).join("").toUpperCase();
+  }
+
+  function accountQuotaTone(pct, error) {
+    if (error || normalizedQuotaPct(pct) === null) return "unknown";
+    if (Number(pct) === 0) return "exhausted";
+    return Number(pct) < 70 ? "low" : "ok";
+  }
+
+  function vendorQuotaPct(v) {
+    const accounts = v.accounts || [];
+    if (!accounts.length) return normalizedQuotaPct(v.best_remaining_pct);
+    // 登录失败时探针用 0 占位，只有成功读取的账号才能提供额度读数。
+    const readings = accounts.map(accountQuotaPct).filter(pct => pct !== null);
+    return readings.length ? Math.max(...readings) : null;
+  }
+
+  function vendorQuotaTone(v) {
+    return accountQuotaTone(vendorQuotaPct(v));
+  }
+
   function quotaRingSvg(pct, cls) {
-    const clamped = finite(pct) ? Math.max(0, Math.min(100, Number(pct))) : 0;
-    const r = 20;
-    const circ = 2 * Math.PI * r;
-    const dashOffset = circ * (1 - clamped / 100);
-    const pctText = finite(pct) ? `${Math.round(clamped)}%` : "--";
+    const label = quotaPctText(pct);
+    const radius = 20;
+    const circumference = 2 * Math.PI * radius;
     return `
-      <div class="quota-ring-box" aria-label="剩余 ${esc(pctText)}">
-        <svg class="quota-ring-svg" viewBox="0 0 52 52">
-          <circle class="quota-ring-bg" cx="26" cy="26" r="${r}"></circle>
-          <circle class="quota-ring-fg ${cls}" cx="26" cy="26" r="${r}"
-            stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}"></circle>
+      <div class="quota-ring-box ${cls}" role="img" aria-label="${pct === null ? "暂无额度读数" : `最高剩余 ${esc(label)}`}">
+        <svg class="quota-ring-svg" viewBox="0 0 52 52" aria-hidden="true">
+          <circle class="quota-ring-bg" cx="26" cy="26" r="${radius}"></circle>
+          ${pct > 0 ? `<circle class="quota-ring-fg ${cls}" cx="26" cy="26" r="${radius}"
+            stroke-dasharray="${circumference}" stroke-dashoffset="${circumference * (1 - pct / 100)}"></circle>` : ""}
+          ${pct === 0 ? `<circle class="quota-ring-zero" cx="46" cy="26" r="2.25" fill="var(--sys-red)"></circle>` : ""}
         </svg>
-        <div class="quota-ring-pct">${esc(pctText)}</div>
+        <div class="quota-ring-pct">${esc(label)}</div>
       </div>
     `;
   }
@@ -3680,6 +4089,7 @@
     const envKeys = ov?.env_keys || [];
     const fo = cur.ai_failover_last;
     const dirty = isSettingsDirty(f, cur);
+    const icon = (name, extraClass = "") => `<svg class="work-icon${extraClass ? ` ${extraClass}` : ""}" aria-hidden="true" focusable="false" pointer-events="none"><use href="/static/vendor/settings-icons.svg?v=54.1#${name}"></use></svg>`;
 
     const probeBadge = $("settings-probe-badge");
     if (probeBadge) {
@@ -3698,11 +4108,13 @@
       if (fn.last_error) fnText += `：${String(fn.last_error).slice(0, 80)}`;
     }
     const foHtml = fo ? `
-      <div class="settings-alert ${fnState === "failed" ? "danger" : ""}">
-        <span><b>已触发过故障切换（${esc(fo.ts || "--")}）：</b>${esc(fo.from_live_model || fo.from_model || "--")} → <b>${esc(fo.to_model || "--")}</b>（${esc(fo.reason || "--")}）<br><small>${esc(fnText)}</small></span>
+      <div class="settings-alert settings-failover ${fnState === "failed" ? "danger" : ""}">
+        <details><summary>${icon("arrows", "failover-icon")}<b>已切换至备用模型</b><span>${esc(fnText)}</span></summary>
+          <div class="failover-detail"><time>${esc(fo.ts || "--")}</time> · ${esc(fo.from_live_model || fo.from_model || "--")} → ${esc(fo.to_model || "--")}<br>${esc(fo.reason || "--")}</div>
+        </details>
         <span class="settings-alert-actions">
-          <button type="button" class="hud-btn-mini" id="btn-retry-ai-notice">重发告警</button>
-          <button type="button" class="hud-btn-mini" id="btn-restore-primary">切回原主模型</button>
+          <button type="button" class="hud-btn-mini" id="btn-retry-ai-notice">${icon("arrows")}重发告警</button>
+          <button type="button" class="hud-btn-mini" id="btn-restore-primary">${icon("repeat")}切回原主模型</button>
         </span>
       </div>
     ` : "";
@@ -3723,76 +4135,81 @@
     const testRes = app.settings.testRes;
     const testBanner = testRes ? `
       <div class="settings-alert ${testRes.ok ? "ok" : "danger"}">
-        <span>${testRes.ok
-          ? `✅ 模型 <b>${esc(testRes.model)}</b> 连通正常 · 耗时 <b>${testRes.ms}ms</b> · ${testRes.json_ok ? "JSON 协议校验通过" : "回复非严格JSON"} · Token ${testRes.tokens?.total_tokens ?? "--"}`
-          : `❌ 模型 <b>${esc(testRes.model || "--")}</b> 测试失败（${testRes.ms ?? 0}ms）：${esc(testRes.error || "未知错误")}`}</span>
+        ${icon(testRes.ok ? "check" : "info")}<span>${testRes.ok
+          ? `模型 <b>${esc(testRes.model)}</b> 连通正常 · 耗时 <b>${testRes.ms}ms</b> · ${testRes.json_ok ? "JSON 协议校验通过" : "回复非严格JSON"} · Token ${testRes.tokens?.total_tokens ?? "--"}`
+          : `模型 <b>${esc(testRes.model || "--")}</b> 测试失败（${testRes.ms ?? 0}ms）：${esc(testRes.error || "未知错误")}`}</span>
       </div>
     ` : "";
 
     const fbBanner = app.settings.feedback ? `
       <div class="settings-alert ${app.settings.feedback.level || "ok"}">
-        <span>${esc(app.settings.feedback.text)}</span>
+        ${icon(app.settings.feedback.level === "ok" ? "check" : "info")}<span>${esc(app.settings.feedback.text)}</span>
       </div>
     ` : "";
 
+    const liveTone = cur.live_shadow_enabled === false ? "idle" : (cur.ai_api_key_ready ? "ok" : "warn");
+    const liveStatus = {ok: "已启用", warn: "待配置凭据", idle: "已停用"}[liveTone];
+    const fallbackTone = br.tripped ? "danger" : !cur.ai_fallback_enabled ? "idle"
+      : (cur.ai_fallback_key_ready ? "ok" : "warn");
+    const fallbackStatus = {danger: "熔断保护中", idle: "遇到限流暂停并弹提醒", warn: "备用凭据未就绪", ok: "限流即自动热切"}[fallbackTone];
     const fbTargetLabel = cur.ai_fallback_enabled
       ? (cur.ai_fallback_model || "未指定具体模型")
       : "未开启自动切备（仅熔断告警）";
     const activeGatewayLabel = presets.find((p) => p.id === (cur.preset_id || f.preset_id))?.label || cur.ai_base_url || "--";
 
     const pickedVendorQuota = (mag.vendors || []).find((v) => v.provider === f.live_vendor);
+    const pickedRemaining = pickedVendorQuota ? vendorQuotaPct(pickedVendorQuota) : null;
     const liveHintHtml = pickedVendorQuota ? `
       <div class="vendor-live-hint">
-        <span>当前选中厂商 <b>${esc(pickedVendorQuota.name || pickedVendorQuota.provider)}</b> · 账号 <b>${pickedVendorQuota.usable_accounts}/${pickedVendorQuota.total_accounts}</b> 可用 · 最高余量 <b>${finite(pickedVendorQuota.best_remaining_pct) ? `${pickedVendorQuota.best_remaining_pct}%` : "--"}</b></span>
+        ${icon("info")}<span>当前选中厂商 <b>${esc(pickedVendorQuota.name || pickedVendorQuota.provider)}</b> · 账号 <b>${pickedVendorQuota.usable_accounts}/${pickedVendorQuota.total_accounts}</b> 可用 · 最高余量 <b>${pickedRemaining !== null ? esc(quotaPctText(pickedRemaining)) : "暂无读数"}</b></span>
         <button type="button" class="hud-btn-mini" data-goto-quota-tab>查看账户详情 →</button>
       </div>
     ` : "";
 
     return `
+      <section class="settings-route" aria-label="当前生效的模型"><h4>${icon("layers")}当前模型</h4>
       <div class="route-flow">
-        <div class="route-node active clickable" data-route-jump="sec-live-routing" title="点击定位到主模型路由设置">
+        <button type="button" class="route-node role-live status-${liveTone} active clickable" data-route-jump="sec-live-routing" title="查看实时影子模型配置">
+          ${icon("cube", "route-role-icon")}
           <div class="route-node-k">
-            <span class="route-dot ${cur.ai_api_key_ready ? "ok" : "warn"}"></span>
-            <span>实时影子 AI · ${cur.live_shadow_enabled !== false ? "运行中" : "已停用"}</span>
+            <span class="route-dot ${liveTone}"></span>
+            <span>实时影子 AI</span>
           </div>
           <div class="route-node-v">${esc(cur.live_ai_model || "--")}</div>
-          <div class="route-node-s">${esc(activeGatewayLabel)} · ${cur.ai_api_key_ready ? "凭据就绪" : "缺密钥"}</div>
-        </div>
-        <div class="route-arrow"><span>→</span><span>风控同路</span></div>
-        <div class="route-node clickable" data-route-jump="sec-live-routing" title="点击配置正式规则裁判模型">
+          <div class="route-node-s"><span class="route-health status-${liveTone}">${liveStatus}</span> · ${esc(activeGatewayLabel)}${liveTone === "warn" ? "" : (cur.ai_api_key_ready ? " · 凭据就绪" : " · 缺密钥")}</div>
+        </button>
+        <button type="button" class="route-node role-formal clickable" data-route-jump="sec-formal-routing" title="查看正式裁判模型配置">
+          ${icon("repeat", "route-role-icon")}
           <div class="route-node-k">
             <span class="route-dot blue"></span>
             <span>正式规则裁判</span>
           </div>
           <div class="route-node-v">${esc(cur.model || "--")}</div>
           <div class="route-node-s">${cur.model === cur.live_ai_model ? "跟随影子主模型" : "独立跨模型核验"}</div>
-        </div>
-        <div class="route-arrow"><span>→</span><span>429/熔断</span></div>
-        <div class="route-node clickable ${cur.ai_fallback_enabled ? "fb-on" : ""}" data-route-jump="sec-fallback-routing" title="点击定位并配置备用自动接管">
+        </button>
+        <button type="button" class="route-node role-fallback status-${fallbackTone} clickable ${cur.ai_fallback_enabled ? "fb-on" : ""}" data-route-jump="sec-fallback-routing" title="查看备用路由配置">
+          ${icon("zap", "route-role-icon")}
           <div class="route-node-k">
-            <span class="route-dot ${cur.ai_fallback_enabled ? "ok" : ""}"></span>
-            <span>备用接管 · ${cur.ai_fallback_enabled ? "B 自动双轨" : "A 手动模式"}</span>
+            <span class="route-dot ${fallbackTone}"></span>
+            <span>故障切换 · ${cur.ai_fallback_enabled ? "自动" : "手动"}</span>
           </div>
           <div class="route-node-v">${esc(fbTargetLabel)}</div>
-          <div class="route-node-s">
-            ${br.tripped
-              ? `<button type="button" class="hud-btn-mini hud-btn-buy" data-action="reset-breaker">重置熔断 (${Math.ceil(br.remaining_sec || 0)}s)</button>`
-              : (cur.ai_fallback_enabled ? (cur.ai_fallback_key_ready ? "限流即自动热切" : "备用凭据未就绪") : "遇到限流暂停并弹提醒")}
-          </div>
-        </div>
+          <div class="route-node-s status-${fallbackTone}">${fallbackStatus}</div>
+        </button>
       </div>
-
+      ${br.tripped ? `<button type="button" class="hud-btn-mini" data-action="reset-breaker">${icon("repeat")}重置熔断（剩余 ${Math.ceil(br.remaining_sec || 0)} 秒）</button>` : ""}
+      </section>
       ${foHtml}
 
       <section class="settings-section" id="sec-live-routing">
         <div class="settings-sec-head">
-          <span class="settings-sec-title">1. 主模型路由（直连读取本机 Magpie 厂商与模型）</span>
+          <h4 class="settings-sec-title">${icon("workflow")}主模型路由</h4>
           <span class="hud-sub">${probe.ok ? `已读到 ${probe.models?.length || 0} 个可用模型` : esc(probe.error || "等待探测")}</span>
         </div>
         <div class="settings-grid-2">
           <div class="field-group">
             <div class="field-label"><span>服务源 / 网关</span></div>
-            <select class="hud-select" id="set-preset">
+            <select class="hud-select" id="set-preset" data-ap-icon="server">
               ${presets.map((p) => {
                 const isMag = p.id === "magpie";
                 const mCnt = mag.models_count || probe.models?.length || 0;
@@ -3803,7 +4220,7 @@
             </select>
           </div>
           <div class="field-group">
-            <div class="field-label"><span>连接方式说明</span></div>
+            <div class="field-label"><span>网关说明</span></div>
             <div class="hud-sub" style="padding:8px 4px;">${esc(presets.find((p) => p.id === f.preset_id)?.desc || "")}</div>
           </div>
         </div>
@@ -3834,9 +4251,12 @@
         </div>
 
         ${liveHintHtml}
+      </section>
 
-        <div class="settings-sec-head" style="padding-top:8px;border-top:1px solid rgba(255,255,255,0.06);">
-          ${appleSwitchHtml("set-formal-follow", "正式规则审核模型跟随影子模型一致（关闭可单独指定跨厂商模型）", f.formal_follow_live)}
+      <section class="settings-section formal-routing" id="sec-formal-routing">
+        <div class="settings-sec-head">
+          <h4 class="settings-sec-title">${icon("shield-check")}正式裁判</h4>
+          ${appleSwitchHtml("set-formal-follow", "沿用影子模型", f.formal_follow_live)}
         </div>
         ${!f.formal_follow_live ? `
           <div class="settings-grid-2">
@@ -3850,22 +4270,25 @@
           </div>
         ` : ""}
         <div class="field-group" style="margin-top:6px;">
-          <div class="field-label"><span>持仓「AI 出场复核」独立模型（可选；留空沿用正式裁判，核心动态出场算子纯规则 0 延迟）</span></div>
-          <input class="hud-input" id="set-exit-ai-model" type="text" value="${esc(f.exit_ai_model || "")}" placeholder="留空 = 沿用正式裁判（如可填 trae-cn/deepseek-v4.1-flash-max）">
+          <label class="field-label" for="set-exit-ai-model">持仓 AI 出场复核模型</label>
+          <div class="settings-model-input">
+            ${icon("layers", "select-type-icon")}
+            <input class="hud-input" id="set-exit-ai-model" type="text" value="${esc(f.exit_ai_model || "")}" placeholder="留空沿用正式裁判">
+          </div>
         </div>
       </section>
 
       <section class="settings-section" id="sec-fallback-routing">
         <div class="settings-sec-head">
-          <span class="settings-sec-title">2. 熔断 / 耗尽自动切换备用模型（A 手动 + B 自动双轨）</span>
-          ${appleSwitchHtml("set-fb-enabled", "开启 429/402/连续熔断 自动切换", f.ai_fallback_enabled)}
+          <h4 class="settings-sec-title">${icon("zap")}故障切换</h4>
+          ${appleSwitchHtml("set-fb-enabled", "自动启用备用模型", f.ai_fallback_enabled)}
         </div>
-        <div class="hud-sub">不开启时仅触发熔断提醒由你手动改选；开启并指定备用模型后，遇到限流或额度耗尽立即热切到备用并推送通知（绝不擅自切去未指定模型）。</div>
+        <div class="hud-sub">遇到限流、额度耗尽或连续熔断时，${f.ai_fallback_enabled ? "切换到下方指定模型并发送通知。" : "暂停调用并提醒，由你手动切换。"}</div>
         ${f.ai_fallback_enabled ? `
           <div class="settings-grid-2">
             <div class="field-group">
               <div class="field-label"><span>备用服务源</span></div>
-              <select class="hud-select" id="set-fb-preset">
+              <select class="hud-select" id="set-fb-preset" data-ap-icon="server">
                 <option value="same" data-ap-title="同主服务源" data-ap-sub="如 Magpie 内切其他厂商" data-ap-badge="推荐" data-ap-tone="blue" ${fbSame ? "selected" : ""}>同主服务源（如 Magpie 内切其他厂商）</option>
                 ${presets.map((p) => `<option value="${esc(p.id)}" data-ap-title="${esc(p.label)}" data-ap-sub="${esc(p.base_url || "自定义端点")}" ${p.id === f.fb_preset_id ? "selected" : ""}>${esc(p.label)}</option>`).join("")}
               </select>
@@ -3903,7 +4326,7 @@
 
       <section class="settings-section" id="sec-runtime-routing">
         <div class="settings-sec-head">
-          <span class="settings-sec-title">3. 运行参数与安全边界</span>
+          <h4 class="settings-sec-title"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#sliders-horizontal"></use></svg>运行参数</h4>
           ${appleSwitchHtml("set-shadow-enabled", "启用实时影子 AI", f.live_shadow_enabled)}
         </div>
         <div class="settings-grid-4">
@@ -3924,9 +4347,9 @@
           </div>
           <div class="field-group">
             <div class="field-label"><span>正式 max_tokens / 超时(s)</span></div>
-            <div class="form-inline" style="gap:6px;">
-              <input class="hud-input" id="set-formal-max-tok" type="number" min="400" max="16000" value="${esc(f.ai_max_tokens)}" style="width:55%;">
-              <input class="hud-input" id="set-formal-timeout" type="number" min="5" max="180" value="${esc(f.ai_timeout_sec)}" style="width:45%;">
+            <div class="settings-budget-inputs">
+              <input class="hud-input" id="set-formal-max-tok" aria-label="正式审核最大输出 Token 数" type="number" min="400" max="16000" value="${esc(f.ai_max_tokens)}">
+              <input class="hud-input" id="set-formal-timeout" aria-label="正式审核超时秒数" type="number" min="5" max="180" value="${esc(f.ai_timeout_sec)}">
             </div>
           </div>
         </div>
@@ -3937,13 +4360,12 @@
 
       <div class="settings-actions-row ${dirty ? "dirty" : ""}" id="settings-actions-row">
         <div class="settings-actions-btns">
-          <button type="button" class="hud-btn" id="btn-llm-test">测速并校验 JSON</button>
-          <button type="button" class="hud-btn hud-btn-cyan" id="btn-llm-save">保存并立即热切换</button>
-          ${dirty ? `<button type="button" class="hud-btn-mini" id="btn-llm-revert">放弃修改</button>` : ""}
+          <button type="button" class="hud-btn" id="btn-llm-test">${icon("zap")}测速与 JSON 校验</button>
+          <button type="button" class="hud-btn hud-btn-cyan" id="btn-llm-save">${icon("check")}保存并应用</button>
+          <button type="button" class="hud-btn-mini" id="btn-llm-revert" ${dirty ? "" : "hidden"}>${icon("repeat")}放弃修改</button>
         </div>
-        ${dirty
-          ? `<span class="dirty-pill">未保存修改：${esc(f.live_ai_model || "--")} · 点击左侧保存热生效</span>`
-          : `<span class="hud-sub">保存立即写回 <code>data/ai_watch.json</code> 并热更新引擎，同时复位熔断。</span>`}
+        <span class="dirty-pill" data-unsaved-note ${dirty ? "" : "hidden"}>有未保存的更改</span>
+        <span class="hud-sub" data-saved-note ${dirty ? "hidden" : ""}>保存后立即生效，并复位熔断状态。</span>
       </div>
     `;
   }
@@ -3956,16 +4378,17 @@
     const tLive = ck.today_live || {};
     const wLive = ck.window_live || {};
     const fToday = ck.formal_today || {};
-    const period = app.settings.period || "today";
+    const period = ["today", "7d", "30d"].includes(usage?.period)
+      ? usage.period : (app.settings.lastOverviewPeriod || "today");
     const activeVendor = inferVendorFromModel(cur.live_ai_model || cur.model, ov?.probe?.models || []);
     const probeBadge = $("settings-probe-badge");
     if (probeBadge) {
+      probeBadge.dataset.status = mag.available ? "online" : "offline";
       probeBadge.textContent = mag.available
         ? `Magpie v${mag.version || "?"} · 在线监控中`
         : "Magpie 离线（仅显示驾驶舱本地账本）";
     }
 
-    // 1. 顶部 Hero Bento：左（Apple 存储条风 Token 构成），右（驾驶舱今日/7日 2x2 概览）
     const useMagHero = Boolean(mag.available && usage);
     const hInput = useMagHero ? Number(usage.input || 0) : Math.max(0, Number(wLive.prompt_tokens || 0) - Number(wLive.cache_hit_tokens || 0));
     const hCache = useMagHero ? Number(usage.cache_read || 0) : Number(wLive.cache_hit_tokens || 0);
@@ -3973,7 +4396,7 @@
     const hReason = useMagHero ? Number(usage.reasoning || 0) : 0;
     const hTotal = hInput + hCache + hOut + hReason;
     const hDenom = Math.max(1, hTotal);
-    const segW = (v) => (v > 0 ? Math.max(1.5, (v / hDenom) * 100) : 0);
+    const segW = (v) => (v / hDenom) * 100;
     const inputTotal = hInput + hCache;
     const cacheRate = inputTotal > 0 ? ((hCache / inputTotal) * 100).toFixed(1) : "0.0";
     const heroPeriodCn = period === "today" ? "今日" : (period === "7d" ? "近 7 日" : "近 30 日");
@@ -3991,74 +4414,80 @@
     ` : `<div class="storage-bar"></div>`;
 
     const vendors = [...(mag.vendors || [])].sort((a, b) => {
-      const rank = { ok: 0, low: 1, unknown: 2, exhausted: 3 };
-      const diff = (rank[a.status] ?? 2) - (rank[b.status] ?? 2);
-      if (diff !== 0) return diff;
-      return (b.best_remaining_pct ?? -1) - (a.best_remaining_pct ?? -1);
+      const rank = {ok: 0, low: 1, exhausted: 2, unknown: 3};
+      const diff = rank[vendorQuotaTone(a)] - rank[vendorQuotaTone(b)];
+      return diff || (vendorQuotaPct(b) ?? -1) - (vendorQuotaPct(a) ?? -1);
     });
 
     const quotaCardsHtml = mag.available ? (
       vendors.length ? `
         <div class="quota-cards-grid">
           ${vendors.map((v) => {
-            const stCls = v.status === "exhausted" ? "exhausted" : (v.status === "low" ? "low" : "ok");
+            const pct = vendorQuotaPct(v);
+            const tone = accountQuotaTone(pct);
+            const toneLabel = {ok: "额度充足", low: "余额偏低", exhausted: "已耗尽", unknown: "额度未知"}[tone];
+            const accounts = v.accounts || [];
+            const errors = accounts.filter(acc => acc.error);
             const isInUse = activeVendor && activeVendor === v.provider;
-            const badgeText = v.status === "exhausted"
-              ? "已耗尽"
-              : (finite(v.best_remaining_pct) ? `最高剩 ${v.best_remaining_pct}%` : "状态未知");
             return `
-              <div class="quota-card ${stCls} ${isInUse ? "active-vendor" : ""}">
+              <article class="quota-card ${tone}${isInUse ? " active-vendor" : ""}">
                 <div class="quota-card-head">
+                  <span class="quota-vendor-mark" aria-hidden="true">${esc(quotaVendorMark(v))}</span>
                   <div class="quota-card-info">
                     <div class="quota-vendor-title">
                       <span>${esc(v.name || v.provider)}</span>
-                      ${isInUse ? `<span class="quota-tag inuse">使用中</span>` : ""}
+                      <span class="quota-tag ${tone}">${toneLabel}</span>
                     </div>
                     <div class="quota-badges-row">
-                      <span class="quota-tag ${stCls}">${esc(badgeText)}</span>
-                      <span class="quota-tag">${v.usable_accounts}/${v.total_accounts} 账号正常</span>
+                      ${isInUse ? `<span class="quota-tag inuse">使用中</span>` : ""}
+                      <span>${esc(v.usable_accounts ?? "—")}/${esc(v.total_accounts ?? "—")} 账号可用</span>
+                      ${errors.length ? `<span class="quota-auth-error">${errors.length} 个账号${errors.every(acc => acc.error === "账号登录失效") ? "登录失效" : "异常"}</span>` : ""}
                     </div>
                   </div>
-                  ${quotaRingSvg(v.best_remaining_pct, stCls)}
+                  ${quotaRingSvg(pct, tone)}
                 </div>
-                <div class="quota-acc-list">
-                  ${(v.accounts || []).map((acc) => {
-                    const pct = finite(acc.remaining_pct) ? Math.max(0, Math.min(100, acc.remaining_pct)) : 0;
-                    const aCls = acc.error || pct <= 0 ? "exhausted" : (pct < 15 ? "low" : "ok");
-                    const wins = (acc.windows || []).slice(0, 2);
-                    return `
-                      <div class="quota-acc-box">
-                        <div class="quota-acc-meta">
-                          <span class="quota-acc-name">${esc(acc.account)} <span class="quota-plan-chip">${esc(acc.plan || "free")}</span></span>
-                          <span class="quota-tag ${aCls}">${esc(acc.error ? acc.error : (finite(acc.remaining_pct) ? `剩 ${acc.remaining_pct}%` : "--"))}</span>
-                        </div>
-                        ${wins.length ? wins.map((w) => {
-                          const wPct = finite(w.remaining) ? Math.max(0, Math.min(100, Number(w.remaining))) : pct;
-                          const wCls = acc.error || wPct <= 0 ? "exhausted" : (wPct < 15 ? "low" : "ok");
-                          const resetTxt = formatResetTime(w.resets_at);
-                          const rightVal = w.display
-                            ? `${w.display} (${Math.round(wPct)}%)`
-                            : `${Math.round(wPct)}%`;
-                          return `
-                            <div class="quota-win-row">
-                              <div class="quota-win-head">
-                                <span>${esc(formatWinName(w.name))}${resetTxt ? ` · ${esc(resetTxt)}` : ""}</span>
-                                <span>${esc(rightVal)}</span>
-                              </div>
-                              <div class="quota-bar-track"><div class="quota-bar-fill ${wCls}" style="width:${wPct}%"></div></div>
+                <div class="vendor-remaining-label"><span>最高剩余额度</span><strong>${pct === null ? "暂无读数" : esc(quotaPctText(pct))}</strong></div>
+                <div class="quota-bar-track ${tone}" aria-hidden="true"><div class="quota-bar-fill ${tone}" style="width:${pct ?? 0}%"></div></div>
+                <div class="quota-card-foot quota-account-foot">
+                  ${accounts.length ? `<details class="quota-accounts" data-quota-vendor="${esc(v.provider)}">
+                    <summary>账号与重置窗口<span>${accounts.length}</span></summary>
+                    <div class="quota-acc-list">
+                      ${accounts.map((acc) => {
+                        const accountPct = accountQuotaPct(acc);
+                        const accountTone = accountQuotaTone(accountPct, acc.error);
+                        const windows = acc.windows || [];
+                        return `
+                          <div class="quota-acc-box">
+                            <div class="quota-acc-meta">
+                              <span class="quota-acc-name">${esc(acc.account || "账号")} ${acc.plan ? `<span class="quota-plan-chip">${esc(acc.plan)}</span>` : ""}</span>
+                              <span class="quota-tag ${accountTone}${acc.error ? " quota-auth-error" : ""}">${esc(acc.error || (accountPct === null ? "暂无读数" : `剩 ${quotaPctText(accountPct)}`))}</span>
                             </div>
-                          `;
-                        }).join("") : `
-                          <div class="quota-bar-track"><div class="quota-bar-fill ${aCls}" style="width:${pct}%"></div></div>
-                        `}
-                      </div>
-                    `;
-                  }).join("")}
+                            ${windows.length ? windows.map((w) => {
+                              const windowPct = acc.error ? null : normalizedQuotaPct(w.remaining);
+                              const windowTone = accountQuotaTone(windowPct, acc.error);
+                              const resetText = formatResetTime(w.resets_at);
+                              const pctText = windowPct === null ? "" : quotaPctText(windowPct);
+                              const display = acc.error || String(w.display || "").trim() === `${windowPct}%` ? "" : w.display;
+                              const reading = display && pctText && String(display).trim() !== pctText
+                                ? `${display} (${pctText})` : display || pctText || "—";
+                              return `
+                                <div class="quota-win-row">
+                                  <div class="quota-win-head">
+                                    <span>${esc(formatWinName(w.name))}${resetText ? ` · ${esc(resetText)}` : ""}</span>
+                                    <span>${esc(reading)}</span>
+                                  </div>
+                                  <div class="quota-bar-track ${windowTone}" aria-hidden="true"><div class="quota-bar-fill ${windowTone}" style="width:${windowPct ?? 0}%"></div></div>
+                                </div>
+                              `;
+                            }).join("") : `<div class="quota-bar-track ${accountTone}" aria-hidden="true"><div class="quota-bar-fill ${accountTone}" style="width:${accountPct ?? 0}%"></div></div>`}
+                          </div>
+                        `;
+                      }).join("")}
+                    </div>
+                  </details>` : ""}
+                  <button type="button" class="hud-btn-mini ${isInUse ? "hud-btn-cyan" : ""}" data-use-magpie-vendor="${esc(v.provider)}">${isInUse ? "继续配置模型" : "选用此厂商"} <span aria-hidden="true">→</span></button>
                 </div>
-                <div class="quota-card-foot">
-                  <button type="button" class="hud-btn-mini ${isInUse ? "hud-btn-cyan" : ""}" data-use-magpie-vendor="${esc(v.provider)}">${isInUse ? "继续配置模型 →" : "选用此厂商 →"}</button>
-                </div>
-              </div>
+              </article>
             `;
           }).join("")}
         </div>
@@ -4096,24 +4525,40 @@
     const maxCkTok = Math.max(1, ...byCockpitModels.map((m) => Number(m.total_tokens || 0)));
     const dailyChrono = [...(ck.daily || [])].reverse();
 
+    const icon = (name) => `<svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#${name}"></use></svg>`;
+    const counts = {ok: 0, low: 0, exhausted: 0, unknown: 0};
+    const attention = [];
+    for (const vendor of vendors) {
+      const tone = vendorQuotaTone(vendor);
+      counts[tone]++;
+      if (tone === "low" || tone === "exhausted") attention.push(vendor);
+    }
+    attention.sort((a, b) => vendorQuotaPct(a) - vendorQuotaPct(b));
+    const capacityAvailable = mag.available && vendors.length > 0;
+    const totals = [
+      ["ok", "充足", "sheet-check"],
+      ["low", "偏低", "bell"],
+      ["exhausted", "耗尽", "crosshair"],
+    ];
+    if (counts.unknown) totals.push(["unknown", "未知", "scan-line"]);
+    const accountsCount = mag.available && Array.isArray(mag.accounts) ? mag.accounts.length : "—";
+    const attentionNames = attention.slice(0, 3).map(v => esc(v.name || v.provider)).join("、");
+    const kpi = (glyph, title, value) => `<div class="usage-kpi">${icon(glyph)}<span>${title}</span><strong>${value}</strong></div>`;
+
     return `
-      <div class="settings-status-strip">
-        <div class="settings-status-chips">
-          <span class="settings-sec-title">Magpie 实时额度池 & 驾驶舱 Token 遥测</span>
-          <span class="meta-chip">当前正用：<b>${esc(cur.live_ai_model || "--")}</b></span>
-        </div>
-        <div class="segmented" id="settings-period-tabs">
-          <button type="button" class="seg-btn ${period === "today" ? "active" : ""}" data-tok-period="today">今日</button>
-          <button type="button" class="seg-btn ${period === "7d" ? "active" : ""}" data-tok-period="7d">近 7 日</button>
-          <button type="button" class="seg-btn ${period === "30d" ? "active" : ""}" data-tok-period="30d">近 30 日</button>
+      <div class="usage-heading">
+        <div>${icon("chart-column")}<div><h4>用量与额度</h4><p>影子模型 · ${esc(cur.live_ai_model || "—")}</p></div></div>
+        <div class="segmented" id="settings-period-tabs" role="group" aria-label="全机用量统计周期">
+          ${[["today", "今日"], ["7d", "近 7 日"], ["30d", "近 30 日"]].map(([key, label]) =>
+            `<button type="button" class="seg-btn ${period === key ? "active" : ""}" aria-pressed="${period === key}" data-tok-period="${key}">${label}</button>`).join("")}
         </div>
       </div>
 
-      <div class="tok-bento-hero">
+      <div class="usage-overview">
         <div class="bento-card primary-glow">
           <div class="tok-hero-head">
             <span class="tok-hero-k">${esc(heroTitle)}</span>
-            <span class="tok-cache-pill">缓存省流率 ${cacheRate}%</span>
+            <span class="tok-cache-pill">输入缓存占比 ${cacheRate}%</span>
           </div>
           <div class="tok-big-row">
             <span class="tok-big-num">${fmtTok(hTotal)}</span>
@@ -4128,12 +4573,38 @@
             ${useMagHero ? `<span class="legend-item" style="margin-left:auto;">账面 $${Number(usage.cost || 0).toFixed(2)} · 积分 ${Number(usage.credits || 0).toFixed(1)}</span>` : ""}
           </div>
         </div>
+        ${kpi("radio", "今日影子请求", tLive.calls != null ? `${fmtTok(tLive.calls)} 次` : "—")}
+        ${kpi("chart-no-axes-combined", "近 7 日影子 Token", wLive.total_tokens != null ? fmtTok(wLive.total_tokens) : "—")}
+        ${kpi("list-checks", "已接入账号", accountsCount)}
+      </div>
 
-        <div class="bento-card">
-          <div class="tok-hero-head">
-            <span class="tok-hero-k">做 T 驾驶舱实盘消耗（${esc(ck.date || "--")}）</span>
-            <span class="hud-sub">本地 SQLite</span>
-          </div>
+      <section class="quota-health" aria-label="额度健康状态">
+        <h4>${icon("activity")}额度健康状态</h4>
+        <div class="quota-totals">
+          ${totals.map(([tone, label, glyph]) =>
+            `<div class="quota-total ${tone}">${icon(glyph)}<span>${label}</span><b>${capacityAvailable ? counts[tone] : "—"}</b></div>`).join("")}
+        </div>
+        <div class="quota-guide" aria-label="按厂商最高有效剩余额度分级">
+          <span class="ok">充足 ≥ 70%</span><span class="low">偏低 0% &lt; 余量 &lt; 70%</span><span class="exhausted">耗尽 0%</span>
+        </div>
+      </section>
+
+      <section class="settings-section quota-vendors">
+        <div class="settings-sec-head">
+          <h4 class="settings-sec-title">${icon("settings-2")}厂商额度</h4>
+          <span class="hud-sub">${mag.available ? `${vendors.length} 家厂商 · ${accountsCount} 个接入账号` : "Magpie 离线"}</span>
+        </div>
+        ${quotaCardsHtml}
+      </section>
+
+      ${capacityAvailable && attention.length ? `
+        <div class="quota-alert${counts.exhausted ? " exhausted" : ""}">
+          <span>${icon("bell")} <strong>额度提醒</strong> · ${attentionNames}${attention.length > 3 ? ` 等 ${attention.length} 家` : ""}${counts.exhausted ? `，其中 ${counts.exhausted} 家额度耗尽` : " 余额偏低"}</span>
+          <button type="button" data-route-jump="sec-fallback-routing">配置备用模型 <span aria-hidden="true">→</span></button>
+        </div>` : ""}
+
+      <details class="usage-local-details">
+        <summary>工作台用量明细 · ${esc(ck.date || "—")}</summary>
           <div class="tok-mini-grid">
             <div class="tok-mini-tile">
               <div class="tok-kpi-l">今日影子 AI</div>
@@ -4156,16 +4627,7 @@
               <div class="tok-kpi-s">${wLive.calls ?? 0} 次 · 限流 ${wLive.quota_errors ?? 0} 次</div>
             </div>
           </div>
-        </div>
-      </div>
-
-      <section class="settings-section">
-        <div class="settings-sec-head">
-          <span class="settings-sec-title">1. 本机 Magpie 厂商账号剩余额度（点击“选用此厂商”一键跳转切换）</span>
-          <span class="hud-sub">${mag.available ? `Magpie v${esc(mag.version || "?")} · ${mag.accounts?.length || 0} 个托管账号` : "离线"}</span>
-        </div>
-        ${quotaCardsHtml}
-      </section>
+      </details>
 
       <div class="trend-grid">
         ${renderAppleTrendCard("Magpie 用量趋势", `${heroPeriodCn}（悬停或轻触柱条查看详情）`, usage?.series || [], "magpie")}
@@ -4175,7 +4637,7 @@
       ${magTableHtml ? `
         <section class="settings-section">
           <div class="settings-sec-head">
-            <span class="settings-sec-title">2. Magpie 全机路由消费排行（${esc(heroPeriodCn)}）</span>
+            <h4 class="settings-sec-title">Magpie 全机模型排行 · ${esc(heroPeriodCn)}</h4>
             <span class="hud-sub">按请求与总 Token 排序</span>
           </div>
           ${magTableHtml}
@@ -4184,7 +4646,7 @@
 
       <section class="settings-section">
         <div class="settings-sec-head">
-          <span class="settings-sec-title">3. 驾驶舱自身近 7 日分模型实耗（data/ai_watch.db）</span>
+          <h4 class="settings-sec-title">工作台近 7 日模型用量</h4>
           <span class="hud-sub">近 7 日窗口：${esc(ck.since || "--")} ~ ${esc(ck.date || "--")}</span>
         </div>
         ${byCockpitModels.length ? `
@@ -4218,6 +4680,7 @@
     const modal = $("settings-modal");
     const bodyEl = $("settings-body");
     if (!modal || modal.classList.contains("hidden") || !bodyEl) return;
+    modal.dataset.section = app.settings.tab;
 
     const pushIncremental = app.settings.tab === "push" && !forcePushRebuild && Boolean(bodyEl.querySelector("#setpush-channels-row"));
     if (!pushIncremental) closeAppleDropdown();
@@ -4227,8 +4690,18 @@
     app.settings._tabChanged = false;
 
     document.querySelectorAll("#settings-tabs [data-settings-tab]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.settingsTab === app.settings.tab);
+      const active = btn.dataset.settingsTab === app.settings.tab;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
+    const probeError = $("settings-probe-error");
+    const missingProbe = app.settings.tab !== "push" && app.settings.probeError;
+    probeError.hidden = !missingProbe;
+    probeError.textContent = missingProbe || "";
+    const probeBadge = $("settings-probe-badge");
+    if (!app.settings.overview || app.settings.tab !== "tokens") delete probeBadge.dataset.status;
+    if (!app.settings.overview) probeBadge.textContent = app.settings.loading ? "正在读取本机模型目录…" : "尚未载入模型目录";
 
     if (app.settings.tab === "push") {
       const badge = $("settings-probe-badge");
@@ -4249,7 +4722,11 @@
       return;
     }
     if (app.settings.tab === "tokens") {
+      const openQuotas = new Set(Array.from(bodyEl.querySelectorAll(".quota-accounts[open]"), el => el.dataset.quotaVendor));
+      const localDetailsOpen = Boolean(bodyEl.querySelector(".usage-local-details[open]"));
       bodyEl.innerHTML = renderSettingsTokensTab(ov);
+      for (const el of bodyEl.querySelectorAll(".quota-accounts")) el.open = openQuotas.has(el.dataset.quotaVendor);
+      bodyEl.querySelector(".usage-local-details").open = localDetailsOpen;
     } else {
       bodyEl.innerHTML = renderSettingsModelsTab(ov);
       enhanceAppleSelects(bodyEl);
@@ -4288,27 +4765,42 @@
   }
 
   function handlePushPanelInput(ev) {
-    const key = ev.target.dataset?.pushKey;
-    if (!key) return false;
-    app.dirtyPush[key] = ev.target.value;
-    delete app.clearedPush[key];
+    const input = ev.target;
+    const field = PUSH_FIELDS.find((f) => f.key === input.dataset?.pushKey);
+    if (!field) return false;
+    app.dirtyPush[field.key] = input.value;
+    delete app.clearedPush[field.key];
+    updatePushField(input, field, app.data?.push_cfg || {});
     return true;
   }
 
   async function handlePushPanelClick(ev, containerEl, prefix) {
+    const channelBtn = ev.target.closest("[data-push-channel]");
+    if (channelBtn) {
+      selectPushChannel(containerEl, channelBtn.dataset.pushChannel);
+      return true;
+    }
     const clearBtn = ev.target.closest("[data-clear-push]");
     if (clearBtn) {
       const key = clearBtn.dataset.clearPush;
-      app.clearedPush[key] = true;
+      if (app.clearedPush[key]) delete app.clearedPush[key];
+      else app.clearedPush[key] = true;
       delete app.dirtyPush[key];
-      const inp = containerEl.querySelector(`[data-push-key="${key}"]`);
-      if (inp) { inp.value = ""; inp.placeholder = "将在保存时清空此项"; }
+      const input = containerEl.querySelector(`[data-push-key="${key}"]`);
+      input.value = "";
+      updatePushField(input, PUSH_FIELDS.find((f) => f.key === key), app.data?.push_cfg || {});
+      if (clearBtn.hidden) input.focus();
       return true;
     }
     const actBtn = ev.target.closest("[data-push-act]");
     if (!actBtn) return false;
     const act = actBtn.dataset.pushAct;
     const fb = $(`${prefix}-feedback`) || containerEl.querySelector('[data-push-role="feedback"]');
+    const showFeedback = (tone, text) => {
+      if (!fb) return;
+      fb.dataset.tone = tone;
+      fb.textContent = text;
+    };
     if (act === "save") {
       const payload = {};
       for (const f of PUSH_FIELDS) {
@@ -4318,18 +4810,30 @@
         }
       }
       if (!Object.keys(payload).length) {
-        if (fb) fb.textContent = "未检测到修改内容（如需清空某项请点对应“清空”）";
+        showFeedback("neutral", "未检测到修改内容（如需清空某项请点对应“清空”）");
         return true;
       }
-      if (fb) fb.textContent = "正在保存…";
+      showFeedback("pending", "正在保存…");
+      actBtn.disabled = true;
+      const drafts = app.dirtyPush;
       try {
         const res = await postJson("/api/push/config", payload);
-        if (fb) fb.textContent = `已保存 · 就绪通道：${(res.channels || []).join("、") || "无"}`;
-        app.dirtyPush = {};
-        app.clearedPush = {};
+        showFeedback("ok", `已保存 · 就绪通道：${(res.channels || []).join("、") || "无"}`);
+        if (drafts === app.dirtyPush) {
+          for (const [key, sent] of Object.entries(payload)) {
+            const current = app.clearedPush[key] ? "" : drafts[key]?.trim();
+            if (current !== sent) continue;
+            delete drafts[key];
+            delete app.clearedPush[key];
+            const input = containerEl.querySelector(`[data-push-key="${key}"]`);
+            if (input) input.value = "";
+          }
+        }
         await refreshOnce();
       } catch (e) {
-        if (fb) fb.textContent = `保存失败：${e.message}`;
+        showFeedback("danger", `保存失败：${e.message}`);
+      } finally {
+        actBtn.disabled = false;
       }
       return true;
     }
@@ -4337,16 +4841,24 @@
       const chanEl = $(`${prefix}-test-channel`) || containerEl.querySelector('[data-push-role="test-channel"]');
       const channel = chanEl?.value || "";
       const s = currentStock();
-      if (fb) fb.textContent = "正在发送测试卡片…";
+      showFeedback("pending", "正在发送测试卡片…");
       try {
         const res = await postJson("/api/push/test", { code: s?.code, channel: channel || null });
         const summary = Array.isArray(res.result)
           ? res.result.map((r) => `${r.channel}:${r.ok ? "成功" : (r.error || "失败")}`).join("；")
           : (res.result || "已触发测试");
-        if (fb) fb.textContent = summary;
+        let tone = "neutral";
+        if (Array.isArray(res.result) && res.result.length) {
+          const successes = res.result.filter(r => r.ok === true).length;
+          const failures = res.result.filter(r => r.ok === false).length;
+          if (successes === res.result.length) tone = "ok";
+          else if (failures === res.result.length) tone = "danger";
+          else if (successes && failures) tone = "warn";
+        }
+        showFeedback(tone, summary);
         await refreshOnce();
       } catch (e) {
-        if (fb) fb.textContent = `测试失败：${e.message}`;
+        showFeedback("danger", `测试失败：${e.message}`);
       }
       return true;
     }
@@ -4354,33 +4866,27 @@
   }
 
   function renderPushLogHtml(logs) {
-    if (!logs.length) return `<div class="hud-sub">暂无推送记录</div>`;
-    return logs.map((l) => {
-      const msg = l.error || l.detail || "";
-      const msTag = finite(l.ms) ? `${l.ms}ms` : "";
-      return `
-        <div class="tl-item">
-          <span class="tl-ts">${esc(String(l.ts || "").slice(11, 19) || l.ts)}</span>
-          <span><b>${esc(l.channel || "--")}</b> · ${esc(l.title || l.code || "")} · <span class="${l.ok ? "accent" : "up"}">${l.ok ? "成功" : "失败"}</span>${msTag ? ` <small class="mono" style="color:var(--text-mute)">(${msTag})</small>` : ""}${msg ? ` ${esc(msg)}` : ""}</span>
-        </div>
-      `;
-    }).join("");
+    if (!logs.length) return `<p class="hud-sub">暂无推送记录</p>`;
+    return `<ul>${logs.map((l) => {
+      const ts = String(l.ts || "");
+      const detail = [l.error, l.detail].filter((v, i, items) => v && items.indexOf(v) === i).join(" · ");
+      return `<li>
+        <time class="mono" title="${esc(ts)}">${esc(ts.slice(11, 19) || ts)}</time>
+        <span class="push-log-channel">${esc(l.channel || "—")}</span>
+        <span class="push-log-title">${esc(l.title || l.code || "—")}${detail ? `<small>${esc(detail)}</small>` : ""}</span>
+        <span class="push-result ${l.ok ? "ok" : "failed"}">${l.ok ? "成功" : "失败"}</span>
+        <span class="push-latency mono">${finite(l.ms) ? `${l.ms} ms` : "—"}</span>
+      </li>`;
+    }).join("")}</ul>`;
   }
 
   function reportSince(range) {
     if (!range || range === "all") return null;
-    const d = new Date();
-    const start = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    if (range === "5") start.setDate(start.getDate() - 4);
-    if (range === "30") start.setDate(start.getDate() - 29);
-    const y = start.getFullYear();
-    const m = String(start.getMonth() + 1).padStart(2, "0");
-    const day = String(start.getDate()).padStart(2, "0");
-    return `${y}-${m}-${day}`;
-  }
-
-  function reportRangeLabel(range) {
-    return ({ today: "今日", 5: "近 5 日", 30: "近 30 日", all: "全部" })[range] || "今日";
+    const daysBack = ({ today: 0, 5: 4, 30: 29 })[range] || 0;
+    const first = Date.now() - daysBack * 86400000;
+    const date = new Intl.DateTimeFormat("en", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" });
+    const { year, month, day } = Object.fromEntries(date.formatToParts(first).map(p => [p.type, p.value]));
+    return `${year}-${month}-${day}`;
   }
 
   function reportSideLabel(side) {
@@ -4457,179 +4963,113 @@
 
   function renderReport(data) {
     const summary = data.summary || {};
-    const system = data.system || { n: 0 };
-    const today = data.today || { stats: {}, signals: [] };
-    const real = data.real || { n: 0 };
-    const hasSystem = finite(system.n) && system.n > 0;
-    const ratePct = hasSystem && finite(system.win_rate)
-      ? Math.max(0, Math.min(100, system.win_rate * 100))
-      : 0;
-    const warning = data.warning;
-    const range = data.range || {};
-    const outcomeSegments = [
-      { key: "tp", label: "止盈", n: system.tp || 0 },
-      { key: "sl", label: "止损", n: system.sl || 0 },
-      { key: "eod", label: "尾盘了结", n: system.eod || 0 },
-      { key: "other", label: "其他", n: system.other || 0 },
-    ].filter((x) => x.n > 0);
-    const totalOutcomes = outcomeSegments.reduce((sum, x) => sum + x.n, 0);
-    const outcomeHtml = outcomeSegments.map((x) => `
-      <span class="report-outcome-seg ${x.key}" style="width:${(x.n / Math.max(1, totalOutcomes) * 100).toFixed(1)}%"
-            title="${x.label} ${x.n} 笔"></span>`).join("");
-    const todaySignals = today.signals || [];
+    const system = data.system || {};
+    const real = data.real || {};
+    const today = data.today || {};
     const todayStats = today.stats || {};
+    const range = data.range || {};
     const recent = data.recent || [];
+    const todaySignals = today.signals || [];
     const byOp = data.by_op || [];
     const byStock = data.by_stock || [];
     const buckets = data.ai_buckets || [];
-    const capability = `
-      <section class="report-capability">
-        <div class="report-section-head">
-          <div>
-            <span class="report-kicker">平台能力链路</span>
-            <h4>一条信号，怎样走到可核验的结果</h4>
-          </div>
-          <span class="report-capability-note">系统不会自动下单</span>
-        </div>
-        <div class="report-flow" aria-label="信号处理流程">
-          <span><i>01</i><b>规则发现</b><small>三个算子盯机会</small></span>
-          <span><i>02</i><b>AI 复核</b><small>看盘面与风险</small></span>
-          <span><i>03</i><b>人工确认</b><small>你决定是否成交</small></span>
-          <span><i>04</i><b>纪律出场</b><small>止盈止损与跨日护栏</small></span>
-          <span><i>05</i><b>结果对账</b><small>按真实行情回填</small></span>
-        </div>
-        <p class="report-capability-copy">即使你没有点确认，系统也会按触发价虚拟结算，用来检验策略本身；人工确认后的成交会单独统计，避免把模拟结果当成实盘收益。</p>
-      </section>`;
+    const hasSamples = Number(system.n) > 0;
+    const sampleDate = range.start && range.end && (hasSamples || real.n)
+      ? `${range.start}${range.start === range.end ? "" : ` — ${range.end}`}` : "";
+    const outcome = [
+      ["tp", "止盈", system.tp], ["sl", "止损", system.sl], ["eod", "尾盘了结", system.eod], ["other", "其他", system.other],
+    ].filter(([, , n]) => n > 0);
+    const exits = outcome.reduce((total, [, , n]) => total + n, 0);
 
-    let html = `
-      <div class="report-summary-strip">
-        <span><b>${summary.wakes || 0}</b><small>规则唤醒</small></span>
-        <span><b>${summary.approved || 0}</b><small>AI 批准</small></span>
-        <span><b>${summary.graded || 0}</b><small>已对账</small></span>
-        <span class="${summary.ungraded ? "is-warn" : ""}"><b>${summary.ungraded || 0}</b><small>待对账</small></span>
-      </div>
-      ${warning ? `<div class="report-warning"><span class="report-warning-dot"></span><div><b>样本提示</b>${esc(warning.text)}</div></div>` : ""}
-      <section class="report-hero ${hasSystem ? "" : "is-empty"}">
-        <div class="report-hero-head">
-          <div>
-            <span class="report-kicker">如果每次都按系统信号执行</span>
-            <h4>策略实测结果</h4>
+    const metric = (label, value, tone = "", hint = "") => `<div class="report-metric">
+      <dt>${esc(label)}</dt><dd class="${tone}">${esc(value)}</dd>${hint ? `<dd class="metric-note">${esc(hint)}</dd>` : ""}
+    </div>`;
+    const disclosure = (key, title, meta, inner, open = false) => `<details class="report-fold" data-report-section="${key}"${open ? " open" : ""}>
+      <summary><strong>${esc(title)}</strong><span>${esc(meta)}</span>
+        <svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-down"></use></svg>
+      </summary><div class="report-fold-body">${inner}</div></details>`;
+
+    const actualHtml = real.n
+      ? `<dl class="report-metrics report-real-metrics">
+          ${metric("累计净盈亏", fmtCny(real.total_pnl), cls(real.total_pnl))}
+          ${metric("实际胜率", fmtRate(real.win_rate), "", `${real.wins || 0} 笔净盈利`)}
+          ${metric("平均净收益", fpct(real.avg_net, true), cls(real.avg_net), `平均毛收益 ${fpct(real.avg_gross, true)}`)}
+        </dl>`
+      : '<p class="report-empty-line">所选期间暂无已完成对账的人工成交。登记开仓和平仓后，可在这里核对实际净盈亏。</p>';
+
+    const systemHtml = hasSamples
+      ? `<div class="report-sim-body">
+          <dl class="report-metrics report-sim-metrics">
+            ${metric("估算净盈亏", fmtCny(system.est_pnl), cls(system.est_pnl), "按记录仓位估算")}
+            ${metric("单笔平均净收益", fpct(system.avg_net, true), cls(system.avg_net))}
+            ${metric("逐笔净收益率合计", fpct(system.total_net, true), cls(system.total_net))}
+          </dl>
+          <div class="report-exits">
+            <div class="report-exits-head"><span>止盈率</span><strong>${fmtRate(system.win_rate)}</strong></div>
+            <div class="report-outcome-bar" aria-hidden="true">${outcome.map(([key, , count]) =>
+              `<span class="report-outcome-seg ${key}" style="width:${(count / exits * 100).toFixed(2)}%"></span>`).join("")}</div>
+            <div class="report-outcome-legend">${outcome.map(([key, label, count]) =>
+              `<span><i class="${key}"></i>${label} ${count}</span>`).join("") || "暂无出场结果"}</div>
           </div>
-          <span class="report-range-pill">${esc(reportRangeLabel($("report-range")?.querySelector(".active")?.dataset.reportRange || "today"))}
-            ${range.start && range.end ? ` · ${esc(range.start)}${range.start !== range.end ? ` ~ ${esc(range.end)}` : ""}` : ""}</span>
-        </div>
-        <div class="report-hero-main">
-          <div class="report-rate-ring ${hasSystem ? "" : "is-empty"}" style="--report-rate:${ratePct.toFixed(1)}%">
-            <div><strong>${fmtRate(system.win_rate)}</strong><span>止盈率</span></div>
-          </div>
-          <div class="report-hero-copy">
-            <p>${hasSystem
-              ? `<b>${system.n}</b> 笔信号已完成虚拟结算：${system.wins || 0} 笔止盈，${system.sl || 0} 笔止损，${system.eod || 0} 笔尾盘了结。`
-              : "当前范围还没有完成结算的系统信号。规则触发与 AI 审核记录仍保留在台账里。"}</p>
-            <div class="report-kpi-grid">
-              <div><span>已结算</span><b>${system.n || 0}<small> 笔</small></b><em>触发价虚拟成交</em></div>
-              <div><span>平均每次</span><b class="${cls(system.avg_net)}">${fpct(system.avg_net, true)}</b><em>已扣往返成本</em></div>
-              <div><span>逐笔合计</span><b class="${cls(system.total_net)}">${fpct(system.total_net, true)}</b><em>净收益率相加</em></div>
-              <div><span>估算金额</span><b class="${cls(system.est_pnl)}">${fmtCny(system.est_pnl)}</b><em>按建议仓位估算</em></div>
-            </div>
-          </div>
-        </div>
-        <div class="report-outcome">
-          <div class="report-outcome-head"><span>出场结果分布</span><small>共 ${totalOutcomes} 笔</small></div>
-          <div class="report-outcome-bar">${outcomeHtml || '<span class="report-outcome-empty"></span>'}</div>
-          <div class="report-outcome-legend">
-            ${outcomeSegments.map((x) => `<span><i class="${x.key}"></i>${x.label} ${x.n}</span>`).join("") || "<span>暂无结算样本</span>"}
-          </div>
-        </div>
-        <p class="report-hero-footnote">金额按系统当时记录的建议股数估算；缺失股数时退回 2 万元名义本金。所有结果均为触发价虚拟成交，不代表真实账户收益。</p>
+        </div>`
+      : '<p class="report-empty-line">所选期间暂无已结算的系统信号。</p>';
+
+    const parts = [`
+      <section class="report-account report-actual">
+        <div class="report-section-head"><h4>实际成交</h4><span class="report-section-meta">${real.n || 0} 笔已平仓并对账</span></div>
+        ${actualHtml}
+        <p class="report-reference"><b>参考跟踪</b> 未确认信号按触发价跟踪，实际成交后可在信号台账补录。</p>
       </section>
-      <section class="report-card report-today-card">
-        <div class="report-section-head">
-          <div>
-            <span class="report-kicker">今天表现</span>
-            <h4>${esc(today.date || new Date().toISOString().slice(0, 10))} · 日内信号复盘</h4>
-          </div>
-          <span class="report-count-pill">${todayStats.n || 0} 笔已结算</span>
-        </div>
-        <div class="report-today-stats">
-          <div><span>止盈率</span><b class="${todayStats.win_rate ? "up" : "flat"}">${fmtRate(todayStats.win_rate)}</b></div>
-          <div><span>平均每次</span><b class="${cls(todayStats.avg_net)}">${fpct(todayStats.avg_net, true)}</b></div>
-          <div><span>今日估算</span><b class="${cls(todayStats.est_pnl)}">${fmtCny(todayStats.est_pnl)}</b></div>
-        </div>
-        <div class="report-signal-list">
-          ${todaySignals.length
-            ? todaySignals.map((s) => reportSignalRow(s, false)).join("")
-            : `<div class="report-empty-state"><b>今天还没有已对账信号</b><span>规则触发或 AI 审核若已发生，会在完成后自动进入这里。</span></div>`}
-        </div>
+      <section class="report-account report-hero">
+        <div class="report-section-head"><div><h4>系统信号 · 虚拟结算</h4>
+          <p class="report-desc">按触发价推演，净收益已扣除往返成本。</p></div>
+          <span class="report-section-meta">${system.n || 0} 笔已结算</span>
+        </div>${systemHtml}
+        ${data.warning?.text ? `<p class="report-sample"><b>样本提示</b> ${esc(data.warning.text)}</p>` : ""}
       </section>
-      ${capability}
-      <section class="report-card report-real-card">
-        <div class="report-section-head">
-          <div>
-            <span class="report-kicker">人工确认后的真实跟踪</span>
-            <h4>你实际确认的成交</h4>
-          </div>
-          <span class="report-count-pill">${real.n || 0} 笔</span>
-        </div>
-        ${real.n
-          ? `<div class="report-real-grid">
-              <div><span>实际胜率</span><b>${fmtRate(real.win_rate)}</b><small>${real.wins || 0} 笔净收益为正</small></div>
-              <div><span>实际净均益</span><b class="${cls(real.avg_net)}">${fpct(real.avg_net, true)}</b><small>毛均益 ${fpct(real.avg_gross, true)}</small></div>
-              <div><span>累计净盈亏</span><b class="${cls(real.total_pnl)}">${fmtCny(real.total_pnl)}</b><small>按你填写的成交价与股数</small></div>
-            </div>`
-          : `<div class="report-empty-state compact"><b>当前范围暂无人工确认成交</b><span>上方策略结果全部来自系统虚拟结算，两者没有混在一起。</span></div>`}
-      </section>`;
+      <section class="report-section report-register">
+        <div class="report-section-head"><h4>信号对账进度</h4>${sampleDate ? `<span class="report-section-meta">已对账信号日期 ${esc(sampleDate)} · ${range.days || 0} 日</span>` : ""}</div>
+        <dl class="report-metrics report-counts">
+          ${metric("规则唤醒", summary.wakes || 0)}${metric("AI 批准", summary.approved || 0)}
+          ${metric("已对账", summary.graded || 0)}${metric("待对账", summary.ungraded || 0, summary.ungraded ? "report-pending" : "")}
+        </dl>
+      </section>`];
+
+    const todayBody = todayStats.n || todaySignals.length
+      ? `<dl class="report-metrics report-day-metrics">
+          ${metric("当日止盈率", fmtRate(todayStats.win_rate))}
+          ${metric("平均净收益", fpct(todayStats.avg_net, true), cls(todayStats.avg_net))}
+          ${metric("估算净盈亏", fmtCny(todayStats.est_pnl), cls(todayStats.est_pnl))}
+        </dl><div class="report-signal-list">${todaySignals.map(s => reportSignalRow(s)).join("")}</div>`
+      : '<p class="report-empty-line">今日暂无已结算的系统信号。</p>';
+    parts.push(disclosure("today", "今日虚拟结算", `${today.date || ""} · ${todayStats.n || 0} 笔`, todayBody, Boolean(todaySignals.length)));
 
     if (byOp.length || byStock.length) {
-      html += `
+      parts.push(disclosure("groups", "算子与标的表现", "虚拟结算", `
         <div class="report-columns">
-          <section class="report-card">
-            <div class="report-section-head"><div><span class="report-kicker">分项观察</span><h4>哪个算子更稳</h4></div></div>
-            <div class="report-breakdown-list">${byOp.length ? renderReportBreakdown(byOp, "op") : '<div class="report-empty-state compact"><b>暂无算子样本</b></div>'}</div>
-          </section>
-          <section class="report-card">
-            <div class="report-section-head"><div><span class="report-kicker">分项观察</span><h4>哪只股票贡献最多</h4></div></div>
-            <div class="report-breakdown-list">${byStock.length ? renderReportBreakdown(byStock, "stock") : '<div class="report-empty-state compact"><b>暂无股票样本</b></div>'}</div>
-          </section>
-        </div>`;
+          <section><h5>按算子</h5><div class="report-breakdown-list">${byOp.length ? renderReportBreakdown(byOp, "op") : "暂无算子样本"}</div></section>
+          <section><h5>按标的</h5><div class="report-breakdown-list">${byStock.length ? renderReportBreakdown(byStock, "stock") : "暂无标的样本"}</div></section>
+        </div>`, true));
     }
-
     if (buckets.length) {
-      html += `
-        <section class="report-card">
-          <div class="report-section-head">
-            <div><span class="report-kicker">AI 分数校验</span><h4>分数越高，结果真的更好吗？</h4></div>
-            <span class="report-capability-note">看实际止盈率，不看模型自评</span>
-          </div>
-          <div class="report-bucket-list">
-            ${buckets.map((b) => `
-              <div class="report-bucket-row">
-                <span>${esc(b.label)}</span>
-                <div class="report-meter"><span style="width:${Math.max(0, Math.min(100, (b.win_rate || 0) * 100)).toFixed(1)}%"></span></div>
-                <b>${fmtRate(b.win_rate)}</b>
-                <small>${b.n || 0} 笔</small>
-              </div>`).join("")}
-          </div>
-        </section>`;
+      parts.push(disclosure("scores", "AI 评分分档", "虚拟止盈率", `
+        <div class="report-bucket-list">${buckets.map(b => `<div class="report-bucket-row">
+          <span>${esc(b.label)}</span><div class="report-meter"><span style="width:${Math.max(0, Math.min(100, (b.win_rate || 0) * 100)).toFixed(1)}%"></span></div>
+          <b>${fmtRate(b.win_rate)}</b><small>${b.n || 0} 笔</small></div>`).join("")}</div>`));
     }
-
     if (recent.length) {
-      html += `
-        <section class="report-card">
-          <div class="report-section-head">
-            <div><span class="report-kicker">最近对账明细</span><h4>按时间留下的可复核记录</h4></div>
-            <span class="report-capability-note">系统虚拟成交</span>
-          </div>
-          <div class="report-signal-list">${recent.map((s) => reportSignalRow(s, true)).join("")}</div>
-        </section>`;
+      parts.push(disclosure("recent", "最近虚拟结算明细", `${recent.length} 笔`, `<div class="report-signal-list">${recent.map(s => reportSignalRow(s, true)).join("")}</div>`));
     }
-
-    html += `
-      <div class="report-disclaimer">
-        <b>口径说明</b>
-        <span>系统只做研究与辅助决策，不会自动执行交易。虚拟结果用于检验策略是否值得继续观察；人工成交才代表你的真实操作。小样本结果不能当作稳定盈利能力或收益承诺。</span>
-      </div>`;
-    return html;
+    parts.push(disclosure("method", "统计与成本口径", "实际成交 / 虚拟结算", `
+      <dl class="report-method">
+        ${hasSamples ? `<div><dt>本期虚拟样本</dt><dd>${system.n} 笔已结算${finite(system.avg_minutes) ? `，平均持有 ${system.avg_minutes.toFixed(1)} 分钟` : ""}${finite(system.est_notional) ? `，累计名义金额 ${fmtCny(system.est_notional, false)}` : ""}。</dd></div>` : ""}
+        <div><dt>实际成交</dt><dd>工作台不自动下单。实际成交仅统计已对账且有开仓价、平仓价的记录。净收益按买卖方向计算并扣除交易成本，净收益大于零计为盈利。</dd></div>
+        <div><dt>往返成本</dt><dd>优先使用每笔记录的成本率，缺失时按标的、成交价和股数计算。毛收益为扣费前收益。</dd></div>
+        <div><dt>虚拟结算</dt><dd>规则触发、AI 审核后按触发价推演，依照止盈、止损和跨日纪律，以后续行情结算。止盈率包含保护止盈和移动止盈。</dd></div>
+        <div><dt>金额与收益率</dt><dd>金额按记录的名义仓位计算，缺失时按价格与股数换算，两者均缺失时按默认 2 万元名义本金估算。逐笔净收益率合计为各笔相加。</dd></div>
+        <div><dt>统计期间</dt><dd>近 5 日、近 30 日按自然日筛选信号日期。范围显示已对账记录中最早和最晚的信号日期，日数为去重后的信号日期数。跨日单可以在后续交易日完成结算。</dd></div>
+      </dl>`));
+    return parts.join("");
   }
 
   async function copyReportText() {
@@ -4665,7 +5105,7 @@
     if (app.report.digestError) {
       el.textContent = `日小结状态读取失败：${String(app.report.digestError).slice(0, 60)}`;
       el.className = "report-digest-state danger";
-      if (btn) btn.disabled = false;
+      if (btn) btn.disabled = true;
       return;
     }
     const d = app.report.digest;
@@ -4704,23 +5144,33 @@
     const content = $("report-content");
     const pre = $("report-text");
     const updated = $("report-updated");
+    const selectedRange = app.report.range;
+    const sameRange = content.dataset.loadedRange === selectedRange;
+    const copy = $("btn-report-copy");
     app.report.loading = true;
-    app.report.data = null;
-    app.report.text = "";
-    app.report.digest = null;
-    app.report.digestDate = "";
     app.report.digestError = "";
-    if (content) content.innerHTML = '<div class="report-loading">正在读取对账报告…</div>';
-    if (pre) {
+    if (!sameRange) {
+      app.report.data = null;
+      app.report.text = "";
+      app.report.digest = null;
+      app.report.digestDate = "";
+      delete content.dataset.loadedRange;
+      copy.disabled = true;
+      $("btn-report-digest").disabled = true;
+      $("report-digest-state").textContent = "正在读取日小结状态…";
+      content.innerHTML = '<div class="report-loading">正在读取对账报告…</div>';
       pre.textContent = "";
       pre.classList.add("hidden");
     }
+    content.setAttribute("aria-busy", "true");
     if (updated) updated.textContent = "载入中…";
     $("report-range")?.querySelectorAll("[data-report-range]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.reportRange === app.report.range);
+      const active = btn.dataset.reportRange === selectedRange;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
     });
     try {
-      const since = reportSince(app.report.range);
+      const since = reportSince(selectedRange);
       const url = since ? `/api/report?since=${encodeURIComponent(since)}` : "/api/report";
       const res = await fetch(url, { cache: "no-store" });
       const body = await res.json();
@@ -4730,25 +5180,43 @@
       app.report.digest = body.digest || null;
       app.report.digestDate = body.digest_date || "";
       renderDigestState();
-      app.report.text = `${body.text || "暂无记录。"}\n\n说明：系统信号为触发价虚拟成交；金额按建议仓位估算；系统不会自动下单。`;
       if (body.data) {
+        const states = new Map([...content.querySelectorAll("details[data-report-section]")].map(el => [el.dataset.reportSection, el.open]));
+        const scroller = content.closest(".modal-body");
+        const scrollTop = scroller.scrollTop;
+        const focusKey = document.activeElement?.closest("summary")?.parentElement?.dataset.reportSection;
         content.innerHTML = renderReport(body.data);
+        if (sameRange) {
+          content.querySelectorAll("details[data-report-section]").forEach(el => {
+            if (states.has(el.dataset.reportSection)) el.open = states.get(el.dataset.reportSection);
+            if (el.dataset.reportSection === focusKey) el.querySelector("summary").focus({ preventScroll: true });
+          });
+          scroller.scrollTop = scrollTop;
+        }
+        pre.classList.add("hidden");
       } else {
-        pre.textContent = app.report.text;
+        content.replaceChildren();
+        pre.textContent = body.text || "所选期间暂无对账记录。";
         pre.classList.remove("hidden");
       }
+      const text = body.text || content.innerText || pre.textContent;
+      app.report.text = `${text}\n\n说明：系统信号按触发价虚拟成交，金额按记录仓位估算。实际成交按已登记的开仓与平仓价计算。`;
+      content.dataset.loadedRange = selectedRange;
+      copy.disabled = false;
       if (updated) updated.textContent = `更新于 ${String(body.data?.generated_at || "").slice(5, 19) || "刚刚"}`;
     } catch (e) {
       if (seq !== app.report.seq) return;
-      app.report.text = `对账报告加载失败：${e.message}`;
-      content.innerHTML = `<div class="report-error"><b>报告暂时没加载出来</b><span>${esc(e.message)}</span><small>可以点“刷新”重试；旧版文字报告仍保留在下方。</small></div>`;
-      pre.textContent = app.report.text;
-      pre.classList.remove("hidden");
-      if (updated) updated.textContent = "载入失败";
+      if (!sameRange) {
+        content.innerHTML = `<div class="report-error"><b>对账报告读取失败</b><span>${esc(e.message)}</span><small>可点击上方“刷新”重试。</small></div>`;
+      }
+      if (updated) updated.textContent = sameRange ? `刷新失败，保留上次结果 · ${e.message}` : "载入失败";
       app.report.digestError = e.message;
       renderDigestState();
     } finally {
-      if (seq === app.report.seq) app.report.loading = false;
+      if (seq === app.report.seq) {
+        app.report.loading = false;
+        content.removeAttribute("aria-busy");
+      }
     }
   }
 
@@ -4819,15 +5287,16 @@
         cnt: byCode?.[p.code]?.key_actions ?? byCode?.[p.code]?.n ?? null,
       })),
     ];
-    pillsEl.innerHTML = pills.map((p) => {
+    const html = pills.map((p) => {
       const act = (app.history.code || "") === p.code;
       return `
-        <button type="button" class="hist-stock-pill ${act ? "active" : ""}" data-hist-code="${esc(p.code)}">
+        <button type="button" class="hist-stock-pill ${act ? "active" : ""}" data-hist-code="${esc(p.code)}" aria-pressed="${act}" title="${esc(p.label)}${p.cnt === null ? "" : ` · ${p.code ? "关键判断" : "全部判断"} ${p.cnt} 条`}">
           <span>${esc(p.label)}</span>
           ${p.cnt !== null ? `<span class="hist-pill-cnt">${p.cnt}</span>` : ""}
         </button>
       `;
     }).join("");
+    setHtmlIfChanged("hist-stock-pills", pillsEl, html, html);
   }
 
   function openHistoryModal(opts = {}) {
@@ -4840,8 +5309,40 @@
     loadAiHistory();
   }
 
+  let historyRequestId = 0;
+  let historyListHtml = "";
+
+  function historyScope(date, code) {
+    return JSON.stringify([date || "", code || "", app.history.tab, app.history.mode]);
+  }
+
+  function paintHistoryEntries(bodyEl, scope, html) {
+    const sameScope = bodyEl.dataset.historyScope === scope;
+    if (sameScope && html === historyListHtml) return;
+    const openRows = new Set(sameScope ? [...bodyEl.querySelectorAll("details[open]")].map(el => el.dataset.historyKey) : []);
+    const focusKey = sameScope && document.activeElement?.closest("summary")?.parentElement?.dataset.historyKey;
+    const scroller = bodyEl.closest(".modal-body");
+    const scrollTop = scroller.scrollTop;
+    bodyEl.innerHTML = html;
+    bodyEl.dataset.historyScope = scope;
+    historyListHtml = html;
+    bodyEl.querySelectorAll("details[data-history-key]").forEach((entry) => {
+      if (openRows.has(entry.dataset.historyKey)) entry.open = true;
+      if (entry.dataset.historyKey === focusKey) entry.querySelector("summary")?.focus({ preventScroll: true });
+    });
+    if (sameScope) scroller.scrollTop = scrollTop;
+  }
+
   async function loadAiHistory() {
-    $("hist-body").innerHTML = `<div class="hud-sub" style="padding:28px;text-align:center;">正在读取历史研判记录…</div>`;
+    const requestId = ++historyRequestId;
+    const bodyEl = $("hist-body");
+    const scope = historyScope(app.history.date, app.history.code);
+    if (bodyEl.dataset.historyScope !== scope) {
+      delete bodyEl.dataset.historyScope;
+      historyListHtml = "";
+      bodyEl.innerHTML = '<div class="modal-empty"><span>正在读取历史研判记录…</span></div>';
+    }
+    bodyEl.setAttribute("aria-busy", "true");
     const qs = new URLSearchParams();
     if (app.history.date) qs.set("date", app.history.date);
     if (app.history.code) qs.set("code", app.history.code);
@@ -4849,12 +5350,25 @@
     qs.set("limit", "150");
     qs.set("include_report", app.history.tab === "report" ? "1" : "0");
     try {
-      const res = await fetch(`/api/ai/history?${qs.toString()}`).then((r) => r.json());
+      const response = await fetch(`/api/ai/history?${qs.toString()}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const res = await response.json();
+      if (requestId !== historyRequestId) return;
       app.history.data = res;
       if (!app.history.date && res.selected_date) app.history.date = res.selected_date;
       renderAiHistory(res);
     } catch (e) {
-      $("hist-body").innerHTML = `<div class="hud-sub" style="padding:24px;text-align:center;color:var(--up);">加载失败：${esc(e.message)}</div>`;
+      if (requestId !== historyRequestId) return;
+      const message = `加载失败：${e.message}`;
+      if (bodyEl.dataset.historyScope === scope) {
+        const meta = $("hist-meta");
+        meta.textContent = message;
+        meta.classList.add("history-error");
+      } else {
+        bodyEl.innerHTML = `<div class="modal-empty history-error"><span>${esc(message)}</span></div>`;
+      }
+    } finally {
+      if (requestId === historyRequestId) bodyEl.removeAttribute("aria-busy");
     }
   }
 
@@ -4891,78 +5405,74 @@
 
     $("hist-cnt-shadow").textContent = String(counts.n ?? shadow.length);
     $("hist-cnt-formal").textContent = String(formal.length);
-    $("hist-meta").textContent = `${selDate || "--"} · ${counts.n ?? 0} 条 (CANDIDATE ${counts.candidates ?? 0} · WATCH ${counts.watches ?? 0}) · 正式 ${formal.length} 条`;
+    const meta = $("hist-meta");
+    meta.classList.remove("history-error");
+    meta.textContent = `影子 ${counts.n ?? 0} 条 · 候选 ${counts.candidates ?? 0} · 观察 ${counts.watches ?? 0} · 正式审核 ${formal.length} 条`;
 
     $("hist-tabs").querySelectorAll(".seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.histTab === app.history.tab);
+      btn.setAttribute("aria-pressed", String(btn.dataset.histTab === app.history.tab));
     });
     const isShadow = app.history.tab === "shadow";
     $("hist-mode-bar").classList.toggle("hidden", !isShadow);
     $("hist-mode-bar").querySelectorAll(".seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.histMode === app.history.mode);
+      btn.setAttribute("aria-pressed", String(btn.dataset.histMode === app.history.mode));
     });
 
-    const fmtFwd = (val) => finite(val) ? `<span class="${cls(val)}">${val > 0 ? "+" : ""}${val.toFixed(2)}%</span>` : "--";
     const bodyEl = $("hist-body");
+    const scope = historyScope(selDate, res.code);
 
     if (app.history.tab === "report") {
-      if (!res.shadow_report) {
-        loadAiHistory();
-        return;
-      }
-      bodyEl.innerHTML = `<pre class="report-pre">${esc(res.shadow_report)}</pre>`;
+      paintHistoryEntries(bodyEl, scope, `<pre class="report-pre">${esc(res.shadow_report || "所选日期暂无影子日报。")}</pre>`);
       return;
     }
 
+    const entryHtml = (item, primary, status, note, detail) => {
+      const key = item.id ?? [item.ts, item.code, item.market_version, item.op].join("|");
+      const time = String(item.ts || "").slice(11, 19) || item.ts || "--";
+      return `<details class="history-entry" data-history-key="${esc(key)}">
+        <summary class="history-summary">
+          <span class="history-facts"><time class="history-time">${esc(time)}</time><strong>${esc(item.name || item.code)}</strong>${primary}</span>
+          <span class="history-status">${status}</span>
+          <span class="history-note">${esc(note || "暂无判断说明")}</span>
+          <svg class="work-icon history-chevron" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg#chevron-down"></use></svg>
+        </summary>
+        <div class="history-detail">${detail}</div>
+      </details>`;
+    };
+    const listHtml = (rows, renderer, kind) => {
+      const list = (items) => `<div class="hist-list">${items.map(renderer).join("")}</div>`;
+      if (res.code) return list(rows);
+      return _groupByStock(rows, profiles).map((group) => `
+        <section class="hist-stock-group">
+          <div class="hist-group-head">
+            <div class="hist-group-title">${esc(group.name)} <span class="hist-group-code">${esc(group.code)} · ${group.items.length} 条${kind}</span></div>
+            <button type="button" class="hist-group-btn" data-pick-hist-code="${esc(group.code)}">仅看该股</button>
+          </div>${list(group.items)}
+        </section>`).join("");
+    };
+
     if (app.history.tab === "formal") {
       if (!formal.length) {
-        bodyEl.innerHTML = `<div class="hud-sub" style="padding:26px 0;text-align:center;">${esc(selDate)} ${res.code ? `(${esc(res.code)}) ` : ""}暂无正式规则 AI 审核记录。${res.code ? ` <button type="button" class="hud-btn-mini" id="btn-hist-all-code">查看全部分组</button>` : ""}</div>`;
+        paintHistoryEntries(bodyEl, scope, `<div class="modal-empty"><span>${esc(selDate)} ${res.code ? `(${esc(res.code)}) ` : ""}暂无正式规则 AI 审核记录。</span>${res.code ? `<button type="button" class="hud-btn-mini" id="btn-hist-all-code">查看全部分组</button>` : ""}</div>`);
         return;
       }
-      const renderFormalTable = (rows) => `
-        <div class="table-wrap">
-          <table class="hud-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>标的</th>
-                <th>算子 / 方向</th>
-                <th>触发价 / 止盈止损</th>
-                <th>AI 评分与结论</th>
-                <th>AI 审核理由</th>
-                <th>事后复盘</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${rows.map((s) => `
-                <tr>
-                  <td class="mono">${esc(String(s.ts || "").slice(11, 19) || s.ts)}</td>
-                  <td><b>${esc(s.name || s.code)}</b><br><span class="mono hud-sub">${esc(s.code)}</span></td>
-                  <td><b>${esc(s.op)}</b> · <span class="${s.side === "BUY_T" ? "up" : "down"}">${s.side === "BUY_T" ? "正T买" : "倒T卖"}</span></td>
-                  <td class="mono">¥${fpx(s.price)}<br><span class="up">${fpx(s.target)}</span> / <span class="down">${fpx(s.stop)}</span></td>
-                  <td class="mono">${s.ai_score ?? "--"}分 (${esc(s.ai_action || "--")}) ${s.approved ? "批准" : "否决"}<br><span class="hud-sub">${esc(s.state || "--")}</span></td>
-                  <td style="max-width:340px;">${esc(s.ai_reason || s.ai_note || s.ai_error || "--")}</td>
-                  <td class="mono">${s.v_result ? `${esc(s.v_result)} ${fpct(s.v_net, true)}` : "--"}</td>
-                </tr>
-              `).join("")}
-            </tbody>
-          </table>
-        </div>
-      `;
-      if (!res.code) {
-        const groups = _groupByStock(formal, profiles);
-        bodyEl.innerHTML = groups.map((g) => `
-          <section class="hist-stock-group">
-            <div class="hist-group-head">
-              <div class="hist-group-title">${esc(g.name)} <span class="hist-group-code">${esc(g.code)} · ${g.items.length} 条审核</span></div>
-              <button type="button" class="hist-group-btn" data-pick-hist-code="${esc(g.code)}">仅看该股 →</button>
-            </div>
-            ${renderFormalTable(g.items)}
-          </section>
-        `).join("");
-      } else {
-        bodyEl.innerHTML = renderFormalTable(formal);
-      }
+      const renderFormal = (item) => {
+        const side = item.side === "BUY_T" ? "up" : "down";
+        const decision = item.approved ? "批准" : "否决";
+        const primary = `<span>${esc(item.op)}</span><b class="${side}">${item.side === "BUY_T" ? "正T买" : "倒T卖"}</b>`;
+        const status = `<span data-history-state="${item.approved ? "approved" : "declined"}">${decision}</span><b>评分 ${esc(item.ai_score ?? "--")}</b>`;
+        const note = item.ai_reason || item.ai_note || item.ai_error || "";
+        const detail = `<div class="history-fieldrow">
+          <span>标的 <b>${esc(item.code)}</b></span><span>触发价 <b>¥${fpxCode(item.price, item.code)}</b></span>
+          <span>止盈 <b class="up">${fpxCode(item.target, item.code)}</b></span><span>止损 <b class="down">${fpxCode(item.stop, item.code)}</b></span>
+          <span>审核 <b>${esc(item.ai_action || "--")} · ${decision}</b></span><span>状态 <b>${esc(item.state || "--")}</b></span>
+          <span>事后复盘 <b>${item.v_result ? `${esc(item.v_result)} ${fpct(item.v_net, true)}` : "--"}</b></span>
+        </div>`;
+        return entryHtml(item, primary, status, note, detail);
+      };
+      paintHistoryEntries(bodyEl, scope, listHtml(formal, renderFormal, "审核"));
       return;
     }
 
@@ -4972,14 +5482,14 @@
 
     // Shadow AI tab
     if (!shadow.length) {
-      bodyEl.innerHTML = `<div class="hud-sub" style="padding:26px 0;text-align:center;">${esc(selDate)} 当前筛选下暂无影子 AI 判断记录。${app.history.mode !== "auto" && app.history.mode !== "all" ? ` <button type="button" class="hud-btn-mini" id="btn-hist-show-all">显示含 PASS 的全部记录</button>` : ""}${res.code ? ` <button type="button" class="hud-btn-mini" id="btn-hist-all-code">查看全部分组</button>` : ""}</div>`;
+      paintHistoryEntries(bodyEl, scope, `<div class="modal-empty"><span>${esc(selDate)} 当前筛选下暂无影子 AI 判断记录。</span>${app.history.mode !== "auto" && app.history.mode !== "all" ? `<button type="button" class="hud-btn-mini" id="btn-hist-show-all">显示含 PASS 的全部记录</button>` : ""}${res.code ? `<button type="button" class="hud-btn-mini" id="btn-hist-all-code">查看全部分组</button>` : ""}</div>`);
       return;
     }
 
     const filterNote = res.resolved_mode === "key" && (counts.n || 0) > (counts.key_actions || 0)
-      ? `<div class="hud-sub" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-           <span>已优先显示 ${counts.key_actions} 条关键研判（CANDIDATE / WATCH），其余 ${(counts.n || 0) - (counts.key_actions || 0)} 条 PASS 观望已折叠。</span>
-           <button type="button" class="hud-btn-mini" id="btn-hist-show-all">展开全部 ${counts.n} 条</button>
+      ? `<div class="history-filter-note">
+           <span>当前显示 ${shadow.length} 条候选与观察${shadow.length < counts.key_actions ? `，共 ${counts.key_actions} 条` : ""}。</span>
+           <button type="button" class="hud-btn-mini" id="btn-hist-show-all">查看全部类型（${counts.n}）</button>
          </div>`
       : "";
 
@@ -4987,7 +5497,8 @@
       const vj = item.verdict_json && typeof item.verdict_json === "object" ? item.verdict_json : {};
       const act = String(item.action || vj.action || "--");
       const actCls = act === "CANDIDATE" ? "act-cand" : (act === "WATCH" ? "act-watch" : "act-wait");
-      const dir = _dirLabel(item.direction || vj.direction || "NONE");
+      const direction = item.direction || vj.direction || "NONE";
+      const dir = _dirLabel(direction);
       const conf = fmtConf(item.confidence ?? vj.confidence);
       const ev = _asList(item.evidence).length ? _asList(item.evidence) : _asList(vj.evidence);
       const cev = _asList(item.counter_evidence).length ? _asList(item.counter_evidence) : _asList(vj.counter_evidence);
@@ -5001,83 +5512,94 @@
       const latSec = finite(item.ai_ms) ? (item.ai_ms >= 1000 ? `${(item.ai_ms / 1000).toFixed(1)}s` : `${item.ai_ms}ms`) : "--";
       const confirmTxt = item.confirmation || vj.confirmation || "";
       const invalidTxt = item.invalidation || vj.invalidation || "";
-      return `
-        <article class="hist-card ${actCls}">
-          <div class="hist-card-head">
-            <div class="hist-badges">
-              <span class="hist-ts">${esc(String(item.ts || "").slice(11, 19))}</span>
-              <span class="hist-stock-name">${esc(item.name || item.code)}</span>
-              <span class="hist-stock-code">${esc(item.code)}</span>
-              ${finite(item.asked_price) ? `<span class="hist-px">¥${fpx(item.asked_price)}</span>` : ""}
-              <span class="hist-act-pill ${actCls}">${esc(act)} · ${esc(dir)}</span>
+      const sideClass = direction === "BUY_T" ? "up" : (direction === "SELL_T" ? "down" : "flat");
+      const actionName = { CANDIDATE: "候选", WATCH: "观察", PASS: "观望" }[act] || act;
+      const primary = `<span class="history-action" data-kind="${actCls}" title="${esc(act)}">${esc(actionName)}</span><b class="${sideClass}">${esc(dir)}</b>`;
+      const status = `<span class="${item.eligible ? "accent" : ""}" title="${esc(invReasons.join("；"))}">${esc(statusText)}</span>${conf === null ? "" : `<b>置信 ${conf}%</b>`}`;
+      const detail = `<div class="history-fieldrow">
+          <span>标的 <b>${esc(item.code)}</b></span>${finite(item.asked_price) ? `<span>研判价 <b>¥${fpxCode(item.asked_price, item.code)}</b></span>` : ""}
+          <span>动作 <b>${esc(act)}</b></span><span>模型耗时 <b>${latSec}</b></span>
+          ${showRegime ? `<span>盘面 <b>${esc(regime)}</b></span>` : ""}
+        </div>
+        ${(ev.length || cev.length) ? `
+          <div class="hist-ev">
+            <div class="hist-ev-box bull"><strong class="hist-ev-title">支持依据</strong>
+              <ul>${ev.length ? ev.map(x => `<li>${esc(x)}</li>`).join("") : "<li>暂无</li>"}</ul>
             </div>
-            <div class="hist-telemetry">
-              ${conf !== null ? `
-                <span class="hist-conf-meter" title="AI 研判置信度">
-                  <span>置信 ${conf}%</span>
-                  <span class="hist-conf-track"><span class="hist-conf-fill" style="width:${conf}%"></span></span>
-                </span>
-              ` : ""}
-              <span class="hist-status-pill ${item.eligible ? "ok" : "stale"}" title="${esc(invReasons.join("；"))}">${esc(statusText)}</span>
-              <span class="hist-ms">${latSec}</span>
+            <div class="hist-ev-box bear"><strong class="hist-ev-title">风险与反方</strong>
+              <ul>${cev.length ? cev.map(x => `<li>${esc(x)}</li>`).join("") : "<li>暂无</li>"}</ul>
             </div>
-          </div>
-          ${showRegime ? `<div class="hist-regime-line"><span class="hist-regime-dot"></span><span>${esc(regime)}</span></div>` : ""}
-          <div class="hist-note">${esc(note)}</div>
-          ${(ev.length || cev.length) ? `
-            <div class="hist-ev">
-              <div class="hist-ev-box bull">
-                <span class="hist-ev-title">支持依据</span>
-                <ul>${ev.length ? ev.slice(0, 3).map((x) => `<li>${esc(x)}</li>`).join("") : "<li>--</li>"}</ul>
-              </div>
-              <div class="hist-ev-box bear">
-                <span class="hist-ev-title">风险与反方</span>
-                <ul>${cev.length ? cev.slice(0, 3).map((x) => `<li>${esc(x)}</li>`).join("") : "<li>--</li>"}</ul>
-              </div>
-            </div>
-          ` : ""}
-          ${(confirmTxt || invalidTxt) ? `
-            <div class="hist-triggers">
-              ${confirmTxt ? `<div class="hist-trig-row"><span class="hist-trig-k confirm">确认</span><span>${esc(confirmTxt)}</span></div>` : ""}
-              ${invalidTxt ? `<div class="hist-trig-row"><span class="hist-trig-k invalid">失效</span><span>${esc(invalidTxt)}</span></div>` : ""}
-            </div>
-          ` : ""}
-          <div class="hist-fwd">
-            <span>${invReasons.length ? `状态说明：${esc(invReasons.join("；"))}` : ""}</span>
-            <span class="hist-fwd-chips">
-              <span class="hist-fwd-chip">收盘5m ${fmtHistFwd(item.fwd_5m_pct, item.fwd_5m_favorable_pct)}</span>
-              <span class="hist-fwd-chip">15m ${fmtHistFwd(item.fwd_15m_pct, item.fwd_15m_favorable_pct)}</span>
-              <span class="hist-fwd-chip">30m ${fmtHistFwd(item.fwd_30m_pct, item.fwd_30m_favorable_pct)}</span>
-            </span>
-          </div>
-        </article>
-      `;
+          </div>` : ""}
+        ${(confirmTxt || invalidTxt) ? `<div class="hist-triggers">
+          ${confirmTxt ? `<div class="hist-trig-row"><span class="hist-trig-k confirm">确认</span><span>${esc(confirmTxt)}</span></div>` : ""}
+          ${invalidTxt ? `<div class="hist-trig-row"><span class="hist-trig-k invalid">失效</span><span>${esc(invalidTxt)}</span></div>` : ""}
+        </div>` : ""}
+        <div class="hist-fwd">
+          ${invReasons.length ? `<span>状态说明：${esc(invReasons.join("；"))}</span>` : ""}
+          <span class="hist-fwd-chips">
+            <span class="hist-fwd-chip">收盘 5m ${fmtHistFwd(item.fwd_5m_pct, item.fwd_5m_favorable_pct)}</span>
+            <span class="hist-fwd-chip">15m ${fmtHistFwd(item.fwd_15m_pct, item.fwd_15m_favorable_pct)}</span>
+            <span class="hist-fwd-chip">30m ${fmtHistFwd(item.fwd_30m_pct, item.fwd_30m_favorable_pct)}</span>
+          </span>
+        </div>`;
+      return entryHtml(item, primary, status, note, detail);
     };
+    paintHistoryEntries(bodyEl, scope, filterNote + listHtml(shadow, renderCard, "判断"));
+  }
 
-    if (!res.code) {
-      const groups = _groupByStock(shadow, profiles);
-      bodyEl.innerHTML = filterNote + groups.map((g) => `
-        <section class="hist-stock-group">
-          <div class="hist-group-head">
-            <div class="hist-group-title">${esc(g.name)} <span class="hist-group-code">${esc(g.code)} · 当前展示 ${g.items.length} 条</span></div>
-            <button type="button" class="hist-group-btn" data-pick-hist-code="${esc(g.code)}">只看${esc(g.name)} →</button>
-          </div>
-          <div class="hist-list">${g.items.map(renderCard).join("")}</div>
-        </section>
-      `).join("");
-    } else {
-      bodyEl.innerHTML = `${filterNote}<div class="hist-list">${shadow.map(renderCard).join("")}</div>`;
+  // 工具弹窗与行情在同一页，使用键盘时让焦点留在当前工作区。
+  let activeToolDialog = null;
+  let toolOpener = null;
+
+  function setWorkbenchInert(inert) {
+    document.querySelectorAll(".skip-workspace, .work-mast, .work-shell").forEach((region) => {
+      region.inert = inert;
+    });
+  }
+
+  function keepToolDialogFocus(event) {
+    if (!activeToolDialog || event.key !== "Tab") return;
+    if (_activeApDropdown) {
+      const trigger = _activeApDropdown.trigger;
+      closeAppleDropdown();
+      trigger.focus({ preventScroll: true });
+    }
+    const controls = [...activeToolDialog.querySelectorAll("button, a[href], summary, input, select, textarea, [tabindex]")]
+      .filter((el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+    const first = controls[0];
+    const last = controls.at(-1);
+    const current = document.activeElement;
+    if (!first) return;
+    if (event.shiftKey ? current === first || !controls.includes(current) : current === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
     }
   }
 
   function openModal(id, opts = {}) {
-    $(id).classList.remove("hidden");
+    const modal = $(id);
+    if ((id === "settings-modal" || id === "report-modal") && modal.classList.contains("hidden")) {
+      const opener = document.activeElement;
+      toolOpener = opener?.closest("#notice-center") ? $("notice-center").querySelector("summary") : opener;
+      activeToolDialog = modal;
+      setWorkbenchInert(true);
+    }
+    $("notice-center").open = false;
+    modal.classList.remove("hidden");
+    if (activeToolDialog === modal) {
+      const title = $(modal.getAttribute("aria-labelledby"));
+      title.tabIndex = -1;
+      title.focus({ preventScroll: true });
+    }
     if (id === "push-modal") {
       app.dirtyPush = {};
       app.clearedPush = {};
       renderPushModal(true);
     } else if (id === "settings-modal") {
       if (opts.tab) app.settings.tab = opts.tab;
+      app.settings.form = null;
+      app.settings.overview = null;
+      app.settings.probeError = "";
       app.settings.feedback = null;
       app.settings.testRes = null;
       app.dirtyPush = {};
@@ -5091,17 +5613,87 @@
   }
 
   function closeModal(id) {
+    const modal = $(id);
+    if (modal.classList.contains("hidden")) return;
     closeAppleDropdown();
-    $(id).classList.add("hidden");
+    modal.classList.add("hidden");
+    if (modal === activeToolDialog) {
+      activeToolDialog = null;
+      setWorkbenchInert(false);
+      const opener = toolOpener?.isConnected && toolOpener !== document.body && toolOpener.getClientRects().length
+        ? toolOpener : $(id === "settings-modal" ? "btn-settings" : "btn-report");
+      opener.focus({ preventScroll: true });
+      toolOpener = null;
+    }
   }
 
   /* -------------------- 主渲染管线 -------------------- */
+
+  function showWorkspaceView(view, navigate = false) {
+    const buttons = Array.from(document.querySelectorAll(".view-nav [data-view-link]"));
+    const nav = buttons.find((button) => button.dataset.viewLink === view) || buttons[0];
+    const active = nav.dataset.viewLink;
+    document.querySelectorAll(".view-panel").forEach((panel) => {
+      panel.hidden = panel.id !== "view-" + active;
+    });
+    buttons.forEach((button) => {
+      if (button === nav) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    });
+    $("view-label").textContent = nav.querySelector("span").textContent;
+    $("notice-center").open = false;
+    if (navigate && location.hash !== "#" + active) history.pushState(null, "", "#" + active);
+    const stock = currentStock();
+    if (active === "market" && stock) {
+      if (!chartCtrl) chartCtrl = new ChartController();
+      chartCtrl.update(stock);
+    } else if (chartCtrl) {
+      chartCtrl._resetTouchDetailInteraction();
+      chartCtrl.motion.finish();
+    }
+    if (stock) renderWorkContext(app.data, stock);
+    if (navigate) {
+      nav.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
+  }
+
+  function renderWorkContext(data, stock) {
+    const day = data.date || "";
+    const date = $("work-date");
+    date.textContent = day;
+    date.dateTime = day;
+    const delayed = stock.stale && !isOffMarketMode(data);
+    const quoteContext = $("quote-context");
+    quoteContext.textContent = delayed ? "行情已过期 · 自动信号暂停"
+      : stock.chart_preview ? `分时回看 ${stock.preview_date || ""}` : "";
+    quoteContext.classList.toggle("stale-quote", Boolean(delayed));
+    const windows = (data.rules?.windows || []).map((slot) => `<span>${esc(slot)}</span>`).join("");
+    setHtmlIfChanged("trade-windows", $("trade-windows"), windows, windows || "未配置");
+
+    const carried = stock.overnight_positions || [];
+    let action = "";
+    if (stock.position?.pending_close || carried.some((position) => position.pending_close)) action = "出场已触发，等待确认平仓";
+    else if (stock.pending) action = `${stock.pending.op || "做 T 信号"} · 等待确认成交`;
+    else if (carried.length) action = `${carried.length} 笔隔夜持仓正在跟踪`;
+    else if (stock.position) action = "持仓正在跟踪";
+    else if (stock.state === "IDLE" && stock.verdict?.can_force_confirm && stock.verdict.id) action = "规则信号待人工复核";
+    $("execution-indicator").classList.toggle("hidden", !action);
+    $("position-status").textContent = action;
+    $("position-shortcut").hidden = !action || !$("view-execution").hidden;
+    const html = `<dl class="quick-metrics"><div><dt>触发信号</dt><dd>${esc(stock.signal_count ?? 0)}</dd></div><div><dt>做 T 成交</dt><dd>${esc(stock.t_count ?? 0)}</dd></div></dl>
+      <p class="quick-state">${esc(action || STATE_LABELS[stock.state] || "等待数据")}</p>`;
+    setHtmlIfChanged("execution-overview", $("execution-overview"), html, html);
+  }
 
   function renderAll() {
     const data = app.data;
     if (!data) return;
     const stock = currentStock();
-    if (!stock) return;
+    if (!stock) {
+      chartCtrl?._resetTouchDetailInteraction();
+      return;
+    }
     app.selectedCode = stock.code;
     localStorage.setItem("quant_t0_code", stock.code);
 
@@ -5109,11 +5701,14 @@
     if (!anyLiveAi) loadStandbyHistoryPreview();
 
     renderTopbar(data);
+    renderWorkContext(data, stock);
     renderBanner(stock);
     renderKpiRibbon(stock);
     renderChartChrome(stock);
-    if (!chartCtrl) chartCtrl = new ChartController();
-    chartCtrl.update(stock);
+    if (!$("view-market").hidden) {
+      if (!chartCtrl) chartCtrl = new ChartController();
+      chartCtrl.update(stock);
+    }
     renderOrderBook(stock);
     renderAnchors(stock);
     renderOps(stock);
@@ -5127,11 +5722,19 @@
   /* -------------------- 事件绑定与 SSE 数据流 -------------------- */
 
   function bindEvents() {
+    showWorkspaceView(location.hash.slice(1));
+    window.addEventListener("hashchange", () => showWorkspaceView(location.hash.slice(1)));
     $("tabs").addEventListener("click", (ev) => {
       const btn = ev.target.closest(".stock-tab");
-      if (!btn) return;
+      if (!btn || btn.dataset.code === app.selectedCode) return;
       app.selectedCode = btn.dataset.code;
       renderAll();
+      const symbol = $("quote-heading").querySelector(".quote-symbol");
+      if (symbol?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        symbol.animate([{ color: "var(--accent)" }, { color: getComputedStyle(symbol).color }], {
+          duration: 160, easing: "ease-out",
+        });
+      }
     });
 
     $("op-tabs").addEventListener("click", (ev) => {
@@ -5215,6 +5818,7 @@
       }
       const tr = ev.target.closest("tr[data-op]");
       if (!tr) return;
+      showWorkspaceView("research", true);
       app.focusedOp = tr.dataset.op;
       renderOps(currentStock());
       $("ops-body")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -5238,7 +5842,12 @@
       if (chartCtrl) chartCtrl.syncLayersVisibility();
     });
 
-    $("btn-fit").addEventListener("click", () => chartCtrl && chartCtrl.fit());
+    $("btn-fit").addEventListener("click", () => {
+      if (chartCtrl) {
+        chartCtrl.motion.finish();
+        chartCtrl.fit();
+      }
+    });
     $("btn-history").addEventListener("click", () => openHistoryModal({ code: currentStock()?.code || "" }));
     $("btn-shadow-hist").addEventListener("click", () => openHistoryModal({ tab: "shadow", code: currentStock()?.code || "" }));
     $("btn-hist-refresh").addEventListener("click", () => loadAiHistory());
@@ -5290,7 +5899,7 @@
       app.settings.tab = btn.dataset.settingsTab;
       app.settings._tabChanged = true;
       renderSettingsModal(app.settings.tab === "push");
-      if (app.settings.tab === "tokens" && !app.settings.overview) {
+      if (app.settings.tab === "tokens" && !app.settings.overview && !app.settings.loading) {
         loadLlmOverview({ resetForm: false, renderLoading: true });
       }
     });
@@ -5338,10 +5947,18 @@
     });
 
     document.addEventListener("click", async (ev) => {
+      const notice = $("notice-center");
+      if (notice.open && !notice.contains(ev.target)) notice.open = false;
+      const destination = ev.target.closest("[data-view-link]");
+      if (destination) {
+        showWorkspaceView(destination.dataset.viewLink, true);
+        return;
+      }
       const actBtn = ev.target.closest("[data-action]");
       if (actBtn) {
         const act = actBtn.dataset.action;
         if (act === "dismiss-notice") {
+          $("action-feedback").hidden = true;
           app.actionNotice = null;
           app.domSigs.banner = "";
           if (currentStock()) renderBanner(currentStock());
@@ -5391,7 +6008,13 @@
       if (closeTarget) closeModal(closeTarget.dataset.close);
     });
     document.addEventListener("keydown", (ev) => {
+      keepToolDialogFocus(ev);
       if (ev.key === "Escape") {
+        if ($("notice-center").open) {
+          $("notice-center").open = false;
+          $("notice-center").querySelector("summary").focus();
+          return;
+        }
         if (_activeApDropdown) {
           closeAppleDropdown();
           return;
@@ -5670,7 +6293,13 @@
       if (app.settings.tab === "models" && app.settings.form) {
         pullSettingsFormDom();
         const row = $("settings-actions-row");
-        if (row) row.classList.toggle("dirty", isSettingsDirty(app.settings.form, app.settings.overview?.ai_cfg));
+        if (row) {
+          const dirty = isSettingsDirty(app.settings.form, app.settings.overview?.ai_cfg);
+          row.classList.toggle("dirty", dirty);
+          $("btn-llm-revert").hidden = !dirty;
+          row.querySelector("[data-unsaved-note]").hidden = !dirty;
+          row.querySelector("[data-saved-note]").hidden = dirty;
+        }
       }
     });
 
@@ -5824,14 +6453,17 @@
         return;
       }
       const routeJump = ev.target.closest("[data-route-jump]");
-      if (routeJump && !ev.target.closest("button")) {
+      if (routeJump) {
+        if (app.settings.tab === "tokens") {
+          app.settings.tab = "models";
+          app.settings._tabChanged = true;
+          renderSettingsModal();
+        }
         const sec = $(routeJump.dataset.routeJump);
         if (sec) {
-          sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          sec.classList.remove("sec-flash");
-          void sec.offsetWidth;
-          sec.classList.add("sec-flash");
-          setTimeout(() => sec.classList.remove("sec-flash"), 950);
+          sec.tabIndex = -1;
+          sec.focus({ preventScroll: true });
+          sec.scrollIntoView({ behavior: "instant", block: "start" });
         }
         return;
       }

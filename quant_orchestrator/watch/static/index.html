@@ -7,151 +7,137 @@
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=35">
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=35">
 <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=35">
-<link rel="stylesheet" href="/static/style.css?v=40">
+<link rel="stylesheet" href="/static/style.css?v=42">
+<link rel="stylesheet" href="/static/workspace.css?v=49">
+<link rel="stylesheet" href="/static/quote.css?v=49">
+<link rel="stylesheet" href="/static/panels.css?v=49.1">
+<link rel="stylesheet" href="/static/execution.css?v=47">
+<link rel="stylesheet" href="/static/history.css?v=57">
+<link rel="stylesheet" href="/static/settings.css?v=57">
+<link rel="stylesheet" href="/static/usage.css?v=56">
+<link rel="stylesheet" href="/static/report.css?v=57">
 <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
-<header class="hud-topbar">
-  <div class="brand-cluster">
-    <div class="brand-mark">
-      <img class="brand-logo" src="/static/favicon.svg?v=35" alt="QUANT·T0" width="24" height="24">
-      <span class="radar-dot" id="sse-dot" title="实时数据流状态"></span>
-      <span class="brand-title">QUANT·T0</span>
-    </div>
-    <span class="hud-pill phase-pill" id="sys-phase">连接中</span>
-    <span class="hud-pill calib-pill hidden" id="sys-calib">校准中</span>
+<a class="skip-workspace" href="#workspace">跳到工作区</a>
+<header class="work-mast">
+  <div class="work-brand">
+    <img class="brand-logo" src="/static/favicon.svg?v=35" alt="" width="32" height="32">
+    <div><strong>QUANT·T0</strong><span>实盘做 T 工作台</span></div>
   </div>
-
-  <nav class="stock-tabs" id="tabs" aria-label="自选底仓切换"></nav>
-
-  <div class="sys-controls">
-    <button type="button" class="hud-btn" id="btn-history" title="回看昨日与历史交易日 AI 分析">
-      <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></svg>
-      <span>AI 历史</span>
-    </button>
-    <button type="button" class="hud-btn" id="btn-report" title="查看每日信号对账报告">
-      <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13V8.5M8 13V4M13 13V6.5"/></svg>
-      <span>对账</span>
-    </button>
-    <button type="button" class="hud-btn hud-btn-accent" id="btn-push" title="配置与测试推送通道及 QQ 邮箱">
-      <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5a5 5 0 0 1 10 0v2.5l1.2 1.5H1.8L3 10V7.5Z"/><path d="M6.5 13a1.5 1.5 0 0 0 3 0"/></svg>
-      <span>推送</span>
-      <span class="btn-badge" id="push-count-badge">0</span>
-    </button>
-    <button type="button" class="hud-btn" id="btn-settings" title="AI 模型路由、自动切换、Token 看板与邮箱设置">
-      <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.5M8 12.7v1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M1.8 8h1.5M12.7 8h1.5M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/></svg>
-      <span>设置</span>
-      <span class="btn-warn-dot hidden" id="settings-warn-dot" aria-hidden="true"></span>
-    </button>
+  <div class="mast-bar">
+    <div class="mast-location"><span>工作台</span><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-right"></use></svg><b id="view-label">行情总览</b></div>
+    <div class="mast-tools">
+      <span class="mast-date"><svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="15" rx="2"/><path d="M7.5 3v5m9-5v5M4 10.5h16m-12 4h2m4 0h2"/></svg><time id="work-date" class="work-date"></time></span>
+      <button type="button" class="mast-action" id="btn-history" aria-haspopup="dialog" aria-controls="ai-history-modal" aria-label="历史回看" title="历史回看"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#history"></use></svg><span>历史<span class="mast-extra">回看</span></span></button>
+      <button type="button" class="mast-action" id="btn-report" aria-haspopup="dialog" aria-controls="report-modal" aria-label="对账报告" title="对账报告"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#sheet-check"></use></svg><span>对账<span class="mast-extra">报告</span></span></button>
+      <details class="notice-center" id="notice-center">
+        <summary class="mast-action" aria-label="运行提醒" aria-describedby="notice-count" title="运行提醒"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#bell"></use></svg><span class="notice-long">运行提醒</span><span class="notice-short">提醒</span><small id="notice-count" class="hidden"></small></summary>
+        <section class="notice-popover" aria-label="运行提醒详情"><h2>运行提醒</h2><div id="alert-banner" class="alert-banner">正在读取…</div></section>
+      </details>
+      <button type="button" class="mast-action" id="btn-push" aria-haspopup="dialog" aria-controls="push-modal" aria-label="推送设置与记录" title="推送设置与记录"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#mail"></use></svg><span>推送</span><small id="push-count-badge">0</small></button>
+      <button type="button" class="mast-action" id="btn-settings" aria-haspopup="dialog" aria-controls="settings-modal" aria-label="系统设置" title="系统设置"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#settings"></use></svg><span><span class="mast-extra">系统</span>设置</span><i id="settings-warn-dot" class="btn-warn-dot hidden"></i></button>
+    </div>
   </div>
 </header>
-
-<main class="hud-workspace">
-  <div id="alert-banner" class="alert-banner hidden"></div>
-
-  <!-- 八维实时 KPI 遥测矩阵 -->
-  <section class="kpi-ribbon" id="kpi-ribbon" aria-label="实时核心指标"></section>
-
-  <!-- 核心主屏：左侧交互式多维分时图 + 右侧五档盘口与四维锚定矩阵 -->
-  <section class="primary-deck">
-    <section class="hud-card chart-card">
-      <div class="card-head chart-head">
-        <div class="chart-title-group">
-          <div class="title-row">
-            <h2 class="hud-title" id="chart-title">分时协同态势图</h2>
-            <span class="band-tags" id="band-tags"></span>
-          </div>
-          <div class="chart-layers" id="chart-layers"></div>
-        </div>
-        <div class="chart-actions">
-          <div class="segmented" id="chart-mode-switch" role="group" aria-label="图表视图模式">
-            <button type="button" class="seg-btn active" data-mode="price">价格 ¥</button>
-            <button type="button" class="seg-btn" data-mode="pct">涨跌幅 %</button>
-          </div>
-          <button type="button" class="hud-btn-mini" id="btn-fit" title="重置视角适配全部时段">重置视角</button>
-        </div>
-      </div>
-
-      <div class="chart-dock" id="chart-dock">
-        <span class="dock-hint">移动鼠标到分时线上方查看各曲线精确价位、涨幅%及龙头同步状态</span>
-      </div>
-
-      <div class="chart-wrap" id="chart-wrap">
-        <div id="chart" class="chart-canvas-host"></div>
-        <div id="chart-zones" class="chart-zones" aria-hidden="true"></div>
-        <div id="chart-tooltip" class="chart-tooltip hidden"></div>
-        <div id="chart-empty" class="chart-empty hidden">等待分时序列载入…</div>
-      </div>
+<div class="work-shell">
+  <aside class="work-rail" aria-label="导航与自选标的">
+    <nav class="view-nav" aria-label="工作区导航">
+      <button type="button" data-view-link="market" aria-controls="view-market" aria-current="page"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chart-no-axes-combined"></use></svg><span>行情总览</span></button>
+      <button type="button" data-view-link="execution" aria-controls="view-execution"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#list-checks"></use></svg><span>信号与持仓</span><i id="execution-indicator" class="hidden" aria-label="有待处理事项"></i></button>
+      <button type="button" data-view-link="research" aria-controls="view-research"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#scan-line"></use></svg><span>策略观察</span></button>
+    </nav>
+    <section class="watchlist">
+      <div class="rail-section-heading"><h2>自选标的</h2><span id="watch-count"></span></div>
+      <nav id="tabs" class="stock-tabs" aria-label="自选底仓切换"></nav>
     </section>
-
-    <aside class="side-deck">
-      <section class="hud-card orderbook-card">
-        <div class="card-head">
-          <h3 class="hud-title"><span class="sec-idx">01</span> 盘口五档微结构</h3>
-          <span class="hud-tag" id="book-support-tag">--</span>
-        </div>
-        <div id="orderbook-body" class="orderbook-body"></div>
-      </section>
-
-      <section class="hud-card anchors-card">
-        <div class="card-head">
-          <h3 class="hud-title"><span class="sec-idx">02</span> 四维锚定矩阵</h3>
-          <span class="hud-tag">底仓 · 龙头 · ETF · 大盘</span>
-        </div>
-        <div id="anchors-body" class="anchors-body"></div>
-      </section>
-    </aside>
-  </section>
-
-  <!-- 下层工作区：三算子雷达 | 实时影子AI | 正式规则AI -->
-  <section class="intel-deck">
-    <section class="hud-card ops-card">
-      <div class="card-head">
-        <h3 class="hud-title"><span class="sec-idx">03</span> 三算子条件雷达</h3>
-        <div class="op-tabs" id="op-tabs"></div>
-      </div>
-      <div id="ops-body" class="ops-body"></div>
-    </section>
-
-    <section class="hud-card shadow-card">
-      <div class="card-head shadow-head">
-        <div class="title-stack">
-          <h3 class="hud-title"><span class="sec-idx">04</span> 影子 AI 连续主判 <span class="shadow-chip">SHADOW</span></h3>
-          <span class="hud-sub" id="shadow-meta">等待队列遥测…</span>
-        </div>
-        <div class="head-tools">
-          <button type="button" class="hud-btn-mini" id="btn-shadow-hist" title="查看昨日及历史日期的 AI 分析">历史回看</button>
-          <span class="hud-tag" id="shadow-status-tag">--</span>
-        </div>
-      </div>
-      <div id="shadow-body" class="shadow-body"></div>
-    </section>
-
-    <section class="hud-card exec-card">
-      <div class="card-head">
-        <h3 class="hud-title"><span class="sec-idx">05</span> 正式规则 AI & 执行</h3>
-        <button type="button" class="hud-btn-mini hud-btn-cyan" id="btn-ask">即时分析</button>
-      </div>
-      <div id="exec-body" class="exec-body"></div>
-    </section>
-  </section>
-
-  <!-- 今日信号审核台账 -->
-  <section class="hud-card signals-card">
-    <div class="card-head">
-      <h3 class="hud-title"><span class="sec-idx">06</span> 今日信号审核与执行台账</h3>
-      <div class="head-tools">
-        <button type="button" class="hud-btn-mini" data-open-history="formal">查看历史台账</button>
-        <span class="hud-tag" id="signals-summary">0 条记录</span>
-      </div>
+    <div class="rail-foot">
+      <div class="rail-section-heading"><h2><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#clock-3"></use></svg>信号监测时段</h2></div>
+      <div id="trade-windows" class="trade-windows">等待读取时段</div>
+      <div class="stream-status"><i class="radar-dot offline" id="sse-dot" title="实时数据流状态"></i><span class="stream-on">数据流已连接</span><span class="stream-off">数据流连接中</span></div>
     </div>
-    <div id="signals-body" class="signals-body"></div>
-  </section>
+  </aside>
+  <main class="hud-workspace" id="workspace" tabindex="-1">
+    <header class="instrument">
+      <div id="quote-heading"><h1>载入行情…</h1></div>
+      <div class="market-phase"><span id="sys-phase">连接中</span><span id="quote-context"></span><span id="sys-calib" class="calib-pill hidden">校准中</span></div>
+    </header>
+    <div id="position-shortcut" class="position-shortcut" hidden><span id="position-status"></span><button type="button" data-view-link="execution">查看待办</button></div>
+    <section class="view-panel market-view" id="view-market" aria-label="行情总览">
+      <div class="market-deck">
+        <section class="hud-card chart-card">
+          <div class="card-head chart-head">
+            <h2 class="hud-title" id="chart-title"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#activity"></use></svg>分时走势</h2>
+            <div class="chart-actions">
+              <div class="segmented" id="chart-mode-switch" role="group" aria-label="图表视图模式">
+                <button type="button" class="seg-btn active" data-mode="price">价格</button>
+                <button type="button" class="seg-btn" data-mode="pct">涨跌幅</button>
+              </div>
+              <button type="button" class="hud-btn-mini fit-button" id="btn-fit" aria-label="重置视角" title="重置视角"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#crosshair"></use></svg></button>
+            </div>
+          </div>
+          <div class="band-tags" id="band-tags"></div>
+          <div class="chart-wrap" id="chart-wrap">
+            <div id="chart" class="chart-canvas-host"></div>
+            <div id="chart-zones" class="chart-zones" aria-hidden="true"></div>
+            <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+            <div id="chart-empty" class="chart-empty hidden">等待分时数据…</div>
+          </div>
+          <div class="chart-dock" id="chart-dock"><span class="dock-hint">移动到分时线上查看行情</span></div>
+          <section class="touch-detail" id="chart-touch-detail" aria-label="所选分钟明细" hidden>
+            <div class="touch-detail-head"><strong>分钟明细</strong><button type="button" id="chart-touch-close" aria-controls="chart-touch-detail">收起</button></div>
+            <div id="chart-touch-values"></div>
+          </section>
+          <div class="chart-layers" id="chart-layers" role="group" aria-label="图层与行情"></div>
+          <details class="quote-details"><summary><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#sliders-horizontal"></use></svg><span>行情指标</span><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-down"></use></svg></summary>
+            <section class="kpi-ribbon" id="kpi-ribbon" aria-label="行情指标"></section>
+          </details>
+        </section>
 
-  <footer class="hud-statusbar">
-    <div class="sys-meta" id="sys-meta"></div>
-  </footer>
-</main>
+        <section class="hud-card anchors-card">
+          <div class="card-head"><h2 class="hud-title"><svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-4.5L21 7l-9 4.5L3 7Zm0 5 9 4.5 9-4.5M3 17l9 4.5 9-4.5"/></svg>关联行情</h2><span class="panel-caption">底仓 / 龙头 / 行业 / 指数</span></div>
+          <div id="anchors-body" class="anchors-body"></div>
+        </section>
+      </div>
+      <div class="market-lower">
+        <section class="hud-card orderbook-card">
+          <div class="card-head"><h2 class="hud-title"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chart-column"></use></svg>五档盘口</h2><span class="hud-tag" id="book-support-tag">--</span></div>
+          <div id="orderbook-body" class="orderbook-body"></div>
+        </section>
+        <section class="hud-card quick-card">
+          <div class="card-head"><h2 class="hud-title"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#crosshair"></use></svg>今日执行</h2></div>
+          <div id="execution-overview"></div>
+          <button type="button" class="section-link" data-view-link="execution">查看信号与持仓<svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-right"></use></svg></button>
+        </section>
+      </div>
+    </section>
+    <section class="view-panel execution-view" id="view-execution" aria-label="信号与持仓" hidden>
+      <section class="hud-card exec-card">
+        <div class="card-head"><h2 class="hud-title">信号执行与持仓</h2><button type="button" class="hud-btn-mini exec-analyze" id="btn-ask">即时分析</button></div>
+        <div id="exec-body" class="exec-body"></div>
+      </section>
+      <section class="hud-card signals-card">
+        <div class="card-head"><h2 class="hud-title">今日信号台账</h2><div class="head-tools"><span class="panel-caption" id="signals-summary">0 条记录</span><button type="button" class="exec-text-action exec-ledger-history" data-open-history="formal"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#history"></use></svg>历史台账</button></div></div>
+        <div id="signals-body" class="signals-body"></div>
+      </section>
+    </section>
+    <section class="view-panel research-view" id="view-research" aria-label="策略观察" hidden>
+      <section class="hud-card ops-card">
+        <div class="card-head"><h2 class="hud-title">策略触发条件</h2><div class="op-tabs" id="op-tabs"></div></div>
+        <div id="ops-body" class="ops-body"></div>
+      </section>
+      <section class="hud-card shadow-card">
+        <div class="card-head shadow-head">
+          <div class="title-stack"><h2 class="hud-title">影子 AI 观察</h2><span class="hud-sub" id="shadow-meta">等待读取队列</span></div>
+          <div class="head-tools"><span class="hud-tag" id="shadow-status-tag">--</span><button type="button" class="hud-btn-mini" id="btn-shadow-hist">历史回看</button></div>
+        </div>
+        <div id="shadow-body" class="shadow-body"></div>
+      </section>
+    </section>
+    <footer class="workspace-foot"><details><summary>运行信息 <svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-down"></use></svg></summary><div class="sys-meta" id="sys-meta"></div></details></footer>
+  </main>
+</div>
+<div id="action-feedback" class="action-feedback" role="status" hidden></div>
 
 <!-- 推送配置模态窗 -->
 <div class="hud-modal hidden" id="push-modal" role="dialog" aria-modal="true" aria-labelledby="push-modal-title">
@@ -159,8 +145,8 @@
   <div class="modal-panel push-modal-panel">
     <div class="modal-head">
       <div>
-        <h3 class="hud-title" id="push-modal-title">多通道告警推送配置</h3>
-        <p class="modal-sub">配置保存在 <code>data/ai_watch.json</code>；已配置的密钥留空即保持不变。</p>
+        <h3 class="hud-title" id="push-modal-title">推送设置与记录</h3>
+        <p class="modal-sub">已配置的邮箱和密钥，留空即可保留。</p>
       </div>
       <button type="button" class="hud-btn-mini" data-close="push-modal">关闭</button>
     </div>
@@ -174,11 +160,10 @@
   <div class="modal-panel report-modal-panel">
     <div class="modal-head">
       <div>
-        <h3 class="hud-title" id="report-modal-title">策略表现与历史对账</h3>
-        <p class="modal-sub">本地真实触发台账 · 触发价虚拟成交 · 已扣除往返交易成本</p>
+        <h3 class="hud-title" id="report-modal-title">成交与策略对账</h3>
+        <p class="modal-sub">核对已登记的实际成交，查看系统信号的虚拟结算。</p>
       </div>
       <div class="modal-head-actions">
-        <button type="button" class="hud-btn-mini" id="btn-report-digest" title="手动重发今天的日小结（可能重复）">重发日小结</button>
         <button type="button" class="hud-btn-mini" id="btn-report-copy" title="复制文字版对账报告">复制报告</button>
         <button type="button" class="hud-btn-mini" id="btn-report-refresh">刷新</button>
         <button type="button" class="hud-btn-mini" data-close="report-modal">关闭</button>
@@ -193,24 +178,27 @@
           <button type="button" class="seg-btn active" data-report-range="all">全部</button>
         </div>
         <span class="report-stamp" id="report-updated">等待载入</span>
-        <span class="report-digest-state" id="report-digest-state">日小结状态待载入</span>
       </div>
       <div class="report-content" id="report-content">
         <div class="report-loading">正在读取对账报告…</div>
       </div>
       <pre class="report-pre hidden" id="report-text"></pre>
+      <div class="report-delivery">
+        <span class="report-digest-state" id="report-digest-state" role="status">日小结状态待载入</span>
+        <button type="button" class="hud-btn-mini" id="btn-report-digest" title="手动重发今天的日小结（可能重复）" disabled>重发日小结</button>
+      </div>
     </div>
   </div>
 </div>
 
-<!-- 历史 AI 分析回溯模态窗 -->
+<!-- 历史回看模态窗 -->
 <div class="hud-modal hidden" id="ai-history-modal" role="dialog" aria-modal="true" aria-labelledby="ai-history-title">
   <div class="modal-backdrop" data-close="ai-history-modal"></div>
   <div class="modal-panel hist-modal-panel">
     <div class="modal-head">
       <div>
-        <h3 class="hud-title" id="ai-history-title">历史 AI 分析回溯</h3>
-        <p class="modal-sub">按交易日期与标的回溯影子 AI 主判、正式规则审核理由与事后盈亏（仅 A 股开盘日 09:15-15:30 自动跑 AI）</p>
+        <h3 class="hud-title" id="ai-history-title">历史回看</h3>
+        <p class="modal-sub">按交易日和标的查看影子判断、正式审核及事后盈亏。</p>
       </div>
       <div class="modal-head-actions">
         <button type="button" class="hud-btn-mini" id="btn-hist-refresh">刷新</button>
@@ -224,21 +212,22 @@
             <span>交易日</span>
             <select class="hud-input hist-select" id="hist-date" aria-label="选择历史日期"></select>
           </label>
-          <div class="hist-stock-pills" id="hist-stock-pills" role="group" aria-label="按标的切换回溯"></div>
+          <div class="hist-meta" id="hist-meta">载入中…</div>
         </div>
-        <div class="hist-meta" id="hist-meta">载入中…</div>
+        <div class="hist-stock-row"><span class="hist-filter-label">标的</span><div class="hist-stock-pills" id="hist-stock-pills" role="group" aria-label="按标的切换回溯"></div></div>
       </div>
 
       <div class="hist-subbar">
-        <div class="segmented" id="hist-tabs" role="tablist">
-          <button type="button" class="seg-btn active" data-hist-tab="shadow">影子 AI 主判 <span id="hist-cnt-shadow">0</span></button>
-          <button type="button" class="seg-btn" data-hist-tab="formal">正式规则审核 <span id="hist-cnt-formal">0</span></button>
-          <button type="button" class="seg-btn" data-hist-tab="report">当日影子日报</button>
+        <div class="segmented" id="hist-tabs" role="group" aria-label="回看内容">
+          <button type="button" class="seg-btn active" data-hist-tab="shadow" aria-pressed="true">影子判断 <span id="hist-cnt-shadow">0</span></button>
+          <button type="button" class="seg-btn" data-hist-tab="formal" aria-pressed="false">正式审核 <span id="hist-cnt-formal">0</span></button>
+          <button type="button" class="seg-btn" data-hist-tab="report" aria-pressed="false">影子日报</button>
         </div>
         <div class="segmented" id="hist-mode-bar" role="group" aria-label="影子动作筛选">
+          <span class="hist-filter-label">研判筛选</span>
           <button type="button" class="seg-btn active" data-hist-mode="auto">重点优先</button>
-          <button type="button" class="seg-btn" data-hist-mode="key">CANDIDATE + WATCH</button>
-          <button type="button" class="seg-btn" data-hist-mode="candidate">仅 CANDIDATE</button>
+          <button type="button" class="seg-btn" data-hist-mode="key" title="CANDIDATE + WATCH">候选与观察</button>
+          <button type="button" class="seg-btn" data-hist-mode="candidate" title="CANDIDATE">仅候选</button>
           <button type="button" class="seg-btn" data-hist-mode="all">全部 (含 PASS)</button>
         </div>
       </div>
@@ -253,29 +242,35 @@
   <div class="modal-backdrop" data-close="settings-modal"></div>
   <div class="modal-panel settings-modal-panel">
     <div class="modal-head">
-      <div>
-        <h3 class="hud-title" id="settings-modal-title">系统设置 · AI 模型切换与 Token 看板</h3>
-        <p class="modal-sub">直连读取本机 Magpie 厂商与模型下拉选择，支持熔断自动切备；保存后立即热生效，密钥仅存本地绝不明文下发。</p>
+      <div class="settings-heading">
+        <svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#settings"></use></svg>
+        <div>
+        <h3 class="hud-title" id="settings-modal-title">系统设置</h3>
+        <p class="modal-sub" id="settings-probe-badge"></p>
+        </div>
       </div>
       <div class="modal-head-actions">
-        <button type="button" class="hud-btn-mini" id="btn-settings-refresh">刷新探测</button>
-        <button type="button" class="hud-btn-mini" data-close="settings-modal">关闭</button>
+        <button type="button" class="hud-btn-mini" id="btn-settings-refresh"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/settings-icons.svg?v=54.1#repeat"></use></svg>刷新探测</button>
+        <button type="button" class="hud-btn-mini" data-close="settings-modal"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/settings-icons.svg?v=54.1#close"></use></svg>关闭</button>
       </div>
     </div>
-    <div class="modal-body settings-modal-body">
+    <p id="settings-probe-error" class="settings-probe-error" role="status" hidden></p>
+    <div class="settings-workspace">
       <div class="settings-tabs-bar">
-        <div class="segmented" id="settings-tabs" role="tablist">
-          <button type="button" class="seg-btn active" data-settings-tab="models">模型与故障切换</button>
-          <button type="button" class="seg-btn" data-settings-tab="tokens">Token 与额度看板</button>
-          <button type="button" class="seg-btn" data-settings-tab="push">通知与 QQ 邮箱</button>
-        </div>
-        <span class="hud-sub" id="settings-probe-badge"></span>
+        <nav id="settings-tabs" aria-label="设置导航">
+          <button type="button" class="seg-btn active" data-settings-tab="models" aria-current="page"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/settings-icons.svg?v=54.1#cube"></use></svg>模型路由</button>
+          <button type="button" class="seg-btn" data-settings-tab="tokens"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chart-column"></use></svg>用量与额度</button>
+          <button type="button" class="seg-btn" data-settings-tab="push"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#bell"></use></svg>通知渠道</button>
+        </nav>
       </div>
-      <div id="settings-body" class="settings-body"></div>
+      <div class="modal-body settings-modal-body">
+        <div id="settings-body" class="settings-body"></div>
+      </div>
     </div>
   </div>
 </div>
 
-<script src="/static/app.js?v=40"></script>
+<script src="/static/chart-motion.js?v=45"></script>
+<script src="/static/app.js?v=57"></script>
 </body>
 </html>

@@ -9,6 +9,7 @@ import asyncio
 import hmac
 import json
 import math
+import mimetypes
 import os
 import threading
 import time
@@ -31,6 +32,10 @@ from ..log import get_logger
 logger = get_logger(__name__)
 
 STATIC = Path(__file__).parent / "static"
+
+# Windows 注册表可能把 .js 识别成 text/plain，显式固定为脚本 MIME，
+# 避免 StaticFiles 在部分机器上返回错误 Content-Type。
+mimetypes.add_type("text/javascript", ".js")
 
 
 def clean(x):
