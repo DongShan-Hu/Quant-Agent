@@ -526,14 +526,20 @@ def _email_attempts(port: int, preferred: tuple[int, bool] | None = None) -> lis
 
 
 def _send_email_once(host: str, port: int, use_ssl: bool, user: str, code: str, m: EmailMessage) -> None:
+    # QQ accepts this EHLO identity, which skips the local hostname lookup outside
+    # the socket timeout. TLS still verifies the configured server hostname.
+    local_hostname = "[127.0.0.1]" if host.rstrip(".").lower() == "smtp.qq.com" else None
+    context = ssl.create_default_context()
     if use_ssl:
-        server = smtplib.SMTP_SSL(host, port, timeout=_SMTP_TIMEOUT_SEC, context=ssl.create_default_context())
+        server = smtplib.SMTP_SSL(host, port, local_hostname=local_hostname,
+                                  timeout=_SMTP_TIMEOUT_SEC, context=context)
     else:
-        server = smtplib.SMTP(host, port, timeout=_SMTP_TIMEOUT_SEC)
-        server.ehlo()
-        server.starttls(context=ssl.create_default_context())
-        server.ehlo()
+        server = smtplib.SMTP(host, port, local_hostname=local_hostname, timeout=_SMTP_TIMEOUT_SEC)
     try:
+        if not use_ssl:
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
         server.login(user, code)
         server.send_message(m)
     finally:
