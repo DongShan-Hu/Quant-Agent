@@ -18,6 +18,9 @@ Field map of qt.gtimg.cn (gbk, '~'-separated), verified 2026-08-07:
 
 from __future__ import annotations
 
+import threading
+import time
+import urllib.parse
 import urllib.request
 
 import pandas as pd
@@ -25,6 +28,12 @@ import pandas as pd
 _UA = {"User-Agent": "Mozilla/5.0"}
 # D-038：国内行情接口强制直连，绕过 urllib 全局 _opener 首次缓存系统代理导致切网/关代理后永久 URLError 的隐患。
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# D-039：公开行情遇到 TLS 握手超时/重置时自动降级 http:// 直连并按域名缓存 30 分钟，消除反复 5s 握手卡顿。
+# 仅对原生支持明文 HTTP 且不 302 跳回 HTTPS 的端点（qt.gtimg.cn）启用，避免 ifzq.gtimg.cn 302 循环耗时。
+_HTTP_FALLBACK_HOSTS = frozenset({"qt.gtimg.cn"})
+_HTTP_FALLBACK_TTL_SEC = 1800.0
+_http_fallback_lock = threading.Lock()
+_http_fallback_until: dict[str, float] = {}
 
 
 def _tencent_symbol(symbol: str) -> str:
@@ -35,10 +44,35 @@ def _tencent_symbol(symbol: str) -> str:
     return f"{market}{code}"
 
 
-def _http_get(url: str, encoding: str = "gbk", timeout: float = 5) -> str:
+def _open_direct(url: str, encoding: str, timeout: float) -> str:
     req = urllib.request.Request(url, headers=_UA)
     with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
         return resp.read().decode(encoding, errors="ignore")
+
+
+def _http_get(url: str, encoding: str = "gbk", timeout: float = 5) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.netloc
+    if parsed.scheme == "https" and host in _HTTP_FALLBACK_HOSTS:
+        http_url = "http://" + url[len("https://"):]
+        now = time.monotonic()
+        with _http_fallback_lock:
+            prefer_http = _http_fallback_until.get(host, 0.0) > now
+        if prefer_http:
+            try:
+                return _open_direct(http_url, encoding, timeout)
+            except Exception:
+                with _http_fallback_lock:
+                    _http_fallback_until.pop(host, None)
+                return _open_direct(url, encoding, timeout)
+        try:
+            return _open_direct(url, encoding, timeout)
+        except Exception:
+            out = _open_direct(http_url, encoding, timeout)
+            with _http_fallback_lock:
+                _http_fallback_until[host] = time.monotonic() + _HTTP_FALLBACK_TTL_SEC
+            return out
+    return _open_direct(url, encoding, timeout)
 
 
 def _f(fields: list[str], i: int, default: float = 0.0) -> float:

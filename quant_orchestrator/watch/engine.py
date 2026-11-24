@@ -1406,6 +1406,12 @@ class Engine:
         cal_sl = float(th_cfg.get("hard_stop_loss") or 0.015)
         raw_tp = v.target_pct if (v.target_pct is not None and 0.003 <= v.target_pct <= 0.05) else None
         raw_sl = v.stop_pct if (v.stop_pct is not None and 0.003 <= v.stop_pct <= 0.05) else None
+        # D-039：止损下限保护 —— 禁止 AI 把止损缩成 0.6%~0.9% 噪音线（low_amp >= 1.0%、standard >= 1.2%）
+        sl_floor = min(cal_sl, 0.010 if tier == "low_amp" else 0.012)
+        if raw_sl is not None and raw_sl < sl_floor:
+            raw_sl = round(sl_floor, 4)
+        if v.approved and v.stop_pct is not None and v.stop_pct < sl_floor:
+            v.stop_pct = round(sl_floor, 4)
         # 低波分档保护（D-030）：防止 AI 在 low_amp 标的上擅自把 +0.7%/-1.0% 放大到 +1.1%/-1.2%
         if tier == "low_amp":
             tp_cap = max(cal_tp * 1.25, 0.009)

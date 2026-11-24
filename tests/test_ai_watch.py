@@ -933,10 +933,11 @@ def test_load_merges_new_push_defaults_into_old_config(tmp_path):
 
 
 def test_reconstructed_operators_and_split_checks():
-    # op1：ETF在均线下时，若3分钟ETF与龙头已止跌则允许，仍下跌则拒绝
-    op1_base = dict(dev=-0.016, rsi=20, e_close=0.99, e_vwap=1.0, e_speed3=0.0006,
+    # op1：ETF在均线下浅破（>= -0.40%，D-039）时若3分钟ETF与龙头已止跌则允许，深破或仍下跌则拒绝
+    op1_base = dict(dev=-0.016, rsi=20, e_close=0.997, e_vwap=1.0, e_speed3=0.0006,
                     l_speed3=0.0005, l_speed5=-0.001, stabilized=True)
     assert _fire(**op1_base) == ["急跌错杀"]
+    assert _fire(**{**op1_base, "e_close": 0.99}) == []
     assert _fire(**{**op1_base, "e_speed3": -0.001}) == []
     # op2：温和启动确认放宽但不能偏离均线过高追涨
     op2_base = dict(l_vol_ratio3=1.8, l_speed3=0.009, l_chg=0.02, chg=0.005,
@@ -3914,10 +3915,10 @@ def test_d036_directional_drift_op_guards_dedup_and_asym_exit(tmp_path, monkeypa
     assert bool(ev_ok.iloc[0]["op_脉冲衰竭"]) is True
     assert all(c["ok"] for c in chk_ok) is True
 
-    # 4. OP1 单边主跌保护（大盘 <= -2.0% 禁接飞刀；午盘非脱钩 ETF <= -2.5% 且均线下禁接飞刀；早盘正常放行）
+    # 4. OP1 单边主跌保护（大盘 <= -2.0% 禁接飞刀；午盘非脱钩 ETF <= -2.5% 且均线下禁接飞刀；早盘浅破均线正常放行）
     row_op1 = dict(
         row_base, hm=1325, dev=-0.009, chg=-0.035, rsi=22.0, stabilized=True,
-        l_speed3=0.001, l_speed5=0.001, e_close=9.88, e_vwap=10.0, e_chg=-0.030, e_speed3=0.001,
+        l_speed3=0.001, l_speed5=0.001, e_close=9.97, e_vwap=10.0, e_dev=-0.003, e_chg=-0.030, e_speed3=0.001,
         i_chg=-0.031, i_speed5=0.001, l_corr=0.65, e_corr=0.75,
     )
     df_idx_bad = pd.DataFrame([row_op1])
@@ -4081,6 +4082,125 @@ def test_d038_direct_http_minute_guards_op3_reentry_and_judge_prompt(tmp_path, m
     assert "主升浪/深V加速逼空" in brain.SYSTEM_PROMPT
     assert "严禁机械把“高偏离+高RSI”等同于 80+ 高分" in brain.SYSTEM_PROMPT
     assert ">90%" not in brain.SYSTEM_PROMPT
+
+
+def test_d039_op1_etf_floor_red_block_sl_floor_and_http_fallback(tmp_path, monkeypatch):
+    """D-039：OP1 档位 A（禁红盘 + 联动 ETF 深破均线 <-0.40% 禁旁路）、on_verdict 止损下限夹紧、国内行情 TLS 超时自动降级 http。"""
+    import urllib.error
+    from quant_orchestrator.adapters import tencent_spot as tspot
+
+    cfg = _cfg()
+    th_d = dict(TH, vwap_bias_buy=-0.006, rsi_oversold=30)
+
+    # 1. OP1 档位 A：联动 ETF 浅破 (-0.30%) + e_speed3>=+0.05% 放行；深破 (-0.60%) 拦截；脱钩仍豁免；红盘 (+0.5%) 拦截
+    base_op1 = dict(
+        BASE_ROW, hm=1009, dev=-0.009, chg=-0.012, rsi=22.0, stabilized=True,
+        e_close=9.97, e_vwap=10.0, e_dev=-0.003, e_chg=-0.005, e_speed3=0.001, e_speed5=-0.001,
+        l_speed3=0.001, l_speed5=0.0, i_chg=-0.003, i_speed5=0.0, e_corr=0.70, l_corr=0.70,
+    )
+    df_mild = pd.DataFrame([base_op1])
+    assert bool(rules.evaluate(df_mild, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is True
+    assert all(c["ok"] for c in rules.checks(df_mild.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]) is True
+
+    # 深破均线 -0.60%（模拟 2026-11-24 #44/#46/#47/#50 板块共振砸盘）：即使 e_speed3=+0.10% 也必须拦截
+    df_deep = pd.DataFrame([dict(base_op1, e_close=9.94, e_dev=-0.006)])
+    assert bool(rules.evaluate(df_deep, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is False
+    deep_chks = rules.checks(df_deep.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]
+    assert all(c["ok"] for c in deep_chks) is False
+    etf_chk = next(c for c in deep_chks if "ETF" in c["label"])
+    assert etf_chk["ok"] is False and "ETF深破均线" in etf_chk["shown"]
+
+    # 低相关脱钩标的（e_corr < 0.20）不受联动 ETF 深破拦截
+    df_decoupled = pd.DataFrame([dict(base_op1, e_close=9.90, e_dev=-0.010, e_corr=0.10)])
+    assert bool(rules.evaluate(df_decoupled, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is True
+    assert all(c["ok"] for c in rules.checks(df_decoupled.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]) is True
+
+    # 红盘高台跳水（chg=+0.0399，模拟 513310 #50 / 三七 #44）：一律拦截
+    df_red = pd.DataFrame([dict(base_op1, chg=0.0399)])
+    assert bool(rules.evaluate(df_red, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is False
+    red_chks = rules.checks(df_red.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]
+    assert all(c["ok"] for c in red_chks) is False
+    chg_chk = next(c for c in red_chks if c["label"] == "当日涨幅")
+    assert chg_chk["ok"] is False
+
+    # 2. Engine.on_verdict() 止损下限保护：standard 档 0.6% -> 抬升至 1.2%；low_amp 档 0.6% -> 抬升至 1.0%
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "d039.db")
+    cfg_e = {**cfg, "trade_cal_path": None}
+    e = eng.Engine(cfg_e, db=db)
+    e.new_day("2026-11-24")
+    e.trading_day = True
+    r = e.rt["002555"]
+    now = datetime(2026, 11, 24, 10, 10, 0)
+    r.p["calib"] = {"tp_sl_tier": "standard"}
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.015
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.011
+    e.quotes["002555"] = {"最新价": 10.0, "时间": "20261124101000", "涨停价": 11.0, "跌停价": 9.0}
+    r.fired = ["急跌错杀"]
+    v_std = brain.Verdict(action="BUY_T", confidence=72, target_pct=0.011, stop_pct=0.006, reason="test")
+    sid_std = e.on_verdict(r, {
+        "op": "急跌错杀", "side": "BUY_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_std,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 10.0}), "asked_at": now - timedelta(seconds=5),
+        "trigger_price": 10.0, "day": "2026-11-24",
+    }, now)
+    assert sid_std > 0
+    row_std = dict(db.execute("SELECT stop FROM signals WHERE id=?", (sid_std,)).fetchone())
+    assert v_std.stop_pct == pytest.approx(0.012, abs=1e-4)
+    assert row_std["stop"] == pytest.approx(9.88, abs=1e-2)  # 10.0 * (1 - 0.012)
+
+    # low_amp 档：AI 返回 0.6% -> 抬升至 1.0%（同时 1.5% 仍被上限封顶至 1.15%）
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    r.p["calib"] = {"tp_sl_tier": "low_amp"}
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.010
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.007
+    v_low = brain.Verdict(action="BUY_T", confidence=72, target_pct=0.007, stop_pct=0.006, reason="test")
+    sid_low = e.on_verdict(r, {
+        "op": "急跌错杀", "side": "BUY_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_low,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 10.0}), "asked_at": now - timedelta(seconds=4),
+        "trigger_price": 10.0, "day": "2026-11-24",
+    }, now)
+    assert sid_low > 0
+    row_low = dict(db.execute("SELECT stop FROM signals WHERE id=?", (sid_low,)).fetchone())
+    assert v_low.stop_pct == pytest.approx(0.010, abs=1e-4)
+    assert row_low["stop"] == pytest.approx(9.90, abs=1e-2)  # 10.0 * (1 - 0.010)
+    e.close()
+
+    # 3. tencent_spot._http_get：https TLS 握手超时自动切 http:// 并缓存域名 30m；http 异常时回退 https
+    with tspot._http_fallback_lock:
+        tspot._http_fallback_until.clear()
+    seen_urls = []
+    fail_http_once = {"flag": False}
+
+    def _fake_open_direct(url: str, encoding: str, timeout: float) -> str:
+        seen_urls.append(url)
+        if url.startswith("https://") and not fail_http_once["flag"]:
+            raise urllib.error.URLError(TimeoutError("The handshake operation timed out"))
+        if url.startswith("http://") and fail_http_once["flag"]:
+            raise urllib.error.URLError("http transient")
+        return f"OK:{url}"
+
+    monkeypatch.setattr(tspot, "_open_direct", _fake_open_direct)
+    assert tspot._http_get("https://qt.gtimg.cn/q=sz002555") == "OK:http://qt.gtimg.cn/q=sz002555"
+    # 第二次直接命中域名缓存，不再撞 https
+    assert tspot._http_get("https://qt.gtimg.cn/q=sh600111") == "OK:http://qt.gtimg.cn/q=sh600111"
+    assert seen_urls == [
+        "https://qt.gtimg.cn/q=sz002555",
+        "http://qt.gtimg.cn/q=sz002555",
+        "http://qt.gtimg.cn/q=sh600111",
+    ]
+    # 若 http 后续偶发失败，应清缓存并切回 https 恢复
+    fail_http_once["flag"] = True
+    assert tspot._http_get("https://qt.gtimg.cn/q=sz002555") == "OK:https://qt.gtimg.cn/q=sz002555"
+    assert "qt.gtimg.cn" not in tspot._http_fallback_until
+    # 会 302 跳回 https 的 ifzq.gtimg.cn 不走 http 降级，直接上抛供上层切换 web.ifzq.gtimg.cn
+    fail_http_once["flag"] = False
+    with pytest.raises(urllib.error.URLError):
+        tspot._http_get("https://ifzq.gtimg.cn/appstock/app/minute/query?code=sz002555")
+    with tspot._http_fallback_lock:
+        tspot._http_fallback_until.clear()
+
 
 
 
