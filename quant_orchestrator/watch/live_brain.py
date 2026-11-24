@@ -395,6 +395,7 @@ class LiveShadow:
     并用最新记忆无缝发起 waiting 快照，保证记忆因果连续且每条真实变化都能接力评估。
     """
     _BACKOFF_STEPS = (30, 60, 300)
+    _TIMEOUT_BACKOFF_STEPS = (15, 30, 60)
 
     def __init__(self, cfg: dict, db, clock: Callable[[], datetime] = datetime.now,
                  client_factory: Callable | None = None, news_provider: Callable | None = None,
@@ -406,7 +407,7 @@ class LiveShadow:
         self.news_provider = news_provider
         self.on_failover = on_failover
         self.enabled = bool(cfg.get("live_shadow_enabled", True))
-        self.workers = max(4, int(cfg.get("live_ai_workers") or max(4, len(cfg["profiles"]) * 2)))
+        self.workers = max(1, int(cfg.get("live_ai_workers") or max(2, len(cfg["profiles"]))))
         self.pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="live-ai")
         self._lock = threading.RLock()
         self.pending: list[tuple[str, str, Future]] = []
@@ -420,11 +421,16 @@ class LiveShadow:
         self.counts: dict[str, dict] = {}
         self.news: dict[str, list] = {}
         self.last_news: dict[str, datetime] = {}
+        self.last_dispatch_at: dict[str, datetime] = {}
+        self.last_dispatch_price: dict[str, float] = {}
+        self.last_urgent_dispatch_at: dict[str, datetime] = {}
         self._news_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-news")
         self._news_future: Future | None = None
         self.last_error = ""
         self.last_ms: int | None = None
         self._consecutive_failures = 0
+        self._timeout_waves = 0
+        self._last_timeout_wave_at: datetime | None = None
         self._cooldown_level = 0
         self._cooldown_until: datetime | None = None
         self._cooldown_reason = ""
@@ -439,6 +445,7 @@ class LiveShadow:
         with self._lock:
             self.memories = {p["stock_code"]: self._empty_memory(date) for p in self.cfg["profiles"]}
             self.seen, self.latest, self.news, self.last_news = {}, {}, {}, {}
+            self.last_dispatch_at, self.last_dispatch_price, self.last_urgent_dispatch_at = {}, {}, {}
             self.waiting.clear()
             self.sequence = {}
             self.max_sequence_collected = {}
@@ -467,6 +474,8 @@ class LiveShadow:
                 self.counts[code]["restored"] = len(rows)
             self.last_error, self.last_ms = "", None
             self._consecutive_failures = 0
+            self._timeout_waves = 0
+            self._last_timeout_wave_at = None
             self._cooldown_level = 0
             self._cooldown_until = None
             self._cooldown_reason = ""
@@ -475,11 +484,14 @@ class LiveShadow:
         """手动解除异常退避熔断，立即恢复后续实时评估。"""
         with self._lock:
             self._consecutive_failures = 0
+            self._timeout_waves = 0
+            self._last_timeout_wave_at = None
             self._cooldown_level = 0
             self._cooldown_until = None
             self._cooldown_reason = ""
             self.last_error = ""
             self.seen.clear()
+            self.last_dispatch_at.clear()
 
     def _is_tripped_locked(self, now: datetime) -> bool:
         if self._cooldown_until is None:
@@ -519,10 +531,38 @@ class LiveShadow:
         self._news_future = self._news_pool.submit(provider)
 
     def _has_inflight_locked(self, code: str) -> bool:
-        return any(c == code and not f.done() for c, _, f in self.pending)
+        return any(c == code for c, _, _ in self.pending)
 
-    def _dispatch_locked(self, code: str, version: str, event: dict) -> None:
+    def _allow_by_throttle_locked(self, code: str, event: dict, now: datetime) -> bool:
+        """D-037 显式可配智能节流 + 异动直通车：平时按 min_interval_sec 错峰省额度，关键异动秒发。"""
+        min_interval = float(self.cfg.get("live_ai_min_interval_sec") or 0.0)
+        if min_interval <= 0:
+            return True
+        last_at = self.last_dispatch_at.get(code)
+        if last_at is None or (now - last_at).total_seconds() >= min_interval:
+            return True
+        if bool(event.get("_urgent")):
+            urgent_cd = float(self.cfg.get("live_ai_urgent_cooldown_sec", 30.0) or 0.0)
+            last_u = self.last_urgent_dispatch_at.get(code)
+            if urgent_cd <= 0 or last_u is None or (now - last_u).total_seconds() >= urgent_cd:
+                return True
+        fast_move = float(self.cfg.get("live_ai_fast_move_pct") or 0.0035)
+        cur_px = _finite((event.get("quote") or {}).get("最新价"))
+        prev_px = self.last_dispatch_price.get(code)
+        if cur_px and prev_px and prev_px > 0 and fast_move > 0 and abs(cur_px / prev_px - 1.0) >= fast_move:
+            return True
+        latest = self.latest.get(code)
+        if isinstance(latest, dict) and latest.get("current"):
+            if (latest.get("verdict") or {}).get("action") == "CANDIDATE":
+                return True
+        return False
+
+    def _dispatch_locked(self, code: str, version: str, event: dict, dispatch_now: datetime | None = None) -> None:
+        now_t = dispatch_now or event.get("_now") or self.clock()
         event.pop("_now", None)
+        was_urgent = bool(event.pop("_urgent", None))
+        if was_urgent:
+            self.last_urgent_dispatch_at[code] = now_t
         event["news"] = copy.deepcopy(self.news.get(code, []))
         date_fallback = str(event.get("observed_at") or "")[:10]
         if code not in self.memories:
@@ -533,6 +573,10 @@ class LiveShadow:
         event["sequence"] = self.sequence.get(code, 0) + 1
         self.sequence[code] = event["sequence"]
         event["hypothesis_log"] = copy.deepcopy(event.get("hypothesis_log") or self.thesis_log.get(code, [])[-30:])
+        self.last_dispatch_at[code] = now_t
+        cur_px = _finite((event.get("quote") or {}).get("最新价"))
+        if cur_px and cur_px > 0:
+            self.last_dispatch_price[code] = cur_px
         fut = self.pool.submit(self._judge, code, version, event, memory)
         self.pending.append((code, version, fut))
 
@@ -544,15 +588,27 @@ class LiveShadow:
             if self._is_tripped_locked(now):
                 return False
             if self.seen.get(code) == version:
+                if bool(event.get("_urgent")) and code in self.waiting:
+                    w_ver, w_snap = self.waiting[code]
+                    if not w_snap.get("_urgent"):
+                        w_snap["_urgent"] = True
+                        self.waiting[code] = (w_ver, w_snap)
+                        return True
+                return False
+            if not self._has_inflight_locked(code) and not self._allow_by_throttle_locked(code, event, now):
+                self._count(code, "throttled")
                 return False
             self.seen[code] = version
             self._refresh_news(now)
             snap = copy.deepcopy(event)
             if self._has_inflight_locked(code):
                 snap.pop("_now", None)
+                prev_wait = self.waiting.get(code)
+                if prev_wait and bool(prev_wait[1].get("_urgent")):
+                    snap["_urgent"] = True
                 self.waiting[code] = (version, snap)
                 return True
-            self._dispatch_locked(code, version, snap)
+            self._dispatch_locked(code, version, snap, dispatch_now=now)
             return True
 
     def _judge(self, code: str, version: str, event: dict, memory: dict) -> dict:
@@ -586,6 +642,11 @@ class LiveShadow:
         return any(k in low for k in ("429", "402", "ratelimit", "rate limit", "rate_limit",
                                       "insufficient", "quota", "balance", "余额不足"))
 
+    @staticmethod
+    def _is_timeout_error(err: str) -> bool:
+        low = str(err or "").lower()
+        return any(k in low for k in ("timeout", "timed out", "readtimeout", "超时"))
+
     def _update_breaker_locked(self, now: datetime, result: dict, verdict: dict) -> dict | None:
         res_model = str(result.get("model") or "")
         res_base = result.get("base_url")
@@ -599,21 +660,86 @@ class LiveShadow:
         v_note = str(verdict.get("note") or "")
         bad_json = ("AI回复不是JSON" in v_note)
         immediate = self._is_immediate_quota_or_rate(err)
-        if immediate or err or bad_json:
+        is_timeout = (not immediate) and bool(err) and self._is_timeout_error(err)
+        if immediate:
             self._consecutive_failures += 1
-            if immediate or self._consecutive_failures >= 3:
-                kind = "限流/余额异常(429/402)" if immediate else f"连续{self._consecutive_failures}次超时或非JSON输出"
-                detail = err or v_note
+            kind = "限流/余额异常(429/402)"
+            detail = err or v_note
+            reason = f"{kind}：{detail[:80]}" if detail else kind
+            info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
+            if info:
+                self._consecutive_failures = 0
+                self._timeout_waves = 0
+                self._last_timeout_wave_at = None
+                self._cooldown_level = 0
+                self._cooldown_until = None
+                self._cooldown_reason = ""
+                self.last_error = ""
+                self.seen.clear()
+                self.waiting.clear()
+                self.last_dispatch_at.clear()
+                return info
+            secs = self._BACKOFF_STEPS[min(self._cooldown_level, len(self._BACKOFF_STEPS) - 1)]
+            self._cooldown_level += 1
+            self._cooldown_until = now + timedelta(seconds=secs)
+            self._cooldown_reason = f"{kind}，退避暂停 {secs}s" + (f"：{detail[:80]}" if detail else "")
+            self.waiting.clear()
+        elif is_timeout:
+            # D-037：同一波并发超时（wave_sec 内）合并只计 1 波；前 2 波仅短退避重试不切备，连挂 3 独立波次才切备
+            wave_sec = float(self.cfg.get("live_ai_timeout_wave_sec", 20))
+            max_waves = max(1, int(self.cfg.get("live_ai_failover_timeout_waves", 3)))
+            if self._last_timeout_wave_at is not None and (now - self._last_timeout_wave_at).total_seconds() < wave_sec:
+                return None
+            self._last_timeout_wave_at = now
+            self._timeout_waves += 1
+            self._consecutive_failures = max(self._consecutive_failures + 1, self._timeout_waves)
+            detail = err or v_note
+            if self._timeout_waves >= max_waves:
+                kind = f"连续{self._timeout_waves}波独立超时"
                 reason = f"{kind}：{detail[:80]}" if detail else kind
                 info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
                 if info:
                     self._consecutive_failures = 0
+                    self._timeout_waves = 0
+                    self._last_timeout_wave_at = None
                     self._cooldown_level = 0
                     self._cooldown_until = None
                     self._cooldown_reason = ""
                     self.last_error = ""
                     self.seen.clear()
                     self.waiting.clear()
+                    self.last_dispatch_at.clear()
+                    return info
+                secs = self._BACKOFF_STEPS[min(self._cooldown_level, len(self._BACKOFF_STEPS) - 1)]
+                self._cooldown_level += 1
+                self._cooldown_until = now + timedelta(seconds=secs)
+                self._cooldown_reason = f"{kind}，退避暂停 {secs}s" + (f"：{detail[:80]}" if detail else "")
+                self.waiting.clear()
+                self.seen.clear()
+            else:
+                secs = self._TIMEOUT_BACKOFF_STEPS[min(self._timeout_waves - 1, len(self._TIMEOUT_BACKOFF_STEPS) - 1)]
+                self._cooldown_until = now + timedelta(seconds=secs)
+                self._cooldown_reason = f"第{self._timeout_waves}/{max_waves}波偶发超时，短退避 {secs}s 后重试（暂不切备）"
+                self.waiting.clear()
+                self.seen.clear()
+        elif err or bad_json:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= 3:
+                kind = f"连续{self._consecutive_failures}次异常或非JSON输出"
+                detail = err or v_note
+                reason = f"{kind}：{detail[:80]}" if detail else kind
+                info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
+                if info:
+                    self._consecutive_failures = 0
+                    self._timeout_waves = 0
+                    self._last_timeout_wave_at = None
+                    self._cooldown_level = 0
+                    self._cooldown_until = None
+                    self._cooldown_reason = ""
+                    self.last_error = ""
+                    self.seen.clear()
+                    self.waiting.clear()
+                    self.last_dispatch_at.clear()
                     return info
                 secs = self._BACKOFF_STEPS[min(self._cooldown_level, len(self._BACKOFF_STEPS) - 1)]
                 self._cooldown_level += 1
@@ -622,6 +748,8 @@ class LiveShadow:
                 self.waiting.clear()
         else:
             self._consecutive_failures = 0
+            self._timeout_waves = 0
+            self._last_timeout_wave_at = None
             self._cooldown_level = 0
             self._cooldown_until = None
             self._cooldown_reason = ""
@@ -712,10 +840,15 @@ class LiveShadow:
                 if result.get("error"):
                     self.last_error = result["error"]
                     self._count(code, "errors")
+                    if self._is_timeout_error(result["error"]):
+                        self.last_dispatch_at.pop(code, None)
                 elif "AI回复不是JSON" in str(v.get("note") or ""):
                     self.last_error = "AI回复不是JSON"
                 else:
                     self.last_error = ""
+                    self.last_dispatch_at[code] = now
+                    if price and price > 0:
+                        self.last_dispatch_price[code] = price
                 self.last_ms = result.get("elapsed_ms")
                 fo = self._update_breaker_locked(now, result, v)
                 if fo:
@@ -738,12 +871,18 @@ class LiveShadow:
                 self.thesis_log[code] = self.thesis_log[code][-60:]
 
             self.pending = keep
-            # 接力派发：当前请求更新好 memory 后，再携带最新 memory 发起等待中的快照。
+            # 接力派发：当前请求更新好 memory 后，再携带最新 memory 发起等待中的快照；
+            # 若开启了智能节流且 waiting 快照未命中异动直通，则丢弃旧快照等下一周期发更新鲜行情。
             if not self._closed and self.enabled and not self._is_tripped_locked(now):
                 for code in list(self.waiting.keys()):
                     if not self._has_inflight_locked(code):
                         w_ver, w_event = self.waiting.pop(code)
-                        self._dispatch_locked(code, w_ver, w_event)
+                        if self._allow_by_throttle_locked(code, w_event, now):
+                            self._dispatch_locked(code, w_ver, w_event, dispatch_now=now)
+                        else:
+                            self._count(code, "throttled")
+                            if self.seen.get(code) == w_ver:
+                                self.seen.pop(code, None)
         if self.on_failover:
             for fo in failovers:
                 try:
@@ -778,6 +917,7 @@ class LiveShadow:
                 "cooldown_until": self._cooldown_until.strftime("%Y-%m-%d %H:%M:%S") if (tripped and self._cooldown_until) else None,
                 "remaining_sec": rem,
                 "consecutive_failures": self._consecutive_failures,
+                "timeout_waves": self._timeout_waves,
             }
 
     def payload(self, now: datetime | None = None) -> dict:
@@ -786,17 +926,19 @@ class LiveShadow:
             waiting = self.waiting_counts()
             total = {k: sum(c.get(k, 0) for c in self.counts.values()) for k in
                      ("returned", "current", "stale", "candidate_current", "candidate_stale",
-                      "watch_current", "watch_stale", "errors")}
+                      "watch_current", "watch_stale", "errors", "throttled")}
             return {"enabled": self.enabled, "mode": "SHADOW_ONLY",
                     "push_enabled": False, "orders_enabled": False,
                     "model": self.cfg.get("live_ai_model") or self.cfg.get("model"),
                     "prompt_mode": str(self.cfg.get("live_ai_prompt_mode") or "full").lower(),
                     "poll_sec": self.cfg.get("poll_sec", 3), "daily_call_cap": None,
+                    "min_interval_sec": float(self.cfg.get("live_ai_min_interval_sec") or 0.0),
+                    "fast_move_pct": float(self.cfg.get("live_ai_fast_move_pct") or 0.0035),
                     "queue_depth": sum(queues.values()), "queues": queues,
                     "waiting_depth": sum(waiting.values()), "waiting": waiting,
                     "workers": self.workers,
                     "counts": total, "last_error": self.last_error, "last_ms": self.last_ms,
-                    "max_latency_sec": self.cfg.get("live_ai_max_latency_sec", 20),
+                    "max_latency_sec": self.cfg.get("live_ai_max_latency_sec", 45),
                     "breaker": self.breaker_status(now)}
 
     def latest_for(self, code: str, limit: int = 12) -> dict:

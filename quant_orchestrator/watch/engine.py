@@ -36,7 +36,8 @@ FAILOVER_NOTICE_MAX_ATTEMPTS = len(FAILOVER_NOTICE_RETRY_DELAYS)
 FAILOVER_NOTICE_MAX_AGE_SEC = 24 * 3600
 # 日小结失败后的自动重试节奏（秒）；成功一次后永久停止自动发送。
 DAILY_DIGEST_RETRY_DELAYS = (60, 120, 300, 600, 900)
-MINUTE_FETCH_WORKERS = 10
+# D-038：收敛至 5 并发分批错峰，避免 10 线程瞬时齐射触发腾讯分时单 IP 限频
+MINUTE_FETCH_WORKERS = 5
 MINUTE_REQUEST_TIMEOUT_SEC = 2.5
 MINUTE_BATCH_TIMEOUT_SEC = 12.0
 
@@ -298,6 +299,9 @@ class Runtime:
         self.calibrating = False
         self.overnight_positions: list[dict] = []
         self.ref_tracks: dict[int, dict] = {}
+        self.sl_blocked_sides: set[str] = set()
+        self.last_urgent_ops: set[str] = set()
+        self.last_urgent_at: datetime | None = None
         self.timeline: list[str] = []
 
     def log(self, now: datetime, text: str) -> None:
@@ -490,8 +494,11 @@ class Engine:
                             "sl": abs(s["stop"] / s["price"] - 1)}
                         r.state = "PENDING"
                 # D-032 (1A)：重启恢复今日未确认放行信号的参考动态跟踪状态（绝不污染实盘账单）
+                # D-038：同步恢复今日同方向已触发止损记录（含实盘止损与参考跟踪止损）
                 tier = str((r.p.get("calib") or {}).get("tp_sl_tier") or "standard")
                 for s in today:
+                    if s.get("state") == "止损" and s.get("side") in ("BUY_T", "SELL_T"):
+                        r.sl_blocked_sides.add(s["side"])
                     if s.get("fill_price") or s.get("state") in ("放弃",):
                         continue
                     if not (s.get("price") and s.get("target") and s.get("stop") and s.get("side") in ("BUY_T", "SELL_T")):
@@ -513,6 +520,8 @@ class Engine:
                     rt_pos["is_reference"] = True
                     rt_pos.setdefault("ref_status", "tracking")
                     r.ref_tracks[int(s["id"])] = rt_pos
+                    if rt_pos.get("ref_result") == "止损" and rt_pos.get("side") in ("BUY_T", "SELL_T"):
+                        r.sl_blocked_sides.add(rt_pos["side"])
             # AI 预算按“所有唤醒”恢复，包括 PASS 和失败；否则重启就能绕过上限。
             self.ai_calls = len(journal.signals_on(self.db, date))
             for s in settings.all_symbols(self.cfg):
@@ -977,36 +986,50 @@ class Engine:
         date = self.date
         expected = (date or "").replace("-", "")
 
-        def one(sym: str) -> tuple[pd.DataFrame | None, int]:
+        def one(sym: str) -> tuple[pd.DataFrame | None, int, str]:
             timeouts = 0
+            last_err = ""
             for fallback in (False, True):
+                if fallback:
+                    time.sleep(0.05)
                 try:
                     frame = fetch_intraday_minutes_once(feed.tsym(sym), timeout=MINUTE_REQUEST_TIMEOUT_SEC,
                                                         fallback=fallback)
                 except TimeoutError:
                     timeouts += 1
+                    last_err = "TimeoutError"
                     continue
                 except URLError as exc:
                     timeouts += int(isinstance(exc.reason, TimeoutError))
+                    last_err = f"URLError({type(exc.reason).__name__ if exc.reason else 'unknown'})"
                     continue
-                except Exception:
+                except Exception as exc:
+                    last_err = type(exc).__name__
                     continue
                 if frame is not None and not frame.empty:
                     actual = str(frame.attrs.get("date") or "")
                     if not actual or not expected or actual == expected:
-                        return frame, timeouts
-            return None, timeouts
+                        return frame, timeouts, ""
+                    last_err = f"stale_date({actual})"
+                else:
+                    last_err = "empty"
+            return None, timeouts, last_err
 
         futs = {self.fetch_pool.submit(one, sym): sym for sym in syms}
         done_futs, not_done = wait_futures(futs, timeout=MINUTE_BATCH_TIMEOUT_SEC)
         out: dict[str, pd.DataFrame | None] = {}
         timeout_counts = {}
+        err_reasons: Counter[str] = Counter()
         for future, sym in futs.items():
             if future in done_futs:
-                out[sym], timeout_counts[sym] = future.result()
+                frame, tc, err = future.result()
+                out[sym], timeout_counts[sym] = frame, tc
+                if frame is None and err:
+                    err_reasons[err] += 1
             else:
                 future.cancel()
                 out[sym], timeout_counts[sym] = None, 1
+                err_reasons["batch_timeout"] += 1
         if not_done:
             logger.warning("分钟线批量拉取超时（%gs），跳过未完成标的: %s", MINUTE_BATCH_TIMEOUT_SEC,
                            ",".join(futs[future] for future in not_done))
@@ -1017,7 +1040,8 @@ class Engine:
 
         failed = [sym for sym, frame in out.items() if frame is None]
         if failed:
-            logger.warning("分钟线本轮无当日数据: %s", ",".join(failed))
+            reason_txt = "；原因=" + ",".join(f"{k}×{v}" for k, v in err_reasons.most_common(4)) if err_reasons else ""
+            logger.warning("分钟线本轮无当日数据: %s%s", ",".join(failed), reason_txt)
         fetched_at = datetime.now().isoformat(timespec="seconds")
         with self.lock:
             if self.date == date:
@@ -1161,7 +1185,22 @@ class Engine:
             event = live_brain.build_event(now, version, r.p, q, frames,
                                            int(self.cfg.get("live_ai_bars", 45)), anchor_quotes)
             event["_now"] = now
-            self.live_shadow.submit(r.code, version, event)
+            # D-038：仅在硬规则新出现（上升沿）且距上次紧急直通已满冷却时破 90s 节流，防止持续触发期间每 3 秒击穿节流
+            cur_fired = set(r.fired)
+            new_ops = cur_fired - r.last_urgent_ops
+            urgent_cd = float(self.cfg.get("live_ai_urgent_cooldown_sec", 30.0) or 0.0)
+            cd_ready = (
+                urgent_cd <= 0
+                or r.last_urgent_at is None
+                or (now - r.last_urgent_at).total_seconds() >= urgent_cd
+            )
+            urgent_ok = bool(new_ops) and cd_ready
+            event["_urgent"] = urgent_ok
+            accepted = self.live_shadow.submit(r.code, version, event)
+            if not new_ops or not cd_ready or accepted:
+                r.last_urgent_ops = cur_fired
+            if urgent_ok and accepted:
+                r.last_urgent_at = now
 
     def collect_live(self, now: datetime) -> None:
         with self.lock:
@@ -1227,8 +1266,10 @@ class Engine:
                 continue
             if self.ai_calls >= int(self.cfg.get("max_ai_calls_per_day", 20)):
                 continue
+            cur_px = float(q.get("最新价") or last.get("close") or 0)
             for op in r.fired:
-                if _limit_blocked(q, rules.OPS[op]):
+                side_op = rules.OPS[op]
+                if _limit_blocked(q, side_op):
                     continue
                 last_w = r.last_wake.get(op)
                 if last_w:
@@ -1236,8 +1277,38 @@ class Engine:
                                else self.cfg["ai_cooldown_min"])
                     if now - last_w < timedelta(minutes=minutes):
                         continue
+                if self._has_dup_active_ref(r, side_op, cur_px):
+                    continue
+                if self._is_same_side_sl_blocked(r, side_op):
+                    continue
                 self.wake_ai(r, op, last, now)
                 break
+
+    def _is_same_side_sl_blocked(self, r: Runtime, side: str) -> bool:
+        """D-038：同标的同方向当日已触发止损（实盘或参考跟踪）后，当日不再同方向重复开新单（反方向不受限）。"""
+        if not bool(self.cfg.get("same_side_sl_block_day", True)):
+            return False
+        if side in r.sl_blocked_sides:
+            return True
+        for rt_pos in r.ref_tracks.values():
+            if rt_pos.get("side") == side and rt_pos.get("ref_result") == "止损":
+                return True
+        return False
+
+    def _has_dup_active_ref(self, r: Runtime, side: str, price: float) -> bool:
+        """D-036：同标的同方向仍有活跃参考跟踪且价差 < signal_dedup_pct 时，抑制同价位重复发单与邮件刷屏。"""
+        dedup_pct = float(self.cfg.get("signal_dedup_pct", 0.005))
+        if dedup_pct <= 0 or price <= 0:
+            return False
+        for rt_pos in r.ref_tracks.values():
+            if rt_pos.get("ref_status") != "tracking":
+                continue
+            if rt_pos.get("side") != side:
+                continue
+            ref_px = float(rt_pos.get("fill") or 0)
+            if ref_px > 0 and abs(price / ref_px - 1.0) < dedup_pct:
+                return True
+        return False
 
     def wake_ai(self, r: Runtime, op: str, last: pd.Series, now: datetime) -> None:
         side = rules.OPS[op]
@@ -1354,7 +1425,12 @@ class Engine:
         valid_until = asked_at + timedelta(minutes=self.cfg["pending_timeout_min"])
         max_drift = float(self.cfg.get("max_price_drift", 0.005))
         soft_drift_cap = max(max_drift * 2.0, 0.010)
-        drift = abs(price / trigger - 1) if (price and trigger) else 0.0
+        max_fav_drift = float(self.cfg.get("max_favorable_drift", 0.015))
+        hard_fav_cap = max(max_fav_drift + 0.010, 0.025)
+        # D-036：按方向区分不利追价漂移（BUY_T涨 / SELL_T跌）与有利漂移（SELL_T涨更高 / BUY_T跌更低）
+        signed_drift = ((price / trigger - 1) if buy else (1 - price / trigger)) if (price and trigger) else 0.0
+        adverse_drift = max(0.0, signed_drift)
+        favorable_drift = max(0.0, -signed_drift)
         fatal_reason = ""
         soft_reason = ""
         if r.state != "IDLE":
@@ -1371,10 +1447,14 @@ class Engine:
             fatal_reason = f"AI 耗时 {(now - asked_at).total_seconds():.0f} 秒，超过实时性上限"
         elif now >= valid_until:
             fatal_reason = "AI 返回时确认窗口已过"
-        elif drift > soft_drift_cap:
+        elif adverse_drift > soft_drift_cap:
             fatal_reason = f"价格已从 {trigger:.2f} 漂移到 {price:.2f}，超过追价与人工确认上限"
-        elif drift > max_drift:
+        elif adverse_drift > max_drift:
             soft_reason = f"价格已从 {trigger:.2f} 漂移到 {price:.2f}，超过自动追价上限（{max_drift:.2%}）"
+        elif favorable_drift > hard_fav_cap:
+            fatal_reason = f"价格已从 {trigger:.2f} 大幅异动到 {price:.2f}（有利漂移 {favorable_drift:.2%}），超过盘口风控上限"
+        elif favorable_drift > max_fav_drift:
+            soft_reason = f"价格已从 {trigger:.2f} 有利漂移到 {price:.2f}（{favorable_drift:.2%}），幅度较大请复核盘口"
         elif res.get("op") not in r.fired:
             soft_reason = "AI 返回时算子已不再成立（跨分钟波动）"
 
@@ -1680,6 +1760,8 @@ class Engine:
                     settle_px = float(rt_pos.get("hang_price") or price) if res_lbl == "止盈" else price
                     rt_pos["ref_status"] = "ended"
                     rt_pos["ref_result"] = res_lbl
+                    if res_lbl == "止损" and rt_pos.get("side") in ("BUY_T", "SELL_T"):
+                        r.sl_blocked_sides.add(rt_pos["side"])
                     rt_pos["ref_close_price"] = costs.round_price(settle_px, r.code)
                     rt_pos["ref_close_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
                     rt_pos["advice_text"] = f"参考跟踪已收尾：{res_lbl} @ ¥{rt_pos['ref_close_price']:.{dec}f}"
@@ -1778,11 +1860,14 @@ class Engine:
                 "AMEND_NEAR_HIGH": "冲高受阻·建议改挂",
                 "OFFER_TRAIL": "强脉冲·可转追踪",
                 "DEGRADE_WEAK": "偏弱久盘·建议降级",
+                "PENDING_HIT_TARGET": "重破原预挂止盈价",
             }
             for item in ev.get("events", []):
                 r.log(now, f"动态出场：{item['text']}")
                 hero = pos.get("suggested_hang") if item["key"] in ("AMEND_NEAR_HIGH", "DEGRADE_WEAK") else (
-                    pos.get("breakeven_price") if item["key"] == "PROTECT_ARMED" else price
+                    pos.get("breakeven_price") if item["key"] == "PROTECT_ARMED" else (
+                        pos.get("hang_price") if item["key"] == "PENDING_HIT_TARGET" else price
+                    )
                 )
                 msg = self._build_exit_msg(
                     r, pos, item["title"], item["text"], item.get("color") or "blue",
@@ -1832,6 +1917,8 @@ class Engine:
         if not result:
             return
         # D-032 (2A)：保本止盈/移动止盈/硬止损需手动撤单平仓，进入待确认平仓态；预挂止盈自动免报备结单
+        if result == "止损" and pos.get("side") in ("BUY_T", "SELL_T"):
+            r.sl_blocked_sides.add(pos["side"])
         if result in ("保护止盈", "移动止盈", "止损") and bool(self.cfg.get("exit_confirm_manual_close", True)):
             self._enter_pending_close(r, pos, result, push_title, text, color, price, now, is_overnight=False)
             return
@@ -2392,6 +2479,8 @@ class Engine:
                                           exit_meta_json=exit_rules.serialize_meta(pos))
                     dec = costs.tick_decimals(r.code)
                     r.log(now, f"{'已确认平仓（' + final_state + '）' if pc else '你手动了结'} @ {px:.{dec}f}")
+                    if final_state == "止损" and pos.get("side") in ("BUY_T", "SELL_T"):
+                        r.sl_blocked_sides.add(pos["side"])
                     r.position = None
                     r.state = "DONE_TODAY" if r.t_count >= self.cfg["max_t_per_day"] else "IDLE"
                     return "ok"
@@ -3237,7 +3326,20 @@ class Engine:
                 self.cfg["minute_refresh_sec"] if live
                 else (min(10, int(self.cfg["minute_refresh_sec"])) if closing_settle else 600)
             )
-            need_minutes = ((not closed_day) and t >= 930 and time.time() - self.last_minutes > min_interval)
+            # D-038：15:05 之后若收盘对账已完成或全员已具今日 15:00 终盘分时，停止盘后无效轮询实时分时
+            post_close_done = (t > 1505) and (
+                self.eod_done == date
+                or (bool(self.rt) and all(
+                    (not r.chart_preview) and bool(r.chart) and int(r.chart[-1]["t"]) >= _hm_ts(date, 1500)
+                    for r in self.rt.values()
+                ))
+            )
+            need_minutes = (
+                (not closed_day)
+                and (not post_close_done)
+                and t >= 930
+                and time.time() - self.last_minutes > min_interval
+            )
 
         # 网络请求在锁外，SSE / 手动确认 / 状态查询不会被行情接口卡住。
         q = None
@@ -3245,7 +3347,11 @@ class Engine:
             try:
                 q = self.fetch_quotes()
             except Exception as exc:
-                logger.warning("行情拉取失败，保留上一轮快照: %s", type(exc).__name__)
+                detail = getattr(exc, "reason", None) or str(exc)
+                logger.warning("行情拉取失败，保留上一轮快照: %s: %s", type(exc).__name__, str(detail)[:160])
+                if not (live or in_auction or closing_settle):
+                    with self.lock:
+                        self.last_quote = time.time()
 
         with self.lock:
             self._in_tick = True
@@ -3292,9 +3398,9 @@ class Engine:
                     self.apply_minutes(m)
                     if self.trading_day is not False:
                         ai_open, _ = self.ai_window_status(now)
+                        self.evaluate(now, allow_ai=ai_open)
                         if ai_open:
                             self.submit_live(now)
-                        self.evaluate(now, allow_ai=ai_open)
                         self.refresh_charts(now)
                         self.collect(now)
                 finally:
@@ -3413,6 +3519,48 @@ class Engine:
                     row_out["ref_track"] = ref_summary
                     sig_rows.append(row_out)
                 chart_pts, is_preview, preview_dt = self._compose_payload_chart(r)
+                preview_sigs = []
+                if is_preview and preview_dt and not sig_rows:
+                    p_raw = journal.signals_on(self.db, preview_dt, r.code)
+                    seen_ops = set()
+                    for ps in p_raw:
+                        seen_ops.add(ps.get("op"))
+                        preview_sigs.append({
+                            "id": ps.get("id"),
+                            "ts": ps.get("ts"),
+                            "op": ps.get("op"),
+                            "side": ps.get("side"),
+                            "price": ps.get("price"),
+                            "ai_score": ps.get("ai_score"),
+                            "ai_action": ps.get("ai_action"),
+                            "approved": ps.get("approved"),
+                            "state": ps.get("state"),
+                            "v_result": ps.get("v_result"),
+                            "v_net": ps.get("v_net"),
+                            "rule_only": False,
+                        })
+                    calib_stats = (r.p.get("calib") or {}).get("stats") or {}
+                    for op_name, st_obj in calib_stats.items():
+                        if op_name in seen_ops or not isinstance(st_obj, dict):
+                            continue
+                        for ev_item in (st_obj.get("recent") or []):
+                            if str(ev_item.get("date") or "") == preview_dt:
+                                hm_s = str(ev_item.get("time") or "0931").zfill(4)
+                                preview_sigs.append({
+                                    "id": 0,
+                                    "ts": f"{preview_dt} {hm_s[:2]}:{hm_s[2:4]}:00",
+                                    "op": op_name,
+                                    "side": ev_item.get("side") or rules.OPS.get(op_name, "BUY_T"),
+                                    "price": None,
+                                    "ai_score": None,
+                                    "ai_action": "RULE_HIT",
+                                    "approved": 1,
+                                    "state": "规则回放",
+                                    "v_result": ev_item.get("result"),
+                                    "v_net": ev_item.get("net"),
+                                    "rule_only": True,
+                                })
+                                break
                 verdict_out = ({k: val for k, val in r.verdict.items() if k != "expires_dt"}
                                if isinstance(r.verdict, dict) else r.verdict)
                 stocks.append({
@@ -3421,6 +3569,7 @@ class Engine:
                     "t_volume_limit": int(r.p.get("t_volume_limit") or 0),
                     "default_shares": _default_shares(r.p),
                     "chart": chart_pts, "chart_preview": is_preview, "preview_date": preview_dt,
+                    "preview_signals": preview_sigs,
                     "row": r.row, "checks": r.checks, "fired": r.fired,
                     "thresholds": r.p["historical_thresholds"], "calib": r.p.get("calib", {}),
                     "bid_support": bid_support(q.get(r.code, {})),

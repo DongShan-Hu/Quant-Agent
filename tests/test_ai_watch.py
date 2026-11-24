@@ -1175,8 +1175,8 @@ def test_hud_chart_and_anchor_payload_enrichment(engine):
     assert s0["chart_preview"] is False
     client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
     html = client.get("/").text
-    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=57" in html and "style.css?v=42" in html
-    assert client.get("/static/app.js?v=57").status_code == 200
+    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=69" in html and "style.css?v=42" in html
+    assert client.get("/static/app.js?v=69").status_code == 200
     assert client.get("/static/style.css?v=42").status_code == 200
     state_resp = client.get("/api/state")
     assert state_resp.status_code == 200
@@ -1589,8 +1589,8 @@ def test_static_assets_and_ui_semantics_bundle(engine):
 
     page = BeautifulSoup(html, "html.parser")
     for name, version in (
-        ("workspace", 49), ("quote", 49), ("panels", "49.1"), ("execution", 47), ("history", 57),
-        ("settings", 57), ("usage", 56), ("report", 57),
+        ("workspace", 69), ("quote", 69), ("panels", 69), ("execution", 69), ("history", 69),
+        ("settings", 69), ("usage", 69), ("report", 69),
     ):
         href = f"/static/{name}.css?v={version}"
         assert page.select_one(f'link[rel="stylesheet"][href="{href}"]') is not None
@@ -1648,6 +1648,19 @@ def test_static_assets_and_ui_semantics_bundle(engine):
     assert {btn["data-hist-mode"] for btn in history.select("button[data-hist-mode]")} == {"auto", "key", "candidate", "all"}
     assert history.select_one("#hist-body") is not None
     assert page.select_one("#push-modal #push-body") is not None
+    for sel in (
+        "#mast-date-control",
+        "#btn-work-date",
+        "#btn-date-prev",
+        "#btn-date-next",
+        "#date-picker-popover",
+        "#date-popover-list",
+        "#btn-work-date-mobile",
+        "#replay-banner",
+        "#btn-exit-replay",
+        "#work-date",
+    ):
+        assert page.select_one(sel) is not None
 
     report = page.select_one("#report-modal")
     assert {el["data-report-range"] for el in report.select("#report-range button[data-report-range]")} == {
@@ -1667,7 +1680,7 @@ def test_static_assets_and_ui_semantics_bundle(engine):
 
     motion_url = "/static/chart-motion.js?v=45"
     scripts = [script.get("src") for script in page.find_all("script")]
-    assert scripts == ["/static/vendor/lightweight-charts.standalone.production.js", motion_url, "/static/app.js?v=57"]
+    assert scripts == ["/static/vendor/lightweight-charts.standalone.production.js", motion_url, "/static/app.js?v=69"]
     motion = client.get(motion_url)
     assert motion.status_code == 200 and "javascript" in motion.headers["content-type"]
     assert page.select_one("#chart-reveal") is None
@@ -2053,7 +2066,7 @@ def test_static_edge_padding_and_zones_contract():
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     css = (static_dir / "style.css").read_text(encoding="utf-8")
     assert 'id="chart-zones"' in html
-    assert "style.css?v=42" in html and "app.js?v=57" in html
+    assert "style.css?v=42" in html and "app.js?v=69" in html
     assert "fixLeftEdge: false" in js
     assert "minimumHeight: 30" in js
     assert "_edgePad" in js and "_buildTimelineSlots" in js and "_renderZones" in js
@@ -2500,7 +2513,7 @@ def test_settings_ui_separation_and_push_tabs_contract():
     assert "enhanceAppleSelects" in js and "ap-sel-popover" in js and "vendorQuickPillsHtml" in js and "isSettingsDirty" in js
     assert "positionPopover" in js and "onWheel" in js and "overscroll-behavior: contain" in css
     assert "color-scheme: dark" in css and ".ap-sel-popover" in css and ".vendor-pill" in css
-    assert "Number(livePxRaw) > 0" in js and "app.js?v=57" in html
+    assert "Number(livePxRaw) > 0" in js and "app.js?v=69" in html
     assert 'id="btn-report-digest"' in html and 'id="report-digest-state"' in html
     assert "/api/digest/resend" in js and "renderDigestState" in js and "btn-report-digest" in js
 
@@ -2664,7 +2677,7 @@ def test_mobile_stream_notify_cache_and_live_max_tokens_3200(engine):
     app = server.create_app(engine.cfg, engine=engine, start_engine=False)
     client = TestClient(app, client=("127.0.0.1", 50000))
 
-    static_resp = client.get("/static/app.js?v=57")
+    static_resp = client.get("/static/app.js?v=69")
     assert static_resp.status_code == 200
     assert "max-age=86400" in static_resp.headers.get("cache-control", "")
     fav_resp = client.get("/favicon.ico")
@@ -3338,8 +3351,11 @@ def test_dynamic_exit_prehang_breakeven_stall_trail_and_degrade(tmp_path, monkey
     assert r.position["breakeven_price"] == pytest.approx(10.03)
     assert r.position["breakeven_armed"] is False
 
-    # 涨至 10.08 (+0.80% >= 0.715% 激活门槛) → 锁定保本位 10.03，且连续两轮不重复推送
-    e.quotes["002555"] = {"最新价": 10.08, "时间": "20261119100500"}
+    # D-036：正T保本门槛提升至 80%×TP（+0.88%）：涨至 10.08 (+0.80%) 尚不急于锁死；涨至 10.09 (+0.90% >= 0.88%) 才锁定保本位 10.03，且连续两轮不重复推送
+    e.quotes["002555"] = {"最新价": 10.08, "时间": "20261119100400"}
+    e.manage(datetime(2026, 11, 19, 10, 4, 0))
+    assert r.position["breakeven_armed"] is False
+    e.quotes["002555"] = {"最新价": 10.09, "时间": "20261119100500"}
     e.manage(datetime(2026, 11, 19, 10, 5, 0))
     assert r.position["breakeven_armed"] is True
     assert r.position["active_stop"] == pytest.approx(10.03)
@@ -3526,8 +3542,8 @@ def test_manual_open_custom_confirm_hang_and_exit_email_alerts(tmp_path, monkeyp
     assert "手动录单陪跑已开启" in sent[-1]["title"]
     assert "email_html" in sent[-1] and "14.88" in sent[-1]["email_html"] and "QUANT·T0" in sent[-1]["email_html"]
 
-    # 2. 浮盈触发保本锁定 → 发出保本 HTML 邮箱卡片
-    e.quotes["002555"] = {"最新价": 14.82, "时间": "20261119101000"}
+    # 2. 浮盈触发保本锁定（D-036 正T 80%×1.22%=+0.98%，14.85 达 +1.02%）→ 发出保本 HTML 邮箱卡片
+    e.quotes["002555"] = {"最新价": 14.85, "时间": "20261119101000"}
     e.manage(datetime(2026, 11, 19, 10, 10, 0))
     assert "已锁保本位" in sent[-1]["title"]
     assert "email_html" in sent[-1] and "保本防守已锁定" in sent[-1]["email_html"]
@@ -3581,8 +3597,8 @@ def test_d032_lots_follow_signal_ref_track_and_2a_exit_lifecycle(tmp_path, monke
     e.manage(datetime(2026, 11, 20, 10, 3, 5))
     assert e.rt["002555"].state == "IDLE"
     assert journal.get_signal(db, sid1)["state"] == "未确认"
-    # 涨至 10.08 (+0.80%) → 参考跟踪自动锁定保本位并推送 [参考跟踪] 邮件，但不改 signals.state/fill_price
-    e.quotes["002555"] = {"最新价": 10.08, "时间": "20261120100600"}
+    # 涨至 10.09 (+0.90% >= D-036 正T 0.88% 门槛) → 参考跟踪自动锁定保本位并推送 [参考跟踪] 邮件，但不改 signals.state/fill_price
+    e.quotes["002555"] = {"最新价": 10.09, "时间": "20261120100600"}
     e.manage(datetime(2026, 11, 20, 10, 6, 0))
     assert "[参考跟踪]" in sent[-1]["title"] and "保本" in sent[-1]["title"]
     assert journal.get_signal(db, sid1)["fill_price"] is None
@@ -3658,6 +3674,416 @@ def test_d032_lots_follow_signal_ref_track_and_2a_exit_lifecycle(tmp_path, monke
     e.manage(datetime(2026, 11, 20, 10, 40, 0))
     assert len(sent) == sent_before
     e.close()
+
+
+def test_day_replay_days_and_day_payload_readonly(tmp_path, monkeypatch):
+    """D-035：顶部日期支持整日只读历史交易日回看，且严禁改动实时引擎内存或数据库状态。"""
+    from fastapi.testclient import TestClient
+    from quant_orchestrator.watch import live_journal
+    from quant_orchestrator.watch.feed import tsym
+
+    store_dir = tmp_path / "minutes"
+    store_dir.mkdir()
+    monkeypatch.setattr(history, "STORE", store_dir)
+
+    cfg = _cfg()
+    cfg["profiles"] = cfg["profiles"][:2]
+    t18 = pd.date_range("2026-11-18 09:31", periods=30, freq="1min")
+    t19 = pd.date_range("2026-11-19 09:31", periods=30, freq="1min").append(
+        pd.date_range("2026-11-19 14:55", periods=6, freq="1min")
+    )
+
+    def _write_sym(sym: str, p18: float, p19: float) -> None:
+        rows = []
+        for idx, ts in enumerate(t18):
+            px = round(p18 + 0.01 * idx, 4)
+            rows.append({
+                "datetime": ts, "open": px, "high": px + 0.02, "low": px - 0.02,
+                "close": px, "volume": 1000.0 + idx * 10.0, "amount": px * (1000.0 + idx * 10.0),
+            })
+        for idx, ts in enumerate(t19):
+            px = round(p19 + 0.01 * idx, 4)
+            rows.append({
+                "datetime": ts, "open": px, "high": px + 0.03, "low": px - 0.03,
+                "close": px, "volume": 1200.0 + idx * 15.0, "amount": px * (1200.0 + idx * 15.0),
+            })
+        pd.DataFrame(rows).to_parquet(store_dir / f"{tsym(sym)}.parquet")
+
+    for sym in settings.all_symbols(cfg):
+        _write_sym(sym, 10.0, 11.0 if sym in ("002555", "600111") else 20.0)
+
+    db = journal.conn(tmp_path / "replay.db")
+    journal.upsert_auction_point(db, "2026-11-19", "002555", 925, 10.45, 1.55, 0.0, "pre")
+    journal.add_signal(
+        db,
+        ts="2026-11-19 10:02:00",
+        date="2026-11-19",
+        code="002555",
+        name="三七互娱",
+        op="急跌错杀",
+        side="BUY_T",
+        price=11.05,
+        target=11.17,
+        stop=10.89,
+        valid_until="2026-11-19 10:05:00",
+        ai_action="APPROVE",
+        ai_score=84,
+        ai_reason="历史回看测试信号",
+        ai_note="",
+        approved=1,
+        state="未确认",
+        v_result="止盈",
+        v_net=0.0098,
+        graded=1,
+        shares=1300,
+    )
+    live_journal.add_judgement(
+        db,
+        {
+            "code": "002555",
+            "market_version": "m1",
+            "asked_at": "2026-11-19 10:05:00",
+            "returned_at": "2026-11-19 10:05:03",
+            "elapsed_ms": 1200,
+            "model": "test-model",
+            "current": 1,
+            "eligible": 1,
+            "superseded": 0,
+            "verdict": {
+                "action": "WATCH",
+                "direction": "BUY_T",
+                "regime": "回踩企稳",
+                "confidence": 72,
+                "note": "历史影子测试结论",
+            },
+            "event": {"profile": {"stock_name": "三七互娱"}, "source": "live"},
+        },
+    )
+
+    e = eng.Engine(copy.deepcopy(cfg), db=db)
+    e.new_day("2026-11-22")
+    client = TestClient(srv.create_app(e.cfg, engine=e, start_engine=False))
+
+    days_resp = client.get("/api/replay/days")
+    assert days_resp.status_code == 200
+    days_body = days_resp.json()
+    assert days_body["live_date"] == "2026-11-22"
+    date_list = [d["date"] for d in days_body["days"]]
+    assert date_list == ["2026-11-19", "2026-11-18"]
+    d19 = days_body["days"][0]
+    assert d19["weekday"] == "周四"
+    assert d19["has_minutes"] is True
+    assert d19["signals"] == 1
+    assert d19["shadow_total"] == 1
+    assert d19["has_auction"] is True
+
+    bad_resp = client.get("/api/replay/day?date=not-a-date")
+    assert bad_resp.status_code == 400
+
+    rep_resp = client.get("/api/replay/day?date=2026-11-19")
+    assert rep_resp.status_code == 200
+    rep = rep_resp.json()
+    assert rep["replay_mode"] is True
+    assert rep["replay_date"] == "2026-11-19"
+    assert rep["replay_weekday"] == "周四"
+    assert rep["phase"] == "历史回看"
+    assert rep["date"] == "2026-11-19"
+
+    s0 = rep["stocks"][0]
+    assert s0["code"] == "002555"
+    # 包含 09:25 集合竞价点 + 36 根 11-19 分钟 bar
+    assert len(s0["chart"]) == 37
+    assert s0["chart"][0]["phase"] == "pre"
+    assert s0["quote"]["昨收"] == pytest.approx(10.29, rel=1e-4)
+    assert s0["quote"]["最新价"] == pytest.approx(11.35, rel=1e-4)
+    expected_chg = round((11.35 / 10.29 - 1.0) * 100.0, 2)
+    assert s0["quote"]["涨跌幅"] == pytest.approx(expected_chg, rel=1e-4)
+    assert len(s0["anchors"]) == 4
+    assert len(s0["signals"]) == 1
+    sig0 = s0["signals"][0]
+    assert sig0["v_result"] == "止盈" and sig0["v_net"] == pytest.approx(0.0098)
+    assert sig0["can_follow"] is False and sig0["can_reopen"] is False and sig0["can_edit_close"] is False
+    assert s0["live_ai"]["latest"]["action"] == "WATCH"
+    assert s0["signal_count"] == 1 and s0["t_count"] == 0
+
+    # 验证只读隔离：实时引擎日期与状态未受任何影响
+    assert e.date == "2026-11-22"
+    assert e.rt["002555"].state == "IDLE"
+    assert e.rt["002555"].signal_count == 0
+    e.close()
+
+
+def test_d036_directional_drift_op_guards_dedup_and_asym_exit(tmp_path, monkeypatch):
+    """D-036 全链路回归：分方向漂移、OP1主跌保护、OP3脱钩修复、同方向参考跟踪防刷屏、正/倒T差异化动态出场与待平重破提醒。"""
+    from quant_orchestrator.watch import exit_rules
+
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    db = journal.conn(tmp_path / "d036.db")
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-11-20")
+    now = datetime(2026, 11, 20, 9, 45, 0)
+    r = e.rt["002555"]
+
+    # 1. 分方向漂移校验：倒T(SELL_T) 价格涨更高（8.71 -> 8.77，+0.69% 有利漂移 <= 1.50%）自动放行，不再误杀
+    r.fired = ["脉冲衰竭"]
+    e.quotes["002555"] = {"最新价": 8.77, "涨停": 9.42, "跌停": 7.70, "时间": "20261120094500"}
+    sid_fav_sell = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "",
+        "verdict": brain.Verdict(action="SELL_T", confidence=82, target_pct=0.011, stop_pct=0.015, reason="脉冲急拉"),
+        "stat": {"n": 4, "win_rate": 1.0}, "row": {"dev": 0.027, "chg": 0.022, "l_chg": -0.03},
+        "trigger_price": 8.71, "asked_at": now - timedelta(seconds=6), "day": "2026-11-20", "elapsed_ms": 5800,
+    }, now)
+    assert r.state == "PENDING" and journal.get_signal(db, sid_fav_sell)["approved"] == 1
+    e.dismiss(sid_fav_sell, now=now + timedelta(seconds=2))
+
+    # 倒T(SELL_T) 不利漂移（8.71 -> 8.65，-0.69% 跌更低追卖 > 0.50%）转软复核预警
+    e.quotes["002555"] = {"最新价": 8.65, "涨停": 9.42, "跌停": 7.70, "时间": "20261120094510"}
+    sid_adv_sell = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "",
+        "verdict": brain.Verdict(action="SELL_T", confidence=82, target_pct=0.011, stop_pct=0.015, reason="脉冲急拉"),
+        "stat": {"n": 4, "win_rate": 1.0}, "row": {"dev": 0.027, "chg": 0.022, "l_chg": -0.03},
+        "trigger_price": 8.71, "asked_at": now + timedelta(seconds=4), "day": "2026-11-20", "elapsed_ms": 5000,
+    }, now + timedelta(seconds=10))
+    assert r.state == "IDLE" and r.verdict["can_force_confirm"] is True
+    assert "超过自动追价上限" in journal.get_signal(db, sid_adv_sell)["ai_note"]
+
+    # 正T(BUY_T) 有利漂移（10.00 -> 9.91，-0.90% 跌更低买更便宜 <= 1.50%）自动放行；极端有利异动（-2.8% > 2.5%）硬作废
+    r.fired = ["急跌错杀"]
+    e.quotes["002555"] = {"最新价": 9.91, "涨停": 11.0, "跌停": 9.0, "时间": "20261120094600"}
+    sid_fav_buy = e.on_verdict(r, {
+        "op": "急跌错杀", "side": "BUY_T", "ctx": "", "raw": "{}", "err": "",
+        "verdict": brain.Verdict(action="BUY_T", confidence=80, target_pct=0.011, stop_pct=0.015, reason="急跌低吸"),
+        "stat": {"n": 4, "win_rate": 0.75}, "row": {"dev": -0.01, "chg": -0.03, "l_chg": -0.02},
+        "trigger_price": 10.00, "asked_at": now + timedelta(seconds=55), "day": "2026-11-20", "elapsed_ms": 4000,
+    }, now + timedelta(seconds=60))
+    assert r.state == "PENDING" and journal.get_signal(db, sid_fav_buy)["approved"] == 1
+    e.dismiss(sid_fav_buy, now=now + timedelta(seconds=62))
+
+    e.quotes["002555"] = {"最新价": 9.72, "涨停": 11.0, "跌停": 9.0, "时间": "20261120094610"}
+    sid_ext_fav = e.on_verdict(r, {
+        "op": "急跌错杀", "side": "BUY_T", "ctx": "", "raw": "{}", "err": "",
+        "verdict": brain.Verdict(action="BUY_T", confidence=80, target_pct=0.011, stop_pct=0.015, reason="急跌低吸"),
+        "stat": {"n": 4, "win_rate": 0.75}, "row": {"dev": -0.01, "chg": -0.03, "l_chg": -0.02},
+        "trigger_price": 10.00, "asked_at": now + timedelta(seconds=65), "day": "2026-11-20", "elapsed_ms": 4000,
+    }, now + timedelta(seconds=70))
+    assert r.verdict["can_force_confirm"] is False
+    assert "风控上限" in journal.get_signal(db, sid_ext_fav)["ai_note"]
+
+    # 2. 同标的同方向活跃参考跟踪防同价位刷屏：44.77 跟踪中，44.80 (+0.07% < 0.50%) 被抑制，45.05 (+0.63%) 或反方向不抑制
+    r.ref_tracks[900] = {"side": "SELL_T", "fill": 44.77, "ref_status": "tracking"}
+    assert e._has_dup_active_ref(r, "SELL_T", 44.80) is True
+    assert e._has_dup_active_ref(r, "SELL_T", 45.05) is False
+    assert e._has_dup_active_ref(r, "BUY_T", 44.80) is False
+    r.ref_tracks[900]["ref_status"] = "stopped"
+    assert e._has_dup_active_ref(r, "SELL_T", 44.80) is False
+
+    # 3. OP3 脱钩穿透修复（evaluate 与 checks 严格一致）
+    row_base = {
+        "datetime": pd.Timestamp("2026-11-20 10:12:00"), "hm": 1012, "day": "2026-11-20",
+        "close": 10.12, "high": 10.15, "low": 10.00, "volume": 1000,
+        "vwap": 10.00, "dev": 0.012, "chg": 0.025, "rsi": 68.0, "speed3": 0.005, "speed5": 0.008,
+        "vol_ratio3": 1.2, "pullback": -0.003, "day_high": 10.15, "ma20_5m": 10.0,
+        "cross_up_vwap": False, "cross_up_ma": False, "stabilized": True,
+        "l_close": 9.8, "l_vwap": 9.9, "l_dev": -0.01, "l_chg": -0.03, "l_rsi": 35.0,
+        "l_speed3": -0.002, "l_speed5": -0.003, "l_vol_ratio3": 0.5, "l_pullback": -0.018,
+        "l_day_high": 10.0, "l_ma20_5m": 9.9, "l_cross_up_vwap": False, "l_cross_up_ma": False, "l_stabilized": False,
+        "e_close": 9.9, "e_vwap": 10.0, "e_dev": -0.01, "e_chg": -0.02, "e_rsi": 40.0,
+        "e_speed3": -0.001, "e_speed5": -0.003, "e_vol_ratio3": 0.8, "e_pullback": -0.01,
+        "e_day_high": 10.0, "e_ma20_5m": 10.0, "e_cross_up_vwap": False, "e_cross_up_ma": False, "e_stabilized": False,
+        "i_close": 10.0, "i_vwap": 10.0, "i_dev": 0.0, "i_chg": -0.01, "i_rsi": 50.0,
+        "i_speed3": 0.0, "i_speed5": 0.0, "i_vol_ratio3": 1.0, "i_pullback": 0.0,
+        "i_day_high": 10.0, "i_ma20_5m": 10.0, "i_cross_up_vwap": False, "i_cross_up_ma": False, "i_stabilized": True,
+        "l_corr": 0.12, "e_corr": 0.05,
+    }
+    th_d = dict(TH, vwap_bias_sell=0.006, vwap_bias_buy=-0.006, rsi_oversold=30)
+    df_op3_block = pd.DataFrame([row_base])
+    ev_b = rules.evaluate(df_op3_block, th_d, cfg, bid_support=True, require_bid=True)
+    chk_b = rules.checks(df_op3_block.iloc[0], th_d, cfg, bid_support=True)["脉冲衰竭"]
+    assert bool(ev_b.iloc[0]["op_脉冲衰竭"]) is False
+    assert all(c["ok"] for c in chk_b) is False  # 双脱钩且 dev=+1.2% < 2.0%，绝不能被无关龙头穿透
+
+    row_indep = dict(row_base, dev=0.024)  # 双脱钩且自身偏离 >= +2.0% -> 放行
+    df_op3_ok = pd.DataFrame([row_indep])
+    ev_ok = rules.evaluate(df_op3_ok, th_d, cfg, bid_support=True, require_bid=True)
+    chk_ok = rules.checks(df_op3_ok.iloc[0], th_d, cfg, bid_support=True)["脉冲衰竭"]
+    assert bool(ev_ok.iloc[0]["op_脉冲衰竭"]) is True
+    assert all(c["ok"] for c in chk_ok) is True
+
+    # 4. OP1 单边主跌保护（大盘 <= -2.0% 禁接飞刀；午盘非脱钩 ETF <= -2.5% 且均线下禁接飞刀；早盘正常放行）
+    row_op1 = dict(
+        row_base, hm=1325, dev=-0.009, chg=-0.035, rsi=22.0, stabilized=True,
+        l_speed3=0.001, l_speed5=0.001, e_close=9.88, e_vwap=10.0, e_chg=-0.030, e_speed3=0.001,
+        i_chg=-0.031, i_speed5=0.001, l_corr=0.65, e_corr=0.75,
+    )
+    df_idx_bad = pd.DataFrame([row_op1])
+    assert bool(rules.evaluate(df_idx_bad, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is False
+    assert all(c["ok"] for c in rules.checks(df_idx_bad.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]) is False
+
+    # 大盘恢复 -1.2%，但午盘 13:25 ETF 深跌 -3.0% 且均线下 → 仍被拦截
+    df_pm_weak = pd.DataFrame([dict(row_op1, i_chg=-0.012)])
+    assert bool(rules.evaluate(df_pm_weak, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is False
+    assert all(c["ok"] for c in rules.checks(df_pm_weak.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]) is False
+
+    # 早盘 09:47 同样 ETF -3.0% 恐慌坑（大盘 -1.2% > -2.0%）→ 正常放行
+    df_am_ok = pd.DataFrame([dict(row_op1, hm=947, i_chg=-0.012)])
+    assert bool(rules.evaluate(df_am_ok, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is True
+    assert all(c["ok"] for c in rules.checks(df_am_ok.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]) is True
+
+    # 5. 正/倒T差异化动态出场 + 改挂让幅收窄 + EXIT_PENDING 重破原预挂止盈价去重提醒
+    t0 = datetime(2026, 11, 20, 9, 53, 0)
+    pos_b = exit_rules.init_position_state(
+        sid=501, code="002555", side="BUY_T", op="急跌错杀", fill=13.90, shares=700,
+        target=14.05, stop=13.69, cost_pct=0.00155, cfg=cfg, now=t0,
+    )
+    pos_s = exit_rules.init_position_state(
+        sid=502, code="002714", side="SELL_T", op="脉冲衰竭", fill=44.77, shares=400,
+        target=44.46, stop=45.26, cost_pct=0.00152, cfg=cfg, now=t0, tp_sl_tier="low_amp",
+    )
+    assert pos_b["arm_pct"] > 0.0085  # BUY_T 80%×1.08% = +0.86%
+    assert pos_s["arm_pct"] == pytest.approx(0.0050, abs=1e-4)  # SELL_T low_amp min 0.50%
+    # 10:42 涨到 14.00 (+0.72%) 正T不急于锁死；10:45 冲到 14.03 (+0.94%) 才锁保本
+    exit_rules.evaluate_position(pos_b, 14.00, None, {"speed3": 0.001, "rsi": 55}, cfg, datetime(2026, 11, 20, 10, 42, 0), name="三七互娱")
+    assert pos_b["breakeven_armed"] is False
+    exit_rules.evaluate_position(pos_b, 14.03, None, {"speed3": 0.001, "rsi": 55}, cfg, datetime(2026, 11, 20, 10, 45, 0), name="三七互娱")
+    assert pos_b["breakeven_armed"] is True
+    # 停滞 3 分钟（10:48）对正T(5分钟门槛)不催改挂；停滞 6 分钟（10:51）触发改挂，且建议价贴高点让幅<=0.15%（>=14.00，不再砍到13.97）
+    ev_3m = exit_rules.evaluate_position(pos_b, 13.97, {"五档": {"买": [[13.97, 50]], "卖": [[13.98, 50]]}}, {"speed3": -0.001, "rsi": 45}, cfg, datetime(2026, 11, 20, 10, 48, 0), name="三七互娱")
+    assert not any(x["key"] == "AMEND_NEAR_HIGH" for x in ev_3m["events"])
+    ev_6m = exit_rules.evaluate_position(pos_b, 13.97, {"五档": {"买": [[13.97, 50]], "卖": [[13.98, 50]]}}, {"speed3": -0.001, "rsi": 45}, cfg, datetime(2026, 11, 20, 10, 51, 0), name="三七互娱")
+    assert any(x["key"] == "AMEND_NEAR_HIGH" for x in ev_6m["events"])
+    assert pos_b["suggested_hang"] >= 14.00
+
+    # 进入 EXIT_PENDING 后，现价重破原预挂止盈价 14.05 -> 补发一次 PENDING_HIT_TARGET 去重提醒
+    pos_b["pending_close"] = {"reason": "保护止盈", "trigger_price": 13.94, "at": "2026-11-20 10:52:14"}
+    ev_rehit = exit_rules.evaluate_position(pos_b, 14.08, None, {}, cfg, datetime(2026, 11, 20, 11, 18, 0), name="三七互娱")
+    assert any(x["key"] == "PENDING_HIT_TARGET" for x in ev_rehit["events"])
+    ev_rehit2 = exit_rules.evaluate_position(pos_b, 14.12, None, {}, cfg, datetime(2026, 11, 20, 11, 20, 0), name="三七互娱")
+    assert not ev_rehit2["events"]  # 严格去重，不重复刷屏
+    e.close()
+
+
+def test_d038_direct_http_minute_guards_op3_reentry_and_judge_prompt(tmp_path, monkeypatch):
+    """D-038 全链路回归：直连绕过过期代理、盘外错峰与盘后停拉、5并发分时、OP3防早盘旧高/主升逆势、同向止损当日锁仓与裁判提示词纠偏。"""
+    import urllib.request
+    from urllib.error import URLError
+    from quant_orchestrator.adapters import tencent_spot as tspot
+
+    # 1. tencent_spot._DIRECT_OPENER 强制空代理（build_opener(ProxyHandler({})) 不注册任何 ProxyHandler，绝不继承系统代理缓存）
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in tspot._DIRECT_OPENER.handlers)
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b"ok_direct"
+
+    called_urls = []
+    monkeypatch.setattr(tspot._DIRECT_OPENER, "open", lambda req, timeout=5: called_urls.append(req.full_url) or _FakeResp())
+    assert tspot._http_get("https://qt.gtimg.cn/q=sz002555", timeout=3) == "ok_direct"
+    assert called_urls == ["https://qt.gtimg.cn/q=sz002555"]
+
+    # 2. 分钟线收敛至 5 并发防腾讯瞬时限频；盘外行情失败推进 last_quote 降频；15:05 盘后终盘已齐停止无效拉分时
+    assert eng.MINUTE_FETCH_WORKERS == 5
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    db = journal.conn(tmp_path / "d038.db")
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-11-23")
+    e.trading_day = True
+    e.last_quote = 0.0
+    e.last_minutes = 0.0
+    e.eod_done = "2026-11-23"
+    min_calls = []
+    monkeypatch.setattr(e, "fetch_quotes", lambda: (_ for _ in ()).throw(URLError("proxy refused")))
+    monkeypatch.setattr(e, "fetch_minutes", lambda: min_calls.append(1) or {})
+    e.tick(datetime(2026, 11, 23, 19, 30, 0))
+    assert e.last_quote > 0  # 盘外失败已推进 last_quote，避免每 3s 空转刷屏
+    assert min_calls == []   # 15:05 后对账已完成，不再无效拉取实时分时
+
+    # 3. OP3 护栏 H1c（仅凭龙头旧高回落时，关联 ETF 5 分钟急拉 > +0.20% 拦截；ETF 脱钩或不急拉放行）
+    th_d = dict(TH, vwap_bias_sell=0.006, vwap_bias_buy=-0.006, rsi_oversold=30)
+    row_base = {
+        "datetime": pd.Timestamp("2026-11-23 13:24:00"), "hm": 1324, "day": "2026-11-23",
+        "close": 3.39, "high": 3.40, "low": 3.38, "volume": 1000,
+        "vwap": 3.31, "dev": 0.024, "chg": 0.005, "rsi": 82.0, "speed3": 0.008, "speed5": 0.012,
+        "vol_ratio3": 1.5, "pullback": -0.0024, "day_high": 3.40, "ma20_5m": 3.30,
+        "cross_up_vwap": False, "cross_up_ma": False, "stabilized": True,
+        "l_close": 900.0, "l_vwap": 895.0, "l_dev": 0.005, "l_chg": -0.008, "l_rsi": 60.0,
+        "l_speed3": 0.005, "l_speed5": 0.007, "l_vol_ratio3": 1.2, "l_pullback": -0.013,
+        "l_day_high": 912.0, "l_ma20_5m": 890.0, "l_cross_up_vwap": False, "l_cross_up_ma": False, "l_stabilized": True,
+        "e_close": 0.81, "e_vwap": 0.79, "e_dev": 0.020, "e_chg": -0.001, "e_rsi": 75.0,
+        "e_speed3": 0.006, "e_speed5": 0.0099, "e_vol_ratio3": 1.1, "e_pullback": -0.002,
+        "e_day_high": 0.812, "e_ma20_5m": 0.79, "e_cross_up_vwap": False, "e_cross_up_ma": False, "e_stabilized": True,
+        "i_close": 1200.0, "i_vwap": 1190.0, "i_dev": 0.008, "i_chg": -0.010, "i_rsi": 65.0,
+        "i_speed3": 0.005, "i_speed5": 0.010, "i_vol_ratio3": 1.0, "i_pullback": -0.002,
+        "i_day_high": 1205.0, "i_ma20_5m": 1190.0, "i_cross_up_vwap": False, "i_cross_up_ma": False, "i_stabilized": True,
+        "l_corr": 0.77, "e_corr": 0.89,
+    }
+    df_h1c_blk = pd.DataFrame([row_base])
+    assert bool(rules.evaluate(df_h1c_blk, th_d, cfg).iloc[0]["op_脉冲衰竭"]) is False
+    chk_h1c = rules.checks(df_h1c_blk.iloc[0], th_d, cfg)["脉冲衰竭"]
+    assert all(c["ok"] for c in chk_h1c) is False
+    assert any("ETF急拉忽略旧高回落" in c["shown"] for c in chk_h1c)
+
+    # ETF 5 分回落至 +0.10% (<= +0.20%) 或 ETF 脱钩 (e_corr=0.10) -> 正常放行
+    df_h1c_ok = pd.DataFrame([dict(row_base, e_speed5=0.001)])
+    assert bool(rules.evaluate(df_h1c_ok, th_d, cfg).iloc[0]["op_脉冲衰竭"]) is True
+    assert all(c["ok"] for c in rules.checks(df_h1c_ok.iloc[0], th_d, cfg)["脉冲衰竭"]) is True
+    df_h1c_dec = pd.DataFrame([dict(row_base, e_corr=0.10)])
+    assert bool(rules.evaluate(df_h1c_dec, th_d, cfg).iloc[0]["op_脉冲衰竭"]) is True
+    assert all(c["ok"] for c in rules.checks(df_h1c_dec.iloc[0], th_d, cfg)["脉冲衰竭"]) is True
+
+    # 4. OP3 护栏 H2c（强联动板块大涨 e_chg >= +2.0% 且底仓落后龙头 >= +1.5%，即使 ETF 5 分微负也禁逆势倒T）
+    row_h2c = dict(row_base, chg=0.0066, l_chg=0.0417, l_pullback=-0.004, e_chg=0.0231, e_speed5=-0.0023)
+    df_h2c_blk = pd.DataFrame([row_h2c])
+    assert bool(rules.evaluate(df_h2c_blk, th_d, cfg).iloc[0]["op_脉冲衰竭"]) is False
+    chk_h2c = rules.checks(df_h2c_blk.iloc[0], th_d, cfg)["脉冲衰竭"]
+    assert all(c["ok"] for c in chk_h2c) is False
+    assert any("禁逆势倒T" in c["shown"] for c in chk_h2c)
+
+    # 板块涨幅未达 +2.0% 或底仓未明显落后 -> 正常放行
+    df_h2c_ok = pd.DataFrame([dict(row_h2c, e_chg=0.015)])
+    assert bool(rules.evaluate(df_h2c_ok, th_d, cfg).iloc[0]["op_脉冲衰竭"]) is True
+    assert all(c["ok"] for c in rules.checks(df_h2c_ok.iloc[0], th_d, cfg)["脉冲衰竭"]) is True
+
+    # 5. 同标的同方向止损后当日禁再开（反方向放行；重启后仍从数据库恢复锁定）
+    r = e.rt["002555"]
+    assert e._is_same_side_sl_blocked(r, "SELL_T") is False
+    sid = journal.add_signal(
+        db,
+        ts="2026-11-23 13:29:43", date="2026-11-23", code="002555", name="三七互娱",
+        op="脉冲衰竭", side="SELL_T", price=14.09, target=13.94, stop=14.26,
+        valid_until="2026-11-23 13:32:43", ai_action="SELL_T", ai_score=76, approved=1,
+        state="未确认", shares=1300, cost_pct=0.00152,
+        exit_meta_json=json.dumps({"_kind": "ref", "is_reference": True, "ref_status": "ended", "ref_result": "止损"}),
+    )
+    assert sid > 0
+    r.ref_tracks[sid] = {"side": "SELL_T", "fill": 14.09, "ref_status": "ended", "ref_result": "止损"}
+    assert e._is_same_side_sl_blocked(r, "SELL_T") is True
+    assert e._is_same_side_sl_blocked(r, "BUY_T") is False
+    # 模拟同日重启：new_day 从 DB 恢复 ref_result=="止损" 后依然锁定 SELL_T
+    e2 = eng.Engine(cfg, db=db)
+    e2.new_day("2026-11-23")
+    assert e2._is_same_side_sl_blocked(e2.rt["002555"], "SELL_T") is True
+    assert e2._is_same_side_sl_blocked(e2.rt["002555"], "BUY_T") is False
+    e2.close()
+    e.close()
+
+    # 6. 正式裁判提示词纠偏：包含逆势逼空警示与评分分档纪律，且不出现未经核实的高胜率宣称
+    assert "主升浪/深V加速逼空" in brain.SYSTEM_PROMPT
+    assert "严禁机械把“高偏离+高RSI”等同于 80+ 高分" in brain.SYSTEM_PROMPT
+    assert ">90%" not in brain.SYSTEM_PROMPT
+
+
+
 
 
 

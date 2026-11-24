@@ -1,6 +1,216 @@
 (() => {
   "use strict";
 
+  const THEME_KEY = "qo_theme";
+
+  function currentTheme() {
+    const t = document.documentElement.getAttribute("data-theme");
+    return t === "titanium" ? "titanium" : "light";
+  }
+
+  function getChartPalette(theme = currentTheme()) {
+    if (theme === "titanium") {
+      return {
+        textColor: "#989aa3",
+        gridVert: "rgba(255, 255, 255, 0.05)",
+        gridHorz: "rgba(255, 255, 255, 0.062)",
+        border: "rgba(255, 255, 255, 0.09)",
+        crosshair: "rgba(255, 255, 255, 0.32)",
+        crosshairLabelBg: "#383b43",
+        vwap: "#ffd644",
+        leader: "#5ac8fa",
+        etf: "#c58af9",
+        index: "#ffa348",
+        ma: "#989aa3",
+        bandBuy: "rgba(255, 69, 88, 0.55)",
+        bandSell: "rgba(0, 217, 126, 0.52)",
+        preAuction: "#ffd644",
+        upLine: "#ff4558",
+        upTop: "rgba(255, 69, 88, 0.20)",
+        upBottom: "rgba(255, 69, 88, 0.01)",
+        downLine: "#00d97e",
+        downTop: "rgba(0, 217, 126, 0.18)",
+        downBottom: "rgba(0, 217, 126, 0.01)",
+        volUp: "rgba(255, 69, 88, 0.52)",
+        volDown: "rgba(0, 217, 126, 0.45)",
+        prevClose: "rgba(255, 255, 255, 0.22)",
+        ringIdle: "rgba(255, 255, 255, 0.28)",
+        condIdle: "rgba(255, 255, 255, 0.22)",
+      };
+    }
+    return {
+      textColor: "#6e6e73",
+      gridVert: "rgba(0, 0, 0, 0.05)",
+      gridHorz: "rgba(0, 0, 0, 0.065)",
+      border: "rgba(0, 0, 0, 0.085)",
+      crosshair: "rgba(0, 0, 0, 0.28)",
+      crosshairLabelBg: "#1d1d1f",
+      vwap: "#d48800",
+      leader: "#0071e3",
+      etf: "#8944ab",
+      index: "#d96b00",
+      ma: "#86868b",
+      bandBuy: "rgba(223, 36, 56, 0.55)",
+      bandSell: "rgba(0, 158, 85, 0.55)",
+      preAuction: "#d48800",
+      upLine: "#df2438",
+      upTop: "rgba(223, 36, 56, 0.16)",
+      upBottom: "rgba(223, 36, 56, 0.008)",
+      downLine: "#009e55",
+      downTop: "rgba(0, 158, 85, 0.14)",
+      downBottom: "rgba(0, 158, 85, 0.008)",
+      volUp: "rgba(223, 36, 56, 0.42)",
+      volDown: "rgba(0, 158, 85, 0.36)",
+      prevClose: "rgba(0, 0, 0, 0.20)",
+      ringIdle: "rgba(0, 0, 0, 0.20)",
+      condIdle: "rgba(0, 0, 0, 0.16)",
+    };
+  }
+
+  function layerColor(key, theme = currentTheme()) {
+    const p = getChartPalette(theme);
+    if (key === "vwap") return p.vwap;
+    if (key === "leader") return p.leader;
+    if (key === "etf") return p.etf;
+    if (key === "ma") return p.ma;
+    if (key === "index") return p.index;
+    return p.ma;
+  }
+
+  function initTheme() {
+    let saved = "light";
+    try {
+      const v = localStorage.getItem(THEME_KEY);
+      if (v === "titanium" || v === "light") saved = v;
+    } catch (_) {}
+    document.documentElement.setAttribute("data-theme", saved);
+    syncThemeButton(saved);
+  }
+
+  function syncThemeButton(theme) {
+    const lbl = document.getElementById("theme-label");
+    if (lbl) lbl.textContent = theme === "titanium" ? "浅瓷白" : "午夜钛";
+    const btn = document.getElementById("btn-theme");
+    if (btn) btn.setAttribute("aria-pressed", String(theme === "titanium"));
+  }
+
+  let themeFadeTimer = null;
+
+  function setTheme(theme) {
+    const next = theme === "titanium" ? "titanium" : "light";
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduced) {
+      document.documentElement.classList.add("theme-transitioning");
+      clearTimeout(themeFadeTimer);
+      themeFadeTimer = setTimeout(() => {
+        document.documentElement.classList.remove("theme-transitioning");
+      }, 270);
+      const btn = document.getElementById("btn-theme");
+      if (btn) {
+        btn.classList.remove("theme-spinning");
+        void btn.offsetWidth;
+        btn.classList.add("theme-spinning");
+        setTimeout(() => btn.classList.remove("theme-spinning"), 300);
+      }
+    }
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+    syncThemeButton(next);
+    if (chartCtrl && typeof chartCtrl.applyTheme === "function") {
+      chartCtrl.applyTheme();
+    }
+    if (app.data) renderAll();
+    syncAllLiquidIndicators(true);
+  }
+
+  /* Liquid Glass Sliding Pill Indicator (In-Place Control Feedback, D-033) */
+  const liquidThumbState = new WeakMap();
+
+  function syncLiquidIndicator(container, opts = {}) {
+    if (!container || !container.isConnected || container.offsetWidth === 0 || container.offsetHeight === 0) return;
+    const activeSel = opts.selector || ".active, [aria-current='page']";
+    const active = container.querySelector(activeSel);
+    let thumb = container.querySelector(":scope > .seg-thumb");
+    if (!active || active.offsetWidth === 0) {
+      if (thumb) thumb.style.opacity = "0";
+      return;
+    }
+    const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    const isUnderline = Boolean(opts.underline);
+    container.classList.add("has-liquid-thumb");
+    if (isUnderline) container.classList.add("liquid-underline");
+
+    let x, y, w, h;
+    if (active.offsetParent === container) {
+      x = active.offsetLeft;
+      y = isUnderline ? container.clientHeight - 2 : active.offsetTop;
+      w = active.offsetWidth;
+      h = isUnderline ? 2 : active.offsetHeight;
+    } else {
+      const cs = getComputedStyle(container);
+      const bl = parseFloat(cs.borderLeftWidth) || 0;
+      const bt = parseFloat(cs.borderTopWidth) || 0;
+      const cr = container.getBoundingClientRect();
+      const ar = active.getBoundingClientRect();
+      x = Math.round((ar.left - cr.left - bl) * 10) / 10;
+      y = isUnderline
+        ? Math.round((container.clientHeight - 2) * 10) / 10
+        : Math.round((ar.top - cr.top - bt) * 10) / 10;
+      w = Math.round(ar.width * 10) / 10;
+      h = isUnderline ? 2 : Math.round(ar.height * 10) / 10;
+    }
+
+    const prev = liquidThumbState.get(container);
+    const createdNow = !thumb;
+    if (!thumb) {
+      thumb = document.createElement("span");
+      thumb.className = isUnderline ? "seg-thumb underline" : "seg-thumb";
+      thumb.setAttribute("aria-hidden", "true");
+      container.prepend(thumb);
+    }
+
+    const applyRect = (r) => {
+      thumb.style.opacity = "1";
+      thumb.style.width = `${r.w}px`;
+      thumb.style.height = `${r.h}px`;
+      if (!isUnderline) thumb.style.borderRadius = getComputedStyle(active).borderRadius;
+      thumb.style.transform = `translate3d(${r.x}px, ${r.y}px, 0)`;
+    };
+
+    const target = { x, y, w, h };
+    const moved = !prev
+      || Math.abs(prev.x - target.x) > 0.5
+      || Math.abs(prev.y - target.y) > 0.5
+      || Math.abs(prev.w - target.w) > 0.5
+      || Math.abs(prev.h - target.h) > 0.5;
+    if (reduced || opts.instant || !prev || (createdNow && !moved)) {
+      thumb.classList.add("no-anim");
+      applyRect(target);
+      void thumb.offsetWidth;
+      thumb.classList.remove("no-anim");
+    } else if (createdNow && prev) {
+      // Container was rebuilt via innerHTML (e.g. #op-tabs / #settings-period-tabs): glide from previous thumb!
+      thumb.classList.add("no-anim");
+      applyRect(prev);
+      void thumb.offsetWidth;
+      thumb.classList.remove("no-anim");
+      requestAnimationFrame(() => applyRect(target));
+    } else {
+      applyRect(target);
+    }
+    liquidThumbState.set(container, target);
+  }
+
+  function syncAllLiquidIndicators(instant = false) {
+    syncLiquidIndicator($("chart-mode-switch"), { instant });
+    syncLiquidIndicator($("op-tabs"), { instant });
+    syncLiquidIndicator($("report-range"), { instant });
+    syncLiquidIndicator($("settings-period-tabs"), { instant });
+    syncLiquidIndicator($("settings-tabs"), { instant });
+    syncLiquidIndicator($("hist-mode-bar"), { instant });
+    syncLiquidIndicator($("hist-tabs"), { instant, underline: true });
+  }
+
   const STATE_LABELS = {
     IDLE: "等待信号",
     PENDING: "待确认成交",
@@ -44,6 +254,7 @@
 
   const app = {
     data: null,
+    liveData: null,
     selectedCode: localStorage.getItem("quant_t0_code") || null,
     focusedOp: "急跌错杀",
     chartMode: localStorage.getItem("quant_t0_chart_mode") || "price",
@@ -72,6 +283,16 @@
     domSigs: {},
     historyPreview: null,
     historyPreviewLoading: false,
+    replay: {
+      date: null,
+      data: null,
+      days: [],
+      daysLoadedAt: 0,
+      loading: false,
+      seq: 0,
+      open: false,
+      cache: {},
+    },
     history: { date: "", code: "", tab: "shadow", mode: "auto", data: null },
     report: { range: "all", data: null, text: "", loading: false, seq: 0, digest: null, digestDate: "" },
   };
@@ -242,7 +463,7 @@
         <div class="calc-preview-row mono">
           <span><b>${p.lots}手</b> (${p.shares}股) · 约 ¥${Math.round(p.notional).toLocaleString("zh-CN")}</span>
           <span>${feeLbl} <b>¥${p.totalFee.toFixed(1)}</b> (${(p.costPct * 100).toFixed(2)}%)</span>
-          <span>真实保本 <b style="color:#fcd34d;">¥${fpxCode(p.breakevenPx, code)}</b> <small style="color:var(--text-mute)">(${p.buy ? "涨至" : "跌至"} ¥${fpxCode(p.armPx, code)} 锁保本)</small></span>
+          <span>真实保本 <b style="color:var(--amber);">¥${fpxCode(p.breakevenPx, code)}</b> <small style="color:var(--text-mute)">(${p.buy ? "涨至" : "跌至"} ¥${fpxCode(p.armPx, code)} 锁保本)</small></span>
         </div>
         <div class="calc-preview-row mono">
           <span>预挂止盈 <b class="up">¥${fpxCode(p.effHang, code)}</b> (${(p.effTpGross * 100 >= 0 ? "+" : "")}${(p.effTpGross * 100).toFixed(2)}% · 扣费净赚 <b class="${cls(p.tpNetYuan)}">${tpYuanStr}</b> / ${tpPctSign}${(p.tpNetPct * 100).toFixed(2)}%)</span>
@@ -357,17 +578,18 @@
     const chg = stock?.chart_preview
       ? (barChg !== null ? barChg : (quoteChange !== null ? quoteChange : quoteChg))
       : (quoteChange !== null ? quoteChange : (barChg !== null ? barChg : quoteChg));
+    const pal = getChartPalette();
     if (finite(chg) && chg < -1e-6) {
       return {
-        line: "#00DC82",
-        top: "rgba(0, 220, 130, 0.20)",
-        bottom: "rgba(0, 220, 130, 0.01)",
+        line: pal.downLine,
+        top: pal.downTop,
+        bottom: pal.downBottom,
       };
     }
     return {
-      line: "#FF3B4E",
-      top: "rgba(255, 59, 78, 0.22)",
-      bottom: "rgba(255, 59, 78, 0.01)",
+      line: pal.upLine,
+      top: pal.upTop,
+      bottom: pal.upBottom,
     };
   }
 
@@ -531,6 +753,7 @@
       this.stock = null;
       this.hoveredTime = null;
       this.lastCode = null;
+      this.lastDay = null;
       this.lastMode = null;
       this.hadData = false;
 
@@ -574,25 +797,26 @@
     }
 
     _initEngine() {
+      const pal = getChartPalette();
       if (typeof window.LightweightCharts !== "undefined") {
         this._clampingRange = false;
         this.lwChart = window.LightweightCharts.createChart(this.host, {
           autoSize: true,
           layout: {
             background: { color: "transparent" },
-            textColor: "#b7c7db",
-            fontFamily: "ui-monospace, 'Cascadia Mono', Consolas, monospace",
+            textColor: pal.textColor,
+            fontFamily: "'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace",
             fontSize: 11,
             attributionLogo: false,
           },
           grid: {
-            vertLines: { color: "rgba(109, 143, 187, 0.13)" },
-            horzLines: { color: "rgba(109, 143, 187, 0.15)" },
+            vertLines: { color: pal.gridVert },
+            horzLines: { color: pal.gridHorz },
           },
           crosshair: {
             mode: window.LightweightCharts.CrosshairMode.Normal,
-            vertLine: { color: "rgba(171, 201, 243, 0.66)", width: 1, style: 2, labelBackgroundColor: "#344d6e" },
-            horzLine: { color: "rgba(171, 201, 243, 0.66)", width: 1, style: 2, labelBackgroundColor: "#344d6e" },
+            vertLine: { color: pal.crosshair, width: 1, style: 2, labelBackgroundColor: pal.crosshairLabelBg },
+            horzLine: { color: pal.crosshair, width: 1, style: 2, labelBackgroundColor: pal.crosshairLabelBg },
           },
           handleScale: {
             mouseWheel: true,
@@ -606,12 +830,12 @@
             vertTouchDrag: false,
           },
           rightPriceScale: {
-            borderColor: "rgba(255, 255, 255, 0.08)",
-            minimumWidth: 66,
-            scaleMargins: { top: 0.08, bottom: 0.24 },
+            borderColor: pal.border,
+            minimumWidth: 68,
+            scaleMargins: { top: 0.13, bottom: 0.25 },
           },
           timeScale: {
-            borderColor: "rgba(255, 255, 255, 0.08)",
+            borderColor: pal.border,
             minimumHeight: 30,
             timeVisible: true,
             secondsVisible: false,
@@ -637,7 +861,7 @@
         this.lwChart.priceScale("").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
 
         this.lwSeries.index = this.lwChart.addLineSeries({
-          color: "rgba(251, 146, 60, 0.68)",
+          color: pal.index,
           lineWidth: 1.0,
           lineStyle: 0,
           crosshairMarkerVisible: false,
@@ -645,7 +869,7 @@
           priceLineVisible: false,
         });
         this.lwSeries.ma = this.lwChart.addLineSeries({
-          color: "rgba(148, 163, 184, 0.65)",
+          color: pal.ma,
           lineWidth: 1.0,
           lineStyle: 0,
           crosshairMarkerVisible: false,
@@ -653,7 +877,7 @@
           priceLineVisible: false,
         });
         this.lwSeries.etf = this.lwChart.addLineSeries({
-          color: "rgba(192, 132, 252, 0.72)",
+          color: pal.etf,
           lineWidth: 1.05,
           lineStyle: 0,
           crosshairMarkerVisible: false,
@@ -661,23 +885,23 @@
           priceLineVisible: false,
         });
         this.lwSeries.leader = this.lwChart.addLineSeries({
-          color: "rgba(56, 189, 248, 0.90)",
-          lineWidth: 1.2,
+          color: pal.leader,
+          lineWidth: 1.25,
           lineStyle: 0,
           crosshairMarkerRadius: 3,
           lastValueVisible: false,
           priceLineVisible: false,
         });
         this.lwSeries.vwap = this.lwChart.addLineSeries({
-          color: "#FFE042",
-          lineWidth: 1.45,
+          color: pal.vwap,
+          lineWidth: 1.5,
           lineStyle: 0,
           crosshairMarkerRadius: 3.5,
           lastValueVisible: true,
           priceLineVisible: false,
         });
         this.lwSeries.bandBuy = this.lwChart.addLineSeries({
-          color: "rgba(244, 63, 94, 0.58)",
+          color: pal.bandBuy,
           lineWidth: 1,
           lineStyle: 2,
           crosshairMarkerVisible: false,
@@ -685,7 +909,7 @@
           priceLineVisible: false,
         });
         this.lwSeries.bandSell = this.lwChart.addLineSeries({
-          color: "rgba(16, 185, 129, 0.58)",
+          color: pal.bandSell,
           lineWidth: 1,
           lineStyle: 2,
           crosshairMarkerVisible: false,
@@ -693,7 +917,7 @@
           priceLineVisible: false,
         });
         this.lwSeries.preAuction = this.lwChart.addLineSeries({
-          color: "#FBBF24",
+          color: pal.preAuction,
           lineWidth: 1.8,
           lineStyle: 2,
           crosshairMarkerRadius: 3,
@@ -702,10 +926,10 @@
         });
 
         this.lwSeries.stock = this.lwChart.addAreaSeries({
-          lineColor: "#FF3B4E",
-          lineWidth: 1.8,
-          topColor: "rgba(255, 59, 78, 0.20)",
-          bottomColor: "rgba(255, 59, 78, 0.01)",
+          lineColor: pal.upLine,
+          lineWidth: 2.0,
+          topColor: pal.upTop,
+          bottomColor: pal.upBottom,
           crosshairMarkerRadius: 4,
           lastValueVisible: true,
           priceLineVisible: false,
@@ -975,6 +1199,7 @@
       }
 
       if (Boolean(app.layers.volume) && this.volStats?.maxVol > 0 && plotH >= 120) {
+        this._lastPlotW = plotW;
         const volTop = plotH * 0.82;
         const volH = plotH - volTop;
         const peakLbl = plotW < 340 ? `峰 ${fmtShou(this.volStats.maxVol)}` : `峰值 ${fmtShou(this.volStats.maxVol)}`;
@@ -999,12 +1224,17 @@
 
     _volReadoutInner(pt, isHover) {
       if (!pt) return "";
-      const tag = isHover ? "悬停" : (this.stock?.chart_preview ? "回看" : "最新");
+      const tag = isHover ? "悬停" : ((this.stock?.chart_preview || app.data?.replay_mode) ? "回看" : "最新");
       const lotTxt = fmtShou(pt.vol);
       const amtTxt = fmtBarAmt(pt.vol, pt.p);
       const ratio = this._barVolRatio(pt);
-      const ratioHtml = ratio !== null ? ` · 均量<b>${ratio.toFixed(1)}x</b>` : "";
       const dirCls = pt.up ? "up" : "down";
+      const narrow = (this._lastPlotW || this.host?.clientWidth || 640) < 420;
+      if (narrow) {
+        const rShort = ratio !== null ? ` · <b>${ratio.toFixed(1)}x</b>` : "";
+        return `${fmtTime(pt.t)} · <b class="${dirCls}">${lotTxt}</b>${amtTxt !== "--" ? ` · ${amtTxt}` : ""}${rShort}`;
+      }
+      const ratioHtml = ratio !== null ? ` · 均量<b>${ratio.toFixed(1)}x</b>` : "";
       return `量能 ${tag} ${fmtTime(pt.t)} · <b class="${dirCls}">${lotTxt}</b>${amtTxt !== "--" ? ` · ${amtTxt}` : ""}${ratioHtml}`;
     }
 
@@ -1076,20 +1306,28 @@
 
       const isPct = app.chartMode === "pct";
       const empty = this.bars.length === 0;
+      if (empty) {
+        this.emptyEl.textContent = app.data?.replay_mode
+          ? `该标的在 ${app.data?.date || ""} 暂无本地分时记录`
+          : "等待分时数据…";
+      }
       this.emptyEl.classList.toggle("hidden", !empty);
 
+      const curDay = app.data?.date || stock?.preview_date || "";
       const codeChanged = this.lastCode !== stock?.code;
+      const dayChanged = this.lastDay !== curDay;
       const modeChanged = this.lastMode !== app.chartMode;
       const becameNonEmpty = !this.hadData && !empty;
-      if (codeChanged) {
+      if (codeChanged || dayChanged) {
         this.hoveredTime = null;
         this._hideTooltip();
       }
       this.lastCode = stock?.code || null;
+      this.lastDay = curDay;
       this.lastMode = app.chartMode;
       this.hadData = !empty;
 
-      if (codeChanged || empty) {
+      if (codeChanged || dayChanged || empty) {
         this._resetTouchDetailInteraction();
       } else if (this.touchDetailTime !== null) {
         const pinned = this.barMap.get(this.touchDetailTime);
@@ -1097,7 +1335,7 @@
         else this._resetTouchDetailInteraction();
       }
 
-      if (codeChanged) this.awaitingSeries = true;
+      if (codeChanged || dayChanged) this.awaitingSeries = true;
       const startSeries = this.awaitingSeries && !empty;
       if (startSeries) this.awaitingSeries = false;
 
@@ -1105,18 +1343,18 @@
       const lastB = this._latestBar();
       const th = stock?.thresholds || {};
       const chartSig = JSON.stringify([
-        stock?.code, app.chartMode, app.data?.phase, stock?.chart_preview, stock?.preview_date,
+        stock?.code, curDay, Boolean(app.data?.replay_mode), app.chartMode, app.data?.phase, stock?.chart_preview, stock?.preview_date,
         this.bars.length, this.timelineSlots.length, firstB?.t, firstB?.p,
         lastB?.t, lastB?.p, lastB?.chg, lastB?.v, lastB?.vol, lastB?.vc, lastB?.lc,
         stock?.quote?.["最新价"], stock?.quote?.["涨跌幅"], stock?.quote?.["昨收"],
         th.vwap_bias_buy, th.vwap_bias_sell,
-        (stock?.signals || []).length, stock?.pending?.id, stock?.position?.id,
+        (stock?.signals || []).length, (stock?.preview_signals || []).length, stock?.pending?.id, stock?.position?.id,
         stock?.position?.target, stock?.position?.hang_price, stock?.position?.stop,
         stock?.position?.active_stop, stock?.position?.suggested_hang, stock?.position?.mode,
         stock?.position?.breakeven_armed, stock?.position?.overnight_notified,
         (stock?.overnight_positions || []).map((x) => `${x.id}:${x.hang_price ?? x.target}:${x.active_stop ?? x.overnight_stop}`).join(","),
       ]);
-      if (!startSeries && !codeChanged && !modeChanged && !becameNonEmpty && !slotsChanged && this.lastChartSig === chartSig) {
+      if (!startSeries && !codeChanged && !dayChanged && !modeChanged && !becameNonEmpty && !slotsChanged && this.lastChartSig === chartSig) {
         return;
       }
       // Restore native paint before installing another symbol or a newer tick.
@@ -1176,11 +1414,12 @@
             ));
             ser.setData(stockSeriesData);
           } else if (def.isVol) {
+            const pal = getChartPalette();
             ser.setData(
               this.bars.map((b) => ({
                 time: b.t,
                 value: finite(b.vol) ? b.vol : 0,
-                color: b.up ? "rgba(255, 59, 78, 0.58)" : "rgba(0, 220, 130, 0.50)",
+                color: b.up ? pal.volUp : pal.volDown,
               }))
             );
           } else {
@@ -1207,7 +1446,7 @@
         this._updateMarkers(stock);
         this._updatePriceLines(stock, isPct);
         this._syncMinBarSpacing();
-        if (codeChanged || modeChanged || becameNonEmpty || slotsChanged) {
+        if (codeChanged || dayChanged || modeChanged || becameNonEmpty || slotsChanged) {
           this.fit();
         } else {
           requestAnimationFrame(() => this._renderZones());
@@ -1237,18 +1476,31 @@
         this.lwSeries.stock.setMarkers([]);
         return;
       }
+      const sigList = (stock?.signals && stock.signals.length)
+        ? stock.signals
+        : (stock?.preview_signals || []);
+      const dayBase = this._dayBaseSec();
       const markers = [];
-      for (const s of stock?.signals || []) {
+      for (const s of sigList) {
         const hhmm = String(s.ts || "").slice(11, 16);
-        const match = this.bars.find((b) => fmtTime(b.t) === hhmm);
+        let match = this.bars.find((b) => fmtTime(b.t) === hhmm);
+        if (!match && dayBase !== null && /^\d{2}:\d{2}$/.test(hhmm)) {
+          const targetSec = dayBase + (Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5))) * 60;
+          const nearest = this._findBar(targetSec);
+          if (nearest && Math.abs(nearest.t - targetSec) <= 180) match = nearest;
+        }
         if (!match) continue;
         const buy = s.side === "BUY_T";
+        const isRuleOnly = Boolean(s.rule_only || s.ai_action === "RULE_HIT");
+        const labelTxt = isRuleOnly
+          ? `${s.op}(规则${s.v_result ? `·${s.v_result}` : ""})`
+          : `${s.op}${s.approved ? (s.ai_score ? ` ${s.ai_score}分` : "") : "(拒)"}`;
         markers.push({
           time: match.t,
           position: buy ? "belowBar" : "aboveBar",
           color: s.approved ? (buy ? "#FF4D5E" : "#00E599") : "#64748B",
           shape: buy ? "arrowUp" : "arrowDown",
-          text: `${s.op}${s.approved ? ` ${s.ai_score || ""}分` : "(拒)"}`,
+          text: labelTxt,
         });
       }
       markers.sort((a, b) => a.time - b.time);
@@ -1287,8 +1539,9 @@
       const ovStop = ov ? (ov.overnight_stop ?? ov.stop) : null;
 
       // 静态参考线（昨收/零轴与已挂单/持仓/隔夜单触发价；VWAP 上下轨已升级为动态跟踪均线曲线）
+      const pal = getChartPalette();
       if (isPct) {
-        addLine(0, "rgba(148, 163, 184, 0.28)", 1);
+        addLine(0, pal.prevClose, 1);
         if (prevClose) {
           const active = stock.pending || stock.position || ov;
           if (active) {
@@ -1307,7 +1560,7 @@
           }
         }
       } else {
-        if (finite(q["昨收"]) && q["昨收"] > 0) addLine(q["昨收"], "rgba(148, 163, 184, 0.28)", 1);
+        if (finite(q["昨收"]) && q["昨收"] > 0) addLine(q["昨收"], pal.prevClose, 1);
         if (stock.pending) {
           addLine(stock.pending.price, "#F59E0B", 0, "", true);
           addLine(stock.pending.target, "#F43F5E", 2, "", true);
@@ -1330,6 +1583,56 @@
           addLine(ovDynStop, (ov.breakeven_armed || ov.mode === "trailing") ? "#F59E0B" : "#10B981", 2, "", true);
           if (finite(ov.suggested_hang)) addLine(ov.suggested_hang, "#38BDF8", 1, "", true);
         }
+      }
+    }
+
+    applyTheme() {
+      const pal = getChartPalette();
+      if (this.lwChart) {
+        this.lwChart.applyOptions({
+          layout: { textColor: pal.textColor },
+          grid: {
+            vertLines: { color: pal.gridVert },
+            horzLines: { color: pal.gridHorz },
+          },
+          crosshair: {
+            vertLine: { color: pal.crosshair, labelBackgroundColor: pal.crosshairLabelBg },
+            horzLine: { color: pal.crosshair, labelBackgroundColor: pal.crosshairLabelBg },
+          },
+          rightPriceScale: { borderColor: pal.border },
+          timeScale: { borderColor: pal.border },
+        });
+        if (this.lwSeries.index) this.lwSeries.index.applyOptions({ color: pal.index });
+        if (this.lwSeries.ma) this.lwSeries.ma.applyOptions({ color: pal.ma });
+        if (this.lwSeries.etf) this.lwSeries.etf.applyOptions({ color: pal.etf });
+        if (this.lwSeries.leader) this.lwSeries.leader.applyOptions({ color: pal.leader });
+        if (this.lwSeries.vwap) this.lwSeries.vwap.applyOptions({ color: pal.vwap });
+        if (this.lwSeries.bandBuy) this.lwSeries.bandBuy.applyOptions({ color: pal.bandBuy });
+        if (this.lwSeries.bandSell) this.lwSeries.bandSell.applyOptions({ color: pal.bandSell });
+        if (this.lwSeries.preAuction) this.lwSeries.preAuction.applyOptions({ color: pal.preAuction });
+        if (this.lwSeries.stock && this.stock) {
+          const tone = resolveStockTone(this.stock, this._latestBar());
+          this.lwSeries.stock.applyOptions({
+            lineColor: tone.line,
+            topColor: tone.top,
+            bottomColor: tone.bottom,
+          });
+        }
+        if (this.lwSeries.volume && this.bars.length) {
+          this.lwSeries.volume.setData(
+            this.bars.map((b) => ({
+              time: b.t,
+              value: finite(b.vol) ? b.vol : 0,
+              color: b.up ? pal.volUp : pal.volDown,
+            }))
+          );
+        }
+        if (this.stock) {
+          this._updatePriceLines(this.stock, app.chartMode === "pct");
+          this._renderZones();
+        }
+      } else if (this.fallbackCanvas) {
+        this._drawFallbackCanvas(null);
       }
     }
 
@@ -1553,10 +1856,11 @@
         ctx.stroke();
       };
 
+      const pal = getChartPalette();
       // 网格与右轴标签
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
-      ctx.fillStyle = "#a8bad3";
-      ctx.font = "10.5px ui-monospace, Consolas, monospace";
+      ctx.strokeStyle = pal.gridHorz;
+      ctx.fillStyle = pal.textColor;
+      ctx.font = "10.5px 'SF Mono', ui-monospace, Menlo, Consolas, monospace";
       ctx.lineWidth = 1;
       for (let g = 0; vals.length && g <= 4; g++) {
         const y = padT + (g / 4) * plotH;
@@ -1574,7 +1878,7 @@
           const fraction = this.motion.active ? this.motion.barFraction(i) : 1;
           const bh = ((b.vol || 0) / maxVol) * volH * fraction;
           if (!bh) return;
-          ctx.fillStyle = b.up ? "rgba(255, 77, 94, 0.45)" : "rgba(0, 229, 153, 0.4)";
+          ctx.fillStyle = b.up ? pal.volUp : pal.volDown;
           ctx.fillRect(xOf(i) - bw / 2, vTop + volH - bh, bw, bh);
         });
       }
@@ -1585,7 +1889,7 @@
       for (const def of drawOrder) {
         const k = isPct ? def.pctKey : def.priceKey;
         ctx.save();
-        ctx.strokeStyle = lineInk(def.key === "stock" ? stockTone.line : def.color);
+        ctx.strokeStyle = lineInk(def.key === "stock" ? stockTone.line : layerColor(def.key));
         ctx.globalAlpha = def.primary ? 1.0 : (def.key === "leader" ? 0.85 : 0.65);
         ctx.lineWidth = def.key === "stock" ? 1.8 : (def.key === "vwap" ? 1.45 : (def.key === "leader" ? 1.2 : 1.0));
         if (def.dashed) ctx.setLineDash([4, 3]);
@@ -1594,7 +1898,7 @@
       }
       if (app.layers.vwap) {
         const timeToIdx = new Map(this.bars.map((b, i) => [b.t, i]));
-        for (const [pts, color] of [[bands.buyPts, "rgba(244, 63, 94, 0.58)"], [bands.sellPts, "rgba(16, 185, 129, 0.58)"]]) {
+        for (const [pts, color] of [[bands.buyPts, pal.bandBuy], [bands.sellPts, pal.bandSell]]) {
           if (!pts.length) continue;
           ctx.save();
           ctx.strokeStyle = lineInk(color);
@@ -1607,7 +1911,7 @@
 
       // 底部时间刻度
       const step = Math.max(1, Math.floor(this.bars.length / 5));
-      ctx.fillStyle = "#a8bad3";
+      ctx.fillStyle = pal.textColor;
       for (let i = 0; i < this.bars.length; i += step) {
         ctx.fillText(fmtTime(this.bars[i].t), xOf(i) - 14, h - 8);
       }
@@ -1616,7 +1920,7 @@
       if (hover) {
         const hx = xOf(hover.idx);
         ctx.save();
-        ctx.strokeStyle = "rgba(34, 211, 238, 0.65)";
+        ctx.strokeStyle = pal.crosshair;
         ctx.setLineDash([4, 4]);
         ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + plotH); ctx.stroke();
         ctx.beginPath(); ctx.moveTo(padL, hover.y); ctx.lineTo(padL + plotW, hover.y); ctx.stroke();
@@ -1643,9 +1947,9 @@
         if (ratio !== null) volLine += ` · ${ratio.toFixed(1)}×均量`;
       }
       const items = [
-        `<span class="dock-time">${isHover ? "悬停" : (this.stock?.chart_preview ? "回看" : "最新")} ${fmtTime(pt.t, true)}${phTag}</span>`,
+        `<span class="dock-time">${isHover ? "悬停" : ((this.stock?.chart_preview || app.data?.replay_mode) ? "回看" : "最新")} ${fmtTime(pt.t, true)}${phTag}</span>`,
         `<span class="dock-item"><span class="dock-k">底仓</span><span class="dock-v ${cls(pt.chg)}">¥${fpx(pt.p)} (${fpct(pt.chg)})</span></span>`,
-        `<span class="dock-item"><span class="dock-k">均线</span><span class="dock-v" style="color:#FFE042">${vwapTxt}</span></span>`,
+        `<span class="dock-item"><span class="dock-k">均线</span><span class="dock-v" style="color:var(--vwap-ink)">${vwapTxt}</span></span>`,
         `<span class="dock-item"><span class="dock-k">偏离</span><span class="dock-v ${cls(pt.dev)}">${fpct(pt.dev)}</span></span>`,
         `<span class="dock-item"><span class="dock-k">${esc(leaderName)}差</span><span class="dock-v ${cls(spread)}">${fpct(spread)}</span></span>`,
         `<span class="dock-item"><span class="dock-k">成交</span><span class="dock-v ${pt.up ? "up" : "down"}">${volLine}</span></span>`,
@@ -1708,6 +2012,7 @@
       const vwapTxt = finite(pt.v) ? `¥${fpxCode(pt.v, this.stock?.code)} (${fpct(pt.vc)})` : "--";
       const maTxt = finite(pt.ma) ? `¥${fpxCode(pt.ma, this.stock?.code)} (${fpct(pt.mac)})` : "--";
       const amtRatioTxt = ratio !== null ? `${amtTxt} (${ratio.toFixed(1)}x)` : amtTxt;
+      const pal = getChartPalette();
       return `
         <div class="tt-head">
           <span>${fmtTime(pt.t, true)}${phTag}</span>
@@ -1719,23 +2024,23 @@
             <span class="tt-val ${cls(pt.chg)}">¥${fpxCode(pt.p, this.stock?.code)} (${fpct(pt.chg)})</span>
           </div>
           <div class="tt-row">
-            <span class="tt-name"><span class="tt-dot" style="background:#FFE042"></span>分时均线</span>
-            <span class="tt-val" style="color:#FFE042">${vwapTxt}</span>
+            <span class="tt-name"><span class="tt-dot" style="background:${pal.vwap}"></span>分时均线</span>
+            <span class="tt-val" style="color:var(--vwap-ink)">${vwapTxt}</span>
           </div>
           <div class="tt-row">
-            <span class="tt-name"><span class="tt-dot" style="background:#94A3B8"></span>5分 MA20</span>
+            <span class="tt-name"><span class="tt-dot" style="background:${pal.ma}"></span>5分 MA20</span>
             <span class="tt-val flat">${maTxt}</span>
           </div>
           <div class="tt-row">
-            <span class="tt-name"><span class="tt-dot" style="background:#38BDF8"></span>${esc(names.leader || "龙头")}</span>
+            <span class="tt-name"><span class="tt-dot" style="background:${pal.leader}"></span>${esc(names.leader || "龙头")}</span>
             <span class="tt-val ${cls(pt.lc)}">${fpct(pt.lc)}</span>
           </div>
           <div class="tt-row">
-            <span class="tt-name"><span class="tt-dot" style="background:#C084FC"></span>${esc(names.etf || "行业ETF")}</span>
+            <span class="tt-name"><span class="tt-dot" style="background:${pal.etf}"></span>${esc(names.etf || "行业ETF")}</span>
             <span class="tt-val ${cls(pt.ec)}">${fpct(pt.ec)}</span>
           </div>
           <div class="tt-row">
-            <span class="tt-name"><span class="tt-dot" style="background:#FB923C"></span>${esc(names.index || "大盘")}</span>
+            <span class="tt-name"><span class="tt-dot" style="background:${pal.index}"></span>${esc(names.index || "大盘")}</span>
             <span class="tt-val ${cls(pt.ic)}">${fpct(pt.ic)}</span>
           </div>
         </div>
@@ -1812,6 +2117,12 @@
   }
 
   function stateBadgeMeta(s) {
+    if (app.data?.replay_mode) {
+      if ((s.t_count || 0) > 0) return { cls: "st-done", text: `做T ${s.t_count}笔` };
+      if ((s.signal_count || 0) > 0) return { cls: "st-pending", text: `${s.signal_count}信号` };
+      if (!(s.chart || []).length) return { cls: "st-done st-off", text: "无分时" };
+      return { cls: "st-idle", text: "收盘" };
+    }
     if (s.calibrating) return { cls: "st-calib", text: "校准中" };
     if (s.stale) {
       if (isOffMarketMode(app.data)) return { cls: "st-done st-off", text: offMarketLabel(app.data) };
@@ -1824,6 +2135,43 @@
     return { cls: "st-idle", text: "空闲" };
   }
 
+  function buildSparklineSvg(stock, chg) {
+    const pts = Array.isArray(stock?.chart) ? stock.chart : [];
+    const vals = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i]?.p;
+      if (finite(p) && p > 0) vals.push(p);
+    }
+    if (vals.length < 2) return "";
+    const step = Math.max(1, Math.floor(vals.length / 26));
+    const sampled = [];
+    for (let i = 0; i < vals.length; i += step) sampled.push(vals[i]);
+    if (sampled[sampled.length - 1] !== vals[vals.length - 1]) sampled.push(vals[vals.length - 1]);
+    let minV = Infinity, maxV = -Infinity;
+    for (const v of sampled) {
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    const prev = stock?.quote?.["昨收"];
+    if (finite(prev) && prev > 0) {
+      minV = Math.min(minV, prev);
+      maxV = Math.max(maxV, prev);
+    }
+    const span = Math.max(maxV - minV, minV * 0.002 || 0.01);
+    const w = 48, h = 20, pad = 2;
+    const xAt = (i) => (i / (sampled.length - 1)) * w;
+    const yAt = (v) => pad + (1 - (v - minV) / span) * (h - pad * 2);
+    const coords = sampled.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+    const linePath = `M${coords.join(" L")}`;
+    const areaPath = `${linePath} L${w},${h} L0,${h} Z`;
+    const toneCls = finite(chg) && chg < -1e-6 ? "down" : "up";
+    const gid = `sp_${String(stock.code || "s").replace(/[^a-zA-Z0-9]/g, "")}`;
+    const baseLine = finite(prev) && prev > 0
+      ? `<line class="sp-base" x1="0" y1="${yAt(prev).toFixed(1)}" x2="${w}" y2="${yAt(prev).toFixed(1)}" />`
+      : "";
+    return `<svg class="st-spark ${toneCls}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity="0.28"/><stop offset="100%" stop-color="currentColor" stop-opacity="0.02"/></linearGradient></defs>${baseLine}<path class="sp-area" d="${areaPath}" fill="url(#${gid})"/><path class="sp-line" d="${linePath}" /></svg>`;
+  }
+
   function renderTopbar(data) {
     const sseDot = $("sse-dot");
     sseDot.classList.toggle("offline", !app.sseConnected);
@@ -1831,6 +2179,7 @@
     const phaseEl = $("sys-phase");
     phaseEl.textContent = data.phase || "--";
     phaseEl.classList.toggle("live", data.phase === "盘中");
+    phaseEl.classList.toggle("replay", Boolean(data.replay_mode));
 
     const anyCalib = (data.stocks || []).some((s) => s.calibrating);
     $("sys-calib").classList.toggle("hidden", !anyCalib);
@@ -1854,7 +2203,7 @@
     const failoverRec = data.ai_cfg?.ai_failover_last;
     if (warnDot) warnDot.classList.toggle("hidden", !(br.tripped || h.available === false || !!failoverRec));
     const shadowChip = br.tripped
-      ? `<span class="meta-chip" style="border-color:rgba(244,63,94,0.48);color:#fecdd3;">影子熔断 ${Math.ceil(br.remaining_sec || 0)}s</span>`
+      ? `<span class="meta-chip fault-chip">影子熔断 ${Math.ceil(br.remaining_sec || 0)}s</span>`
       : `<span class="meta-chip">影子队列 ${qd} · ${avgMs}${shadow.model ? ` · ${esc(shadow.model)}` : ""}</span>`;
     const metaHtml = [
       `<span class="meta-chip ${sched.active ? "sched-on" : "sched-off"}">${esc(schedText)}</span>`,
@@ -1870,19 +2219,26 @@
     const tabsHtml = (data.stocks || []).map((s) => {
       const q = s.quote || {};
       const chg = q["涨跌幅"];
+      const tone = finite(chg) && chg < -1e-6 ? "down" : (finite(chg) ? "up" : "flat");
       const badge = stateBadgeMeta(s);
       const fireTag = (s.fired || []).length ? ` · 触发:${s.fired[0]}` : "";
+      const spark = buildSparklineSvg(s, chg);
       return `
-        <button type="button" class="stock-tab" data-code="${esc(s.code)}"
+        <button type="button" class="stock-tab" data-code="${esc(s.code)}" data-tone="${tone}"
             title="${esc(s.name + " · " + s.code)}">
           <span class="st-main">
-            <span class="st-name">${esc(s.name)}</span>
-            <span class="st-price ${cls(chg)}">${q["最新价"] > 0 ? fpxCode(q["最新价"], s.code) : "--"}</span>
-          </span>
-          <span class="st-quote">
-            <span class="st-code">${esc(s.code)}</span>
-            <span class="st-badge ${badge.cls}">${esc(badge.text + fireTag)}</span>
-            <span class="st-chg ${cls(chg)}">${fpct(chg)}</span>
+            <span class="st-name-col">
+              <span class="st-name">${esc(s.name)}</span>
+              <span class="st-sub-row">
+                <span class="st-code">${esc(s.code)}</span>
+                <span class="st-badge ${badge.cls}">${esc(badge.text + fireTag)}</span>
+              </span>
+            </span>
+            ${spark}
+            <span class="st-price-col">
+              <span class="st-price">${q["最新价"] > 0 ? fpxCode(q["最新价"], s.code) : "--"}</span>
+              <span class="st-chg ${cls(chg)}">${fpct(chg)}</span>
+            </span>
           </span>
         </button>
       `;
@@ -1900,10 +2256,11 @@
       Array.from(tabs.children).find((btn) => btn.dataset.code === focusedCode)?.focus({ preventScroll: true });
     }
     if (active && oldActive !== active.code && tabs.scrollWidth > tabs.clientWidth) {
-      const button = tabs.querySelector(".active")?.getBoundingClientRect();
-      const list = tabs.getBoundingClientRect();
-      if (button && button.left < list.left) tabs.scrollLeft -= list.left - button.left;
-      if (button && button.right > list.right) tabs.scrollLeft += button.right - list.right;
+      const activeBtn = tabs.querySelector(".active");
+      if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+        const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        activeBtn.scrollIntoView({ behavior: oldActive && !reduced ? "smooth" : "auto", inline: "center", block: "nearest" });
+      }
     }
   }
 
@@ -1925,14 +2282,15 @@
       actions.push(`<button type="button" class="hud-btn-mini" data-action="dismiss-notice">知道了</button>`);
     }
 
-    const br = app.data?.live_ai?.breaker || {};
+    const liveRef = app.liveData || app.data;
+    const br = liveRef?.live_ai?.breaker || {};
     if (br.tripped) {
       hasDanger = true;
       msgs.push(`影子 AI 已退避熔断（${br.reason || "接口异常"}，冷却剩 ${Math.ceil(br.remaining_sec || 0)}s）`);
       actions.push(`<button type="button" class="hud-btn-mini" data-action="reset-breaker">重置熔断</button>`);
       actions.push(`<button type="button" class="hud-btn-mini" data-action="open-ai-settings">切换模型</button>`);
     }
-    const fo = app.data?.ai_cfg?.ai_failover_last;
+    const fo = liveRef?.ai_cfg?.ai_failover_last;
     if (fo) {
       const fn = fo.notify || {};
       const foState = String(fn.state || "pending");
@@ -1967,6 +2325,10 @@
       );
     }
 
+    if (app.data?.replay_mode) {
+      hasInfo = true;
+      msgs.push(`当前处于历史回看模式（只读）：${app.data.date || ""}${app.data.replay_weekday ? ` (${app.data.replay_weekday})` : ""}。`);
+    }
     if (stock.calibrating) {
       hasInfo = true;
       msgs.push("正在为当前自选股同步并执行滚动防偷看历史校准，完成前暂不触发实盘信号。");
@@ -2080,48 +2442,88 @@
       },
     ];
 
+    const isReplay = Boolean(app.data?.replay_mode);
     const livePx = q["最新价"];
     const prevPx = app.lastPrices[stock.code];
     let priceFlash = "";
-    if (finite(livePx) && finite(prevPx) && livePx !== prevPx) {
+    if (!isReplay && finite(livePx) && finite(prevPx) && livePx !== prevPx) {
       priceFlash = livePx > prevPx ? "tick-flash-up" : "tick-flash-down";
     }
-    if (finite(livePx)) app.lastPrices[stock.code] = livePx;
+    if (!isReplay && finite(livePx)) app.lastPrices[stock.code] = livePx;
 
     const symbol = String(stock.code);
     const code = symbol.match(/\d{6}/)?.[0] || symbol;
     const prefix = symbol.match(/^(sh|sz|bj)|\.(sh|sz|bj|ss)$/i)?.[0].replace(".", "").toUpperCase();
     const market = prefix === "SS" ? "SH" : (prefix || (/^[569]/.test(code) ? "SH" : /^[0123]/.test(code) ? "SZ" : "BJ"));
     const stamp = String(q["时间"] || "").match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
-    const usePreview = !(livePx > 0) && stock.chart_preview && latest?.p > 0;
+    const usePreview = !isReplay && !(livePx > 0) && stock.chart_preview && latest?.p > 0;
     const displayPx = usePreview ? latest.p : livePx;
     const displayChg = usePreview ? latest.chg : chg;
     const changePx = !usePreview && finite(q["涨跌额"]) && livePx > 0 ? q["涨跌额"] : null;
     let quoteStamp = "等待报价";
-    if (usePreview) quoteStamp = `分时回看 ${stock.preview_date || ""} ${fmtTime(latest.t)}`;
+    if (isReplay) quoteStamp = `历史收盘 ${app.data?.date || ""}${latest ? ` ${fmtTime(latest.t)}` : ""}`.trim();
+    else if (usePreview) quoteStamp = `分时回看 ${stock.preview_date || ""} ${fmtTime(latest.t)}`;
     else if (stamp) quoteStamp = `报价 ${stamp[1]}-${stamp[2]}-${stamp[3]} ${stamp[4]}:${stamp[5]}:${stamp[6]}`;
     else if (livePx > 0) quoteStamp = "报价时间未提供";
     const glance = [
       ["今开", fpxCode(q["今开"], stock.code)], ["最高", fpxCode(q["最高"], stock.code)],
       ["最低", fpxCode(q["最低"], stock.code)], ["成交额", fmtAmtWan(q["成交额_万"])],
     ];
+    const hiPx = q["最高"], loPx = q["最低"];
+    const hasRange = finite(hiPx) && finite(loPx) && finite(displayPx) && hiPx > loPx && displayPx > 0;
+    const rangePct = hasRange ? Math.max(0, Math.min(100, ((displayPx - loPx) / (hiPx - loPx)) * 100)) : null;
+    const quoteTone = displayPx > 0 ? (finite(displayChg) && displayChg < -1e-6 ? "down" : "up") : "flat";
+    const instEl = document.querySelector(".instrument");
+    if (instEl) instEl.dataset.tone = quoteTone;
+    const rangeMeterHtml = rangePct !== null ? `
+      <div class="quote-range-meter" title="日内价格所处区间位置">
+        <span class="qrm-edge">${fpxCode(loPx, stock.code)}</span>
+        <span class="qrm-track"><span class="qrm-fill ${quoteTone}" style="width:${rangePct.toFixed(1)}%"></span><i class="qrm-dot ${quoteTone}" style="left:${rangePct.toFixed(1)}%"></i></span>
+        <span class="qrm-edge">${fpxCode(hiPx, stock.code)}</span>
+      </div>` : "";
     const headingHtml = `
       <div class="quote-topline">
         <div class="quote-security">
           <h1>${esc(stock.name)}</h1>
           <div class="quote-trade ${displayPx > 0 ? cls(displayChg) : "flat"}">
-            <span class="quote-price ${priceFlash}" aria-label="${usePreview ? "回看末价" : "最新价"}">${displayPx > 0 ? fpxCode(displayPx, stock.code) : "—"}</span>
-            <span class="quote-change">${changePx === null ? "" : `<span>${changePx > 0 ? "+" : ""}${fpxCode(changePx, stock.code)}</span>`}
+            <span class="quote-price ${priceFlash}" aria-label="${isReplay ? "历史收盘价" : (usePreview ? "回看末价" : "最新价")}">${displayPx > 0 ? fpxCode(displayPx, stock.code) : "—"}</span>
+            <span class="quote-change ${quoteTone}">${changePx === null ? "" : `<span>${changePx > 0 ? "+" : ""}${fpxCode(changePx, stock.code)}</span>`}
               <b>${displayPx > 0 ? fpct(displayChg) : "--"}</b></span>
           </div>
         </div>
-        <dl class="quote-glance">${glance.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+        <div class="quote-telemetry">
+          <dl class="quote-glance">${glance.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+          ${rangeMeterHtml}
+        </div>
       </div>
       <div class="quote-meta">
         <span class="quote-symbol"><span class="quote-exchange">${esc(market)}</span> ${esc(code)}</span>
         <span class="quote-stamp">${esc(quoteStamp)}</span>
       </div>`;
+    const headingChanged = app.domSigs["quote-heading"] !== headingHtml;
+    const prevRangePct = finite(app.lastRangePct) ? app.lastRangePct : null;
     setHtmlIfChanged("quote-heading", $("quote-heading"), headingHtml, headingHtml);
+    if (headingChanged && rangePct !== null && prevRangePct !== null && Math.abs(prevRangePct - rangePct) > 0.5) {
+      const reduced = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      if (!reduced) {
+        const qFill = $("quote-heading")?.querySelector(".qrm-fill");
+        const qDot = $("quote-heading")?.querySelector(".qrm-dot");
+        if (qFill && qDot) {
+          qFill.style.transition = "none";
+          qDot.style.transition = "none";
+          qFill.style.width = `${prevRangePct.toFixed(1)}%`;
+          qDot.style.left = `${prevRangePct.toFixed(1)}%`;
+          void qFill.offsetWidth;
+          qFill.style.transition = "";
+          qDot.style.transition = "";
+          requestAnimationFrame(() => {
+            qFill.style.width = `${rangePct.toFixed(1)}%`;
+            qDot.style.left = `${rangePct.toFixed(1)}%`;
+          });
+        }
+      }
+    }
+    if (rangePct !== null) app.lastRangePct = rangePct;
 
     const kpiHtml = tiles.map((t) => `
       <div class="kpi-tile ${t.glow || ""}">
@@ -2154,11 +2556,13 @@
     setHtmlIfChanged("band-tags", $("band-tags"), bandsHtml, bandsHtml);
 
     // 更新模式按钮状态
-    $("chart-mode-switch").querySelectorAll(".seg-btn").forEach((btn) => {
+    const modeSwitch = $("chart-mode-switch");
+    modeSwitch.querySelectorAll(".seg-btn").forEach((btn) => {
       const selected = btn.dataset.mode === app.chartMode;
       btn.classList.toggle("active", selected);
       btn.setAttribute("aria-pressed", String(selected));
     });
+    syncLiquidIndicator(modeSwitch);
 
     // 更新交互式图层切换条 + 每条线最新数值与涨幅%
     const stockTone = resolveStockTone(stock, latest);
@@ -2189,7 +2593,7 @@
           }
         }
       }
-      const swatchColor = def.key === "stock" ? stockTone.line : def.color;
+      const swatchColor = def.key === "stock" ? stockTone.line : layerColor(def.key);
       return `
         <button type="button" class="layer-chip ${on ? "" : "off"}" data-layer="${def.key}" title="${esc(tip)}" aria-pressed="${on}">
           <span class="layer-swatch ${def.primary ? "primary" : ""} ${def.dashed ? "dashed" : ""}" style="background:${swatchColor};border-color:${swatchColor}"></span>
@@ -2198,7 +2602,7 @@
         </button>
       `;
     }).join("");
-    setHtmlIfChanged("chart-layers", $("chart-layers"), `${stock.code}|${app.chartMode}|${layersHtml}`, layersHtml);
+    setHtmlIfChanged("chart-layers", $("chart-layers"), `${currentTheme()}|${stock.code}|${app.chartMode}|${layersHtml}`, layersHtml);
   }
 
   function renderOrderBook(stock) {
@@ -2227,8 +2631,11 @@
     const hasBook = asks.some((x) => x.vol > 0) || bids.some((x) => x.vol > 0);
     const bookEl = $("orderbook-body");
     if (!hasBook) {
-      const emptyBook = `<div class="hud-sub" style="padding:18px 0;text-align:center;">盘口五档暂无实时快照（盘前或数据源未推送）</div>`;
-      setHtmlIfChanged("orderbook", bookEl, `${stock.code}|empty`, emptyBook);
+      const msg = app.data?.replay_mode
+        ? "历史回看模式不保存逐秒五档快照，可结合上方分时量能、关联行情与当日信号复盘"
+        : "盘口五档暂无实时快照（盘前或数据源未推送）";
+      const emptyBook = `<div class="hud-sub" style="padding:18px 0;text-align:center;">${msg}</div>`;
+      setHtmlIfChanged("orderbook", bookEl, `${stock.code}|empty|${app.data?.replay_mode ? 1 : 0}`, emptyBook);
       return;
     }
 
@@ -2367,6 +2774,7 @@
       `;
     }).join("");
     setHtmlIfChanged("op-tabs", $("op-tabs"), `${stock.code}|${app.focusedOp}|${opTabsHtml}`, opTabsHtml);
+    syncLiquidIndicator($("op-tabs"));
 
     const list = checks[app.focusedOp] || [];
     const okCount = list.filter((x) => x.ok).length;
@@ -2403,7 +2811,7 @@
             <circle class="ring-fill" cx="36" cy="36" r="${radius}"
               stroke-dasharray="${circ.toFixed(1)}"
               stroke-dashoffset="${offset.toFixed(1)}"
-              style="stroke:${fired.has(app.focusedOp) ? "var(--up)" : (pct >= 70 ? "var(--accent)" : "var(--cyan)")}"></circle>
+              style="stroke:${fired.has(app.focusedOp) ? "var(--up)" : (pct >= 70 ? "var(--status-ok)" : "var(--accent)")}"></circle>
           </svg>
           <div class="ring-text">
             <span class="ring-num">${list.length ? `${okCount}/${list.length}` : "—"}</span>
@@ -2450,7 +2858,7 @@
                 </span>
               </div>
               <div class="cond-bar-track">
-                <div class="cond-bar-fill" style="width:${prog}%;background:${c.ok ? "var(--accent)" : "var(--sky)"}"></div>
+                <div class="cond-bar-fill" style="width:${prog}%;background:${c.ok ? "var(--status-ok)" : "color-mix(in srgb, var(--accent) 45%, transparent)"}"></div>
               </div>
             </div>
           `;
@@ -2534,6 +2942,17 @@
 
     const bodyEl = $("shadow-body");
     if (!lat) {
+      if (app.data?.replay_mode) {
+        const repDate = app.data?.date || "";
+        const standbyReplay = `
+          <div class="standby-box">
+            <div class="standby-msg">${esc(repDate)} 未记录 ${esc(stock.name || stock.code)} 的实时影子 AI 观察判断。</div>
+            <div><button type="button" class="hud-btn-mini" data-open-history="shadow" data-date="${esc(repDate)}">打开当日历史回看</button></div>
+          </div>
+        `;
+        setHtmlIfChanged("shadow-body", bodyEl, `${stock.code}|replay-empty|${repDate}`, standbyReplay);
+        return;
+      }
       const sched = app.data?.ai_schedule || {};
       const hp = app.historyPreview;
       let previewCard = "";
@@ -2604,7 +3023,7 @@
         </div>
       </div>
 
-      ${lat.error ? `<div class="verdict-box" style="border-color:var(--up);color:#fecdd3;">错误：${esc(lat.error)}</div>` : ""}
+      ${lat.error ? `<div class="verdict-box" style="border-color:var(--status-exhausted);color:var(--status-exhausted);">错误：${esc(lat.error)}</div>` : ""}
       ${invReasons}
       ${spaceHint}
 
@@ -2649,9 +3068,10 @@
   }
 
   function renderExec(stock) {
+    const isReplay = Boolean(app.data?.replay_mode);
     const askBtn = $("btn-ask");
-    askBtn.disabled = Boolean(stock.ai_busy || stock.calibrating);
-    askBtn.textContent = stock.ai_busy ? "分析中…" : "即时分析";
+    askBtn.disabled = Boolean(isReplay || stock.ai_busy || stock.calibrating);
+    askBtn.textContent = isReplay ? "回看只读" : (stock.ai_busy ? "分析中…" : "即时分析");
 
     const formatPosPnl = (item, px) => {
       const entry = item?.entry_price ?? item?.fill;
@@ -2847,7 +3267,7 @@
             </div>
             <div class="pos-metric">
               <div class="pos-metric-k">${pos.mode === "trailing" ? "移动止盈线" : (pos.breakeven_armed ? "动态保本防守线" : "初始硬止损线")}</div>
-              <div class="pos-metric-v" style="color:${pos.breakeven_armed || pos.mode === "trailing" ? "#fcd34d" : "var(--down)"};">¥${fpxCode(activeStop, stock.code)}</div>
+              <div class="pos-metric-v" style="color:${pos.breakeven_armed || pos.mode === "trailing" ? "var(--amber)" : "var(--down)"};">¥${fpxCode(activeStop, stock.code)}</div>
             </div>
           </div>
           ${(!pc && pos.advice_text) ? `<div class="pos-advice ${advCls}">${esc(pos.advice_text)}</div>` : ""}
@@ -2933,7 +3353,7 @@
     const vScore = v ? (v.confidence ?? v.score) : null;
     const vMsg = v ? ([v.reason, v.note].filter((x) => typeof x === "string" && x.trim()).join(" ｜ ") || "--") : "--";
     let forceHtml = "";
-    if (!stock.pending && !activeFollowSig && stock.state === "IDLE" && v && v.can_force_confirm && v.id) {
+    if (!isReplay && !stock.pending && !activeFollowSig && stock.state === "IDLE" && v && v.can_force_confirm && v.id) {
       const f = resolveOrderFields(`confirm_${stock.code}_${v.id}`, v.side, qpx || v.price, defaultLotsFor(stock, v.shares), v.tp, v.sl, false);
       const isSoftReject = v.ai_state === "REJECTED";
       const boxTitle = isSoftReject
@@ -2971,7 +3391,14 @@
     const standbyText = sched.active ? "策略条件满足后自动审核。" : (closedReason
       ? `${closedReason}，自动审核已暂停。`
       : (sched.start && sched.end ? `当前不在自动审核时段（${sched.start}–${sched.end}）。` : "自动审核已暂停。"));
-    const verdictHtml = v
+    const verdictHtml = isReplay
+      ? `
+        <div class="verdict-box exec-standby">
+          <p class="standby-msg">历史回看只读模式：展示 ${esc(app.data?.date || "")} 当日正式触发、成交与虚拟对账时间线。</p>
+          <button type="button" class="exec-text-action" data-open-history="formal" data-date="${esc(app.data?.date || "")}">查看当日 AI 日志<svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#chevron-right"></use></svg></button>
+        </div>
+      `
+      : v
       ? `
         <div class="verdict-box exec-review">
           <div class="exec-review-head">
@@ -2996,7 +3423,7 @@
       }
       return { t: item?.t || "--", text: item?.text || "" };
     };
-    const canManualOpen = !stock.pending && !stock.position && !activeFollowSig;
+    const canManualOpen = !isReplay && !stock.pending && !stock.position && !activeFollowSig;
     const isManualOpenShown = Boolean(canManualOpen && app.manualOpenOpen[stock.code]);
     let manualOpenHtml = "";
     if (isManualOpenShown) {
@@ -3059,15 +3486,15 @@
     }
     const execHtml = `
       <div class="state-strip">
-        <strong class="exec-state${needsAction ? " needs-action" : ""}">${esc(executionState)}</strong>
+        <strong class="exec-state${needsAction ? " needs-action" : ""}">${esc(isReplay ? "历史只读" : executionState)}</strong>
         <div class="exec-state-tools">
-          <div class="exec-counts"><span>今日成交 <b>${stock.t_count ?? 0}</b> 次</span><span>今日触发 <b>${stock.signal_count ?? 0}</b> 次</span></div>
+          <div class="exec-counts"><span>${isReplay ? "当日成交" : "今日成交"} <b>${stock.t_count ?? 0}</b> 次</span><span>${isReplay ? "当日触发" : "今日触发"} <b>${stock.signal_count ?? 0}</b> 次</span></div>
           ${canManualOpen ? `<button type="button" class="hud-btn-mini exec-entry" aria-expanded="${isManualOpenShown}" data-toggle-manual-open="${esc(stock.code)}" title="记录没有关联信号的实际成交"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#notebook-pen"></use></svg>${isManualOpenShown ? "收起录单" : "自主录单"}</button>` : ""}
         </div>
       </div>
       ${overnightHtml}
-      ${actionCard}
-      ${followSigHtml}
+      ${isReplay ? "" : actionCard}
+      ${isReplay ? "" : followSigHtml}
       ${manualOpenHtml}
       ${verdictHtml}
       <div class="timeline-box">
@@ -3079,7 +3506,7 @@
               <span>${esc(item.text)}</span>
             </div>
           `;
-        }).join("") : `<div class="exec-log-empty"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#clock-3"></use></svg>今日暂无操作记录</div>`}
+        }).join("") : `<div class="exec-log-empty"><svg class="work-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#clock-3"></use></svg>${isReplay ? "当日暂无操作记录" : "今日暂无操作记录"}</div>`}
       </div>
     `;
     const execEl = $("exec-body");
@@ -3100,17 +3527,18 @@
   }
 
   function renderSignals(stock) {
+    const isReplay = Boolean(app.data?.replay_mode);
     const sigs = stock.signals || [];
     $("signals-summary").textContent = `${sigs.length} 条记录`;
     const bodyEl = $("signals-body");
     if (!sigs.length) {
-      const hp = app.historyPreview;
+      const hp = isReplay ? null : app.historyPreview;
       const prevHint = hp?.formal?.length && hp.selected_date ? `历史预览 · ${hp.selected_date} · ${hp.formal.length} 条审核` : "";
       const emptySig = `<div class="ledger-empty">
         <svg class="work-icon ledger-empty-icon" aria-hidden="true"><use href="/static/vendor/workspace-icons.svg?v=46#list-checks"></use></svg>
-        <div><strong>今日暂无正式信号</strong>${prevHint ? `<span>${esc(prevHint)}</span>` : ""}</div>
+        <div><strong>${isReplay ? "当日暂无正式信号" : "今日暂无正式信号"}</strong>${prevHint ? `<span>${esc(prevHint)}</span>` : ""}</div>
       </div>`;
-      setHtmlIfChanged("signals-body", bodyEl, `${stock.code}|empty|${prevHint}`, emptySig);
+      setHtmlIfChanged("signals-body", bodyEl, `${stock.code}|empty|${isReplay ? 1 : 0}|${prevHint}`, emptySig);
       return;
     }
     const sigHtml = `
@@ -3150,19 +3578,26 @@
                 } else if (ref.status === "stopped") {
                   dynHtml = `<div class="sig-ref-pill ended">已停止参考跟踪</div>`;
                 }
+              } else if (s.v_result) {
+                const netTxt = finite(s.v_net)
+                  ? ` <b class="${cls(s.v_net)}">${s.v_net >= 0 ? "+" : ""}${(s.v_net * 100).toFixed(2)}%</b>`
+                  : "";
+                dynHtml = `<div class="sig-ref-pill ended">虚拟对账 · ${esc(s.v_result)}${netTxt}</div>`;
               }
               const actBtns = [];
-              if (s.can_follow) {
-                actBtns.push(`<button type="button" class="hud-btn-mini hud-btn-buy" data-follow-sig="${s.id}">我跟了这笔</button>`);
-              }
-              if (ref && ref.status === "tracking" && !s.fill_price) {
-                actBtns.push(`<button type="button" class="hud-btn-mini" data-stop-ref="${s.id}">不再跟踪</button>`);
-              }
-              if (s.can_reopen) {
-                actBtns.push(`<button type="button" class="hud-btn-mini" data-reopen-pos="${s.id}" title="若预挂单实际未成交，一键恢复盯盘">没成交·继续盯</button>`);
-              }
-              if (s.can_edit_close) {
-                actBtns.push(`<button type="button" class="hud-btn-mini" data-edit-close="${s.id}" data-cur-close="${s.close_price ?? ""}">改平仓价</button>`);
+              if (!isReplay) {
+                if (s.can_follow) {
+                  actBtns.push(`<button type="button" class="hud-btn-mini hud-btn-buy" data-follow-sig="${s.id}">我跟了这笔</button>`);
+                }
+                if (ref && ref.status === "tracking" && !s.fill_price) {
+                  actBtns.push(`<button type="button" class="hud-btn-mini" data-stop-ref="${s.id}">不再跟踪</button>`);
+                }
+                if (s.can_reopen) {
+                  actBtns.push(`<button type="button" class="hud-btn-mini" data-reopen-pos="${s.id}" title="若预挂单实际未成交，一键恢复盯盘">没成交·继续盯</button>`);
+                }
+                if (s.can_edit_close) {
+                  actBtns.push(`<button type="button" class="hud-btn-mini" data-edit-close="${s.id}" data-cur-close="${s.close_price ?? ""}">改平仓价</button>`);
+                }
               }
               return `
                 <tr data-op="${esc(s.op)}" title="查看该策略的触发条件">
@@ -3171,10 +3606,10 @@
                   <td class="mono" data-label="触发价">¥${fpxCode(s.price, stock.code)}</td>
                   <td class="mono ledger-prices" data-label="预挂 / 保本 / 止损">
                     <span class="up">¥${fpxCode(s.target, stock.code)}</span> /
-                    <span style="color:#fcd34d;">¥${fpxCode(s.breakeven_price, stock.code)}</span> /
+                    <span style="color:var(--amber);">¥${fpxCode(s.breakeven_price, stock.code)}</span> /
                     <span class="down">¥${fpxCode(s.stop, stock.code)}</span>
                   </td>
-                  <td data-label="正式审核"><span class="mono">${s.ai_score ?? "--"} 分 · ${esc(s.ai_action || "--")} · ${s.approved ? "已放行" : "未放行"}</span><div class="hud-sub ledger-reason">${esc(s.ai_reason || "--")}</div></td>
+                  <td data-label="正式审核"><span class="mono">${(s.rule_only || s.ai_action === "RULE_HIT") ? "硬规则算子触发 · 历史回放" : `${s.ai_score ?? "--"} 分 · ${esc(s.ai_action || "--")} · ${s.approved ? "已放行" : "未放行"}`}</span><div class="hud-sub ledger-reason">${esc(s.ai_reason || "--")}</div></td>
                   <td data-label="跟踪状态"><span class="hud-tag">${esc(STATE_LABELS[s.state] || s.state || "--")}</span>${dynHtml}</td>
                   <td class="ledger-actions"><div class="sig-act-btns">${actBtns.join("") || `<span class="hud-sub">—</span>`}</div></td>
                 </tr>
@@ -3216,7 +3651,7 @@
   }
 
   function renderPushPanelInto(bodyEl, forceRebuildForm = false, prefix = "push") {
-    const data = app.data;
+    const data = app.liveData || app.data;
     if (!data || !bodyEl) return;
     const config = data.push_cfg || {};
     const ready = new Set(data.channels || []);
@@ -3824,11 +4259,18 @@
     });
   }
 
+  let settingsLoadingTimer = null;
+
   async function loadLlmOverview(opts = {}) {
     const st = app.settings;
     const requestId = ++st.requestId;
     st.loading = true;
+    clearTimeout(settingsLoadingTimer);
+    const bodyEl = $("settings-body");
     if (opts.renderLoading) renderSettingsModal();
+    else if (bodyEl) {
+      settingsLoadingTimer = setTimeout(() => bodyEl.classList.add("is-soft-loading"), 160);
+    }
     const f = st.form;
     const params = new URLSearchParams({ period: st.period || "today" });
     if (f && !opts.useServerActive) {
@@ -3873,6 +4315,8 @@
       if (requestId === st.requestId) st.probeError = `探测失败：${e.message}`;
     } finally {
       if (requestId === st.requestId) {
+        clearTimeout(settingsLoadingTimer);
+        $("settings-body")?.classList.remove("is-soft-loading");
         st.loading = false;
         renderSettingsModal();
       }
@@ -4695,6 +5139,7 @@
       if (active) btn.setAttribute("aria-current", "page");
       else btn.removeAttribute("aria-current");
     });
+    syncLiquidIndicator($("settings-tabs"));
     const probeError = $("settings-probe-error");
     const missingProbe = app.settings.tab !== "push" && app.settings.probeError;
     probeError.hidden = !missingProbe;
@@ -4727,6 +5172,8 @@
       bodyEl.innerHTML = renderSettingsTokensTab(ov);
       for (const el of bodyEl.querySelectorAll(".quota-accounts")) el.open = openQuotas.has(el.dataset.quotaVendor);
       bodyEl.querySelector(".usage-local-details").open = localDetailsOpen;
+      syncLiquidIndicator($("settings-period-tabs"), { instant: Boolean(app.settings._periodOptimistic) });
+      app.settings._periodOptimistic = false;
     } else {
       bodyEl.innerHTML = renderSettingsModelsTab(ov);
       enhanceAppleSelects(bodyEl);
@@ -4770,7 +5217,7 @@
     if (!field) return false;
     app.dirtyPush[field.key] = input.value;
     delete app.clearedPush[field.key];
-    updatePushField(input, field, app.data?.push_cfg || {});
+    updatePushField(input, field, (app.liveData || app.data)?.push_cfg || {});
     return true;
   }
 
@@ -4788,7 +5235,7 @@
       delete app.dirtyPush[key];
       const input = containerEl.querySelector(`[data-push-key="${key}"]`);
       input.value = "";
-      updatePushField(input, PUSH_FIELDS.find((f) => f.key === key), app.data?.push_cfg || {});
+      updatePushField(input, PUSH_FIELDS.find((f) => f.key === key), (app.liveData || app.data)?.push_cfg || {});
       if (clearBtn.hidden) input.focus();
       return true;
     }
@@ -5139,6 +5586,8 @@
     if (btn) btn.disabled = !(state === "sent" || state === "failed");
   }
 
+  let reportLoadingTimer = null;
+
   async function loadReport() {
     const seq = ++app.report.seq;
     const content = $("report-content");
@@ -5146,10 +5595,12 @@
     const updated = $("report-updated");
     const selectedRange = app.report.range;
     const sameRange = content.dataset.loadedRange === selectedRange;
+    const hasRendered = Boolean(content.querySelector(".report-account") || !pre.classList.contains("hidden"));
     const copy = $("btn-report-copy");
     app.report.loading = true;
     app.report.digestError = "";
-    if (!sameRange) {
+    clearTimeout(reportLoadingTimer);
+    if (!sameRange && !hasRendered) {
       app.report.data = null;
       app.report.text = "";
       app.report.digest = null;
@@ -5161,6 +5612,8 @@
       content.innerHTML = '<div class="report-loading">正在读取对账报告…</div>';
       pre.textContent = "";
       pre.classList.add("hidden");
+    } else if (!sameRange && hasRendered) {
+      reportLoadingTimer = setTimeout(() => content.classList.add("is-soft-loading"), 160);
     }
     content.setAttribute("aria-busy", "true");
     if (updated) updated.textContent = "载入中…";
@@ -5169,6 +5622,7 @@
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-pressed", String(active));
     });
+    syncLiquidIndicator($("report-range"));
     try {
       const since = reportSince(selectedRange);
       const url = since ? `/api/report?since=${encodeURIComponent(since)}` : "/api/report";
@@ -5192,6 +5646,8 @@
             if (el.dataset.reportSection === focusKey) el.querySelector("summary").focus({ preventScroll: true });
           });
           scroller.scrollTop = scrollTop;
+        } else if (scroller) {
+          scroller.scrollTop = 0;
         }
         pre.classList.add("hidden");
       } else {
@@ -5206,14 +5662,16 @@
       if (updated) updated.textContent = `更新于 ${String(body.data?.generated_at || "").slice(5, 19) || "刚刚"}`;
     } catch (e) {
       if (seq !== app.report.seq) return;
-      if (!sameRange) {
+      if (!sameRange && !hasRendered) {
         content.innerHTML = `<div class="report-error"><b>对账报告读取失败</b><span>${esc(e.message)}</span><small>可点击上方“刷新”重试。</small></div>`;
       }
-      if (updated) updated.textContent = sameRange ? `刷新失败，保留上次结果 · ${e.message}` : "载入失败";
+      if (updated) updated.textContent = (sameRange || hasRendered) ? `刷新失败，保留上次结果 · ${e.message}` : "载入失败";
       app.report.digestError = e.message;
       renderDigestState();
     } finally {
       if (seq === app.report.seq) {
+        clearTimeout(reportLoadingTimer);
+        content.classList.remove("is-soft-loading");
         app.report.loading = false;
         content.removeAttribute("aria-busy");
       }
@@ -5266,6 +5724,7 @@
       dateEl.innerHTML = cachedDates.length
         ? cachedDates.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("")
         : `<option value="">加载日期中…</option>`;
+      dateEl.dataset.datesSig = cachedDates.length ? cachedDates.join("|") : "__loading__";
       if (curDate) dateEl.value = curDate;
     }
     enhanceAppleSelects($("ai-history-modal"));
@@ -5287,16 +5746,49 @@
         cnt: byCode?.[p.code]?.key_actions ?? byCode?.[p.code]?.n ?? null,
       })),
     ];
-    const html = pills.map((p) => {
-      const act = (app.history.code || "") === p.code;
-      return `
-        <button type="button" class="hist-stock-pill ${act ? "active" : ""}" data-hist-code="${esc(p.code)}" aria-pressed="${act}" title="${esc(p.label)}${p.cnt === null ? "" : ` · ${p.code ? "关键判断" : "全部判断"} ${p.cnt} 条`}">
+    const sigHtml = pills.map((p) => `
+        <button type="button" class="hist-stock-pill" data-hist-code="${esc(p.code)}" title="${esc(p.label)}${p.cnt === null ? "" : ` · ${p.code ? "关键判断" : "全部判断"} ${p.cnt} 条`}">
           <span>${esc(p.label)}</span>
           ${p.cnt !== null ? `<span class="hist-pill-cnt">${p.cnt}</span>` : ""}
         </button>
-      `;
-    }).join("");
-    setHtmlIfChanged("hist-stock-pills", pillsEl, html, html);
+      `).join("");
+    setHtmlIfChanged("hist-stock-pills", pillsEl, sigHtml, sigHtml);
+    const activeCode = app.history.code || "";
+    for (const btn of pillsEl.children) {
+      const act = (btn.dataset.histCode || "") === activeCode;
+      btn.classList.toggle("active", act);
+      btn.setAttribute("aria-pressed", String(act));
+    }
+  }
+
+  function syncHistoryControlsOptimistic() {
+    const pillsEl = $("hist-stock-pills");
+    if (pillsEl) {
+      const activeCode = app.history.code || "";
+      for (const btn of pillsEl.children) {
+        const act = (btn.dataset.histCode || "") === activeCode;
+        btn.classList.toggle("active", act);
+        btn.setAttribute("aria-pressed", String(act));
+      }
+    }
+    $("hist-tabs")?.querySelectorAll(".seg-btn").forEach((btn) => {
+      const act = btn.dataset.histTab === app.history.tab;
+      btn.classList.toggle("active", act);
+      btn.setAttribute("aria-pressed", String(act));
+    });
+    syncLiquidIndicator($("hist-tabs"), { underline: true });
+    const modeBar = $("hist-mode-bar");
+    if (modeBar) {
+      const isShadow = app.history.tab === "shadow";
+      const wasHidden = modeBar.classList.contains("hidden");
+      modeBar.classList.toggle("hidden", !isShadow);
+      modeBar.querySelectorAll(".seg-btn").forEach((btn) => {
+        const act = btn.dataset.histMode === app.history.mode;
+        btn.classList.toggle("active", act);
+        btn.setAttribute("aria-pressed", String(act));
+      });
+      if (isShadow) syncLiquidIndicator(modeBar, { instant: wasHidden });
+    }
   }
 
   function openHistoryModal(opts = {}) {
@@ -5304,13 +5796,18 @@
     if (typeof opts.code === "string") app.history.code = opts.code;
     else if (!app.history.code) app.history.code = currentStock()?.code || "";
     if (typeof opts.tab === "string") app.history.tab = opts.tab;
+    $("notice-center").open = false;
     $("ai-history-modal").classList.remove("hidden");
+    syncModalScrollLock();
     _prefillHistoryControls();
+    syncHistoryControlsOptimistic();
+    syncAllLiquidIndicators(true);
     loadAiHistory();
   }
 
   let historyRequestId = 0;
   let historyListHtml = "";
+  let historyLoadingTimer = null;
 
   function historyScope(date, code) {
     return JSON.stringify([date || "", code || "", app.history.tab, app.history.mode]);
@@ -5331,16 +5828,20 @@
       if (entry.dataset.historyKey === focusKey) entry.querySelector("summary")?.focus({ preventScroll: true });
     });
     if (sameScope) scroller.scrollTop = scrollTop;
+    else if (scroller) scroller.scrollTop = 0;
   }
 
   async function loadAiHistory() {
     const requestId = ++historyRequestId;
     const bodyEl = $("hist-body");
     const scope = historyScope(app.history.date, app.history.code);
-    if (bodyEl.dataset.historyScope !== scope) {
-      delete bodyEl.dataset.historyScope;
+    const hasRendered = Boolean(bodyEl.dataset.historyScope);
+    clearTimeout(historyLoadingTimer);
+    if (!hasRendered) {
       historyListHtml = "";
       bodyEl.innerHTML = '<div class="modal-empty"><span>正在读取历史研判记录…</span></div>';
+    } else if (bodyEl.dataset.historyScope !== scope) {
+      historyLoadingTimer = setTimeout(() => bodyEl.classList.add("is-soft-loading"), 160);
     }
     bodyEl.setAttribute("aria-busy", "true");
     const qs = new URLSearchParams();
@@ -5360,7 +5861,7 @@
     } catch (e) {
       if (requestId !== historyRequestId) return;
       const message = `加载失败：${e.message}`;
-      if (bodyEl.dataset.historyScope === scope) {
+      if (hasRendered) {
         const meta = $("hist-meta");
         meta.textContent = message;
         meta.classList.add("history-error");
@@ -5368,7 +5869,11 @@
         bodyEl.innerHTML = `<div class="modal-empty history-error"><span>${esc(message)}</span></div>`;
       }
     } finally {
-      if (requestId === historyRequestId) bodyEl.removeAttribute("aria-busy");
+      if (requestId === historyRequestId) {
+        clearTimeout(historyLoadingTimer);
+        bodyEl.classList.remove("is-soft-loading");
+        bodyEl.removeAttribute("aria-busy");
+      }
     }
   }
 
@@ -5390,9 +5895,13 @@
     const selDate = res.selected_date || "";
     if (selDate && !dates.includes(selDate)) dates.unshift(selDate);
     const dateEl = $("hist-date");
-    dateEl.innerHTML = dates.length
-      ? dates.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("")
-      : `<option value="${esc(selDate)}">${esc(selDate || "暂无记录")}</option>`;
+    const datesSig = dates.length ? dates.join("|") : "__empty__";
+    if (dateEl.dataset.datesSig !== datesSig) {
+      dateEl.innerHTML = dates.length
+        ? dates.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("")
+        : `<option value="${esc(selDate)}">${esc(selDate || "暂无记录")}</option>`;
+      dateEl.dataset.datesSig = datesSig;
+    }
     dateEl.value = selDate;
     enhanceAppleSelects($("ai-history-modal"));
 
@@ -5413,12 +5922,16 @@
       btn.classList.toggle("active", btn.dataset.histTab === app.history.tab);
       btn.setAttribute("aria-pressed", String(btn.dataset.histTab === app.history.tab));
     });
+    syncLiquidIndicator($("hist-tabs"), { underline: true });
+    const modeBar = $("hist-mode-bar");
     const isShadow = app.history.tab === "shadow";
-    $("hist-mode-bar").classList.toggle("hidden", !isShadow);
-    $("hist-mode-bar").querySelectorAll(".seg-btn").forEach((btn) => {
+    const wasModeHidden = modeBar.classList.contains("hidden");
+    modeBar.classList.toggle("hidden", !isShadow);
+    modeBar.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.histMode === app.history.mode);
       btn.setAttribute("aria-pressed", String(btn.dataset.histMode === app.history.mode));
     });
+    if (isShadow) syncLiquidIndicator(modeBar, { instant: wasModeHidden });
 
     const bodyEl = $("hist-body");
     const scope = historyScope(selDate, res.code);
@@ -5576,6 +6089,12 @@
     }
   }
 
+  function syncModalScrollLock() {
+    const anyOpen = Boolean(document.querySelector(".hud-modal:not(.hidden)"));
+    document.documentElement.classList.toggle("modal-open", anyOpen);
+    document.body.classList.toggle("modal-open", anyOpen);
+  }
+
   function openModal(id, opts = {}) {
     const modal = $(id);
     if ((id === "settings-modal" || id === "report-modal") && modal.classList.contains("hidden")) {
@@ -5586,6 +6105,7 @@
     }
     $("notice-center").open = false;
     modal.classList.remove("hidden");
+    syncModalScrollLock();
     if (activeToolDialog === modal) {
       const title = $(modal.getAttribute("aria-labelledby"));
       title.tabIndex = -1;
@@ -5610,6 +6130,7 @@
     } else if (id === "ai-history-modal") {
       loadAiHistory();
     }
+    syncAllLiquidIndicators(true);
   }
 
   function closeModal(id) {
@@ -5617,6 +6138,7 @@
     if (modal.classList.contains("hidden")) return;
     closeAppleDropdown();
     modal.classList.add("hidden");
+    syncModalScrollLock();
     if (modal === activeToolDialog) {
       activeToolDialog = null;
       setWorkbenchInert(false);
@@ -5624,6 +6146,245 @@
         ? toolOpener : $(id === "settings-modal" ? "btn-settings" : "btn-report");
       opener.focus({ preventScroll: true });
       toolOpener = null;
+    }
+  }
+
+  /* -------------------- 顶部历史交易日只读回看 -------------------- */
+
+  function getReplayNeighbors() {
+    const days = Array.isArray(app.replay.days) ? app.replay.days : [];
+    if (!days.length) return { prevDate: null, nextDate: null };
+    if (!app.replay.date) {
+      return { prevDate: days[0].date, nextDate: null };
+    }
+    const idx = days.findIndex((d) => d.date === app.replay.date);
+    if (idx === -1) {
+      const older = days.find((d) => d.date < app.replay.date);
+      const newer = [...days].reverse().find((d) => d.date > app.replay.date);
+      return {
+        prevDate: older ? older.date : null,
+        nextDate: newer ? newer.date : "__LIVE__",
+      };
+    }
+    return {
+      prevDate: idx < days.length - 1 ? days[idx + 1].date : null,
+      nextDate: idx > 0 ? days[idx - 1].date : "__LIVE__",
+    };
+  }
+
+  function setReplayLoadingState(on) {
+    for (const id of ["btn-work-date", "btn-work-date-mobile"]) {
+      const el = $(id);
+      if (el) el.classList.toggle("is-loading", Boolean(on));
+    }
+  }
+
+  function renderDateNavigationControls(data) {
+    const isReplay = Boolean(data?.replay_mode);
+    const { prevDate, nextDate } = getReplayNeighbors();
+    const prevBtn = $("btn-date-prev");
+    const nextBtn = $("btn-date-next");
+    const rPrevBtn = $("btn-replay-prev");
+    const rNextBtn = $("btn-replay-next");
+    if (prevBtn) prevBtn.disabled = !prevDate;
+    if (nextBtn) nextBtn.disabled = !isReplay || !nextDate;
+    if (rPrevBtn) rPrevBtn.disabled = !prevDate;
+    if (rNextBtn) {
+      rNextBtn.disabled = !isReplay || !nextDate;
+      rNextBtn.textContent = nextDate === "__LIVE__" ? "回到实时" : "下一日";
+    }
+  }
+
+  function renderDatePopover() {
+    const listEl = $("date-popover-list");
+    const metaEl = $("date-popover-meta");
+    if (!listEl) return;
+    const liveRef = app.liveData || (!app.replay.date ? app.data : null);
+    const liveDate = liveRef?.date || "";
+    const livePhase = liveRef?.phase || "实时";
+    const days = Array.isArray(app.replay.days) ? app.replay.days : [];
+    const curStock = currentStock();
+    const curCode = curStock?.code || app.selectedCode || "";
+    const curName = curStock?.name || curCode;
+    if (metaEl) {
+      metaEl.textContent = days.length ? `${curName ? `${curName} · ` : ""}共 ${days.length} 个交易日` : "读取中…";
+    }
+    const checkSvg = '<svg class="date-opt-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+    const isLive = !app.replay.date;
+    const liveHtml = `
+      <button type="button" class="date-opt date-opt-live ${isLive ? "active" : ""}" role="option" aria-selected="${isLive}" data-pick-day="__LIVE__">
+        <span class="date-opt-main">
+          <i class="date-live-dot" aria-hidden="true"></i>
+          <span class="date-opt-day">${esc(liveDate || "今日")}</span>
+          <span class="date-opt-wk">实时 / 今日</span>
+        </span>
+        <span class="date-opt-badges">
+          <span class="date-chip">${esc(livePhase)}</span>
+          ${isLive ? checkSvg : ""}
+        </span>
+      </button>
+    `;
+    const histHtml = days.length
+      ? days.map((d) => {
+        const active = app.replay.date === d.date;
+        const badges = [];
+        const curInfo = curCode && d.by_code ? d.by_code[curCode] : null;
+        if (curInfo && (curInfo.signals || 0) > 0) {
+          const opsList = Array.isArray(curInfo.ops) && curInfo.ops.length ? curInfo.ops : ["信号"];
+          const opsTxt = opsList.length > 1 ? `${opsList[0]}+` : opsList[0];
+          const cntTxt = curInfo.signals > 1 ? `×${curInfo.signals}` : "";
+          badges.push(`<span class="date-chip sig-cur" title="当前标的当日触发：${esc(opsList.join(" / "))}">${esc(opsTxt)}${cntTxt}</span>`);
+        } else if ((d.signals || 0) > 0) {
+          badges.push(`<span class="date-chip sig" title="全自选池当日共 ${d.signals} 条信号">全池 ${d.signals}信号</span>`);
+        }
+        if ((d.shadow_total || 0) > 0) badges.push(`<span class="date-chip ai">AI ${d.shadow_total}</span>`);
+        if (!badges.length || !d.has_minutes) {
+          badges.push(`<span class="date-chip">${d.has_minutes ? "分时" : "无分时"}</span>`);
+        }
+        return `
+          <button type="button" class="date-opt ${active ? "active" : ""}" role="option" aria-selected="${active}" data-pick-day="${esc(d.date)}">
+            <span class="date-opt-main">
+              <span class="date-opt-day">${esc(d.date)}</span>
+              <span class="date-opt-wk">${esc(d.weekday || "")}</span>
+            </span>
+            <span class="date-opt-badges">
+              ${badges.join("")}
+              ${active ? checkSvg : ""}
+            </span>
+          </button>
+        `;
+      }).join("")
+      : `<div class="date-popover-empty">暂无更早的历史交易日记录</div>`;
+
+    const fullHtml = `${liveHtml}<div class="date-popover-divider"></div>${histHtml}`;
+    if (listEl._datePopoverHtml !== fullHtml) {
+      listEl.innerHTML = fullHtml;
+      listEl._datePopoverHtml = fullHtml;
+    }
+  }
+
+  function closeDatePopover(restoreFocus = false) {
+    const pop = $("date-picker-popover");
+    if (!pop || pop.classList.contains("hidden")) return;
+    pop.classList.add("hidden");
+    app.replay.open = false;
+    $("btn-work-date")?.setAttribute("aria-expanded", "false");
+    $("btn-work-date-mobile")?.setAttribute("aria-expanded", "false");
+    if (restoreFocus) {
+      const mobileBtn = $("btn-work-date-mobile");
+      const deskBtn = $("btn-work-date");
+      const target = (deskBtn && deskBtn.offsetParent !== null) ? deskBtn : mobileBtn;
+      target?.focus({ preventScroll: true });
+    }
+  }
+
+  function openDatePopover() {
+    const pop = $("date-picker-popover");
+    if (!pop) return;
+    $("notice-center").open = false;
+    closeAppleDropdown();
+    app.replay.open = true;
+    renderDatePopover();
+    pop.classList.remove("hidden");
+    $("btn-work-date")?.setAttribute("aria-expanded", "true");
+    $("btn-work-date-mobile")?.setAttribute("aria-expanded", "true");
+    const activeRow = $("date-popover-list")?.querySelector(".date-opt.active");
+    activeRow?.scrollIntoView({ block: "nearest" });
+    if (!app.replay.days.length || Date.now() - app.replay.daysLoadedAt > 60000) {
+      loadReplayDays(true).catch(() => {});
+    }
+  }
+
+  function toggleDatePopover() {
+    if (app.replay.open) closeDatePopover(false);
+    else openDatePopover();
+  }
+
+  async function loadReplayDays(force = false) {
+    if (!force && app.replay.days.length && Date.now() - app.replay.daysLoadedAt < 60000) {
+      return app.replay.days;
+    }
+    try {
+      const res = await fetch("/api/replay/days", { cache: "no-store" });
+      if (!res.ok) return app.replay.days;
+      const body = await res.json();
+      if (Array.isArray(body?.days)) {
+        app.replay.days = body.days;
+        app.replay.daysLoadedAt = Date.now();
+        renderDateNavigationControls(app.data);
+        if (app.replay.open) renderDatePopover();
+      }
+    } catch (_) {}
+    return app.replay.days;
+  }
+
+  async function enterReplayDate(dateStr) {
+    if (!dateStr || dateStr === "__LIVE__") {
+      exitReplayMode();
+      return;
+    }
+    closeDatePopover(false);
+    if (app.replay.date === dateStr && app.replay.data) return;
+    app.followSignal = null;
+
+    const cached = app.replay.cache[dateStr];
+    if (cached) {
+      app.replay.seq += 1;
+      app.replay.loading = false;
+      setReplayLoadingState(false);
+      app.replay.date = dateStr;
+      app.replay.data = cached;
+      app.data = cached;
+      renderAll();
+      return;
+    }
+
+    const reqSeq = ++app.replay.seq;
+    app.replay.loading = true;
+    const loadTimer = setTimeout(() => {
+      if (app.replay.seq === reqSeq && app.replay.loading) setReplayLoadingState(true);
+    }, 120);
+    try {
+      const res = await fetch(`/api/replay/day?date=${encodeURIComponent(dateStr)}`, { cache: "no-store" });
+      const payload = await res.json().catch(() => null);
+      if (reqSeq !== app.replay.seq) return;
+      if (!res.ok || !payload || !Array.isArray(payload.stocks)) {
+        throw new Error(payload?.error || `HTTP ${res.status}`);
+      }
+      const cacheKeys = Object.keys(app.replay.cache);
+      if (cacheKeys.length >= 24) delete app.replay.cache[cacheKeys[0]];
+      app.replay.cache[dateStr] = payload;
+      app.replay.date = dateStr;
+      app.replay.data = payload;
+      app.data = payload;
+      renderAll();
+    } catch (e) {
+      if (reqSeq === app.replay.seq) {
+        notifyAction(`加载 ${dateStr} 历史回看失败：${e.message}`, "danger");
+      }
+    } finally {
+      if (reqSeq === app.replay.seq) {
+        clearTimeout(loadTimer);
+        app.replay.loading = false;
+        setReplayLoadingState(false);
+      }
+    }
+  }
+
+  function exitReplayMode() {
+    closeDatePopover(false);
+    app.replay.seq += 1;
+    app.replay.loading = false;
+    setReplayLoadingState(false);
+    if (!app.replay.date) return;
+    app.replay.date = null;
+    app.replay.data = null;
+    app.followSignal = null;
+    if (app.liveData) {
+      app.data = app.liveData;
+      renderAll();
+    } else {
+      refreshOnce().catch(() => {});
     }
   }
 
@@ -5652,6 +6413,7 @@
       chartCtrl.motion.finish();
     }
     if (stock) renderWorkContext(app.data, stock);
+    syncAllLiquidIndicators(true);
     if (navigate) {
       nav.focus({ preventScroll: true });
       window.scrollTo(0, 0);
@@ -5660,12 +6422,35 @@
 
   function renderWorkContext(data, stock) {
     const day = data.date || "";
+    const isReplay = Boolean(data.replay_mode);
     const date = $("work-date");
     date.textContent = day;
     date.dateTime = day;
-    const delayed = stock.stale && !isOffMarketMode(data);
+    const dateTag = $("work-date-tag");
+    if (dateTag) dateTag.classList.toggle("hidden", !isReplay);
+    $("btn-work-date")?.classList.toggle("is-replay", isReplay);
+    const mBtn = $("btn-work-date-mobile");
+    if (mBtn) {
+      mBtn.classList.toggle("is-replay", isReplay);
+      const mLbl = $("work-date-mobile");
+      if (mLbl) mLbl.textContent = isReplay ? `回看 ${day.slice(5)}` : (day || "--");
+    }
+    const replayBanner = $("replay-banner");
+    if (replayBanner) {
+      replayBanner.hidden = !isReplay;
+      if (isReplay) {
+        $("replay-banner-date").textContent = `${day}${data.replay_weekday ? ` (${data.replay_weekday})` : ""}`;
+      }
+    }
+    const sigTitle = $("signals-card-title");
+    if (sigTitle) sigTitle.textContent = isReplay ? "当日信号台账" : "今日信号台账";
+    renderDateNavigationControls(data);
+
+    const delayed = !isReplay && stock.stale && !isOffMarketMode(data);
     const quoteContext = $("quote-context");
-    quoteContext.textContent = delayed ? "行情已过期 · 自动信号暂停"
+    quoteContext.textContent = isReplay
+      ? `历史收盘 · ${day}${data.replay_weekday ? ` (${data.replay_weekday})` : ""}`
+      : delayed ? "行情已过期 · 自动信号暂停"
       : stock.chart_preview ? `分时回看 ${stock.preview_date || ""}` : "";
     quoteContext.classList.toggle("stale-quote", Boolean(delayed));
     const windows = (data.rules?.windows || []).map((slot) => `<span>${esc(slot)}</span>`).join("");
@@ -5673,16 +6458,38 @@
 
     const carried = stock.overnight_positions || [];
     let action = "";
-    if (stock.position?.pending_close || carried.some((position) => position.pending_close)) action = "出场已触发，等待确认平仓";
-    else if (stock.pending) action = `${stock.pending.op || "做 T 信号"} · 等待确认成交`;
-    else if (carried.length) action = `${carried.length} 笔隔夜持仓正在跟踪`;
-    else if (stock.position) action = "持仓正在跟踪";
-    else if (stock.state === "IDLE" && stock.verdict?.can_force_confirm && stock.verdict.id) action = "规则信号待人工复核";
+    if (!isReplay) {
+      if (stock.position?.pending_close || carried.some((position) => position.pending_close)) action = "出场已触发，等待确认平仓";
+      else if (stock.pending) action = `${stock.pending.op || "做 T 信号"} · 等待确认成交`;
+      else if (carried.length) action = `${carried.length} 笔隔夜持仓正在跟踪`;
+      else if (stock.position) action = "持仓正在跟踪";
+      else if (stock.state === "IDLE" && stock.verdict?.can_force_confirm && stock.verdict.id) action = "规则信号待人工复核";
+    }
     $("execution-indicator").classList.toggle("hidden", !action);
     $("position-status").textContent = action;
-    $("position-shortcut").hidden = !action || !$("view-execution").hidden;
-    const html = `<dl class="quick-metrics"><div><dt>触发信号</dt><dd>${esc(stock.signal_count ?? 0)}</dd></div><div><dt>做 T 成交</dt><dd>${esc(stock.t_count ?? 0)}</dd></div></dl>
-      <p class="quick-state">${esc(action || STATE_LABELS[stock.state] || "等待数据")}</p>`;
+    $("position-shortcut").hidden = isReplay || !action || !$("view-execution").hidden;
+    const checks = stock.checks || {};
+    const firedSet = new Set(stock.fired || []);
+    const opsPulse = ["急跌错杀", "龙头补涨", "脉冲衰竭"].map((op) => {
+      const list = Array.isArray(checks[op]) ? checks[op] : [];
+      const okN = list.filter((c) => c.ok).length;
+      const totN = list.length;
+      const pct = totN ? Math.round((okN / totN) * 100) : 0;
+      const isFired = firedSet.has(op);
+      return `<div class="quick-op-row ${isFired ? "fired" : ""}">
+        <span class="quick-op-name">${esc(op)}</span>
+        <span class="quick-op-track"><i style="width:${pct}%"></i></span>
+        <span class="quick-op-ratio">${totN ? `${okN}/${totN}` : "待机"}</span>
+      </div>`;
+    }).join("");
+    const quickStateText = isReplay
+      ? ((stock.t_count || 0) > 0
+        ? `当日实盘做 T ${stock.t_count} 笔`
+        : ((stock.signal_count || 0) > 0 ? `当日共产生 ${stock.signal_count} 条放行信号` : "历史收盘只读"))
+      : (action || STATE_LABELS[stock.state] || "等待数据");
+    const html = `<dl class="quick-metrics"><div><dt>${isReplay ? "当日信号" : "触发信号"}</dt><dd>${esc(stock.signal_count ?? 0)}</dd></div><div><dt>${isReplay ? "当日做 T" : "做 T 成交"}</dt><dd>${esc(stock.t_count ?? 0)}</dd></div></dl>
+      <div class="quick-ops-pulse" aria-label="三算子就绪状态">${opsPulse}</div>
+      <p class="quick-state">${esc(quickStateText)}</p>`;
     setHtmlIfChanged("execution-overview", $("execution-overview"), html, html);
   }
 
@@ -5698,7 +6505,7 @@
     localStorage.setItem("quant_t0_code", stock.code);
 
     const anyLiveAi = (data.stocks || []).some((s) => Boolean(s.live_ai?.latest || (s.signals || []).length));
-    if (!anyLiveAi) loadStandbyHistoryPreview();
+    if (!data.replay_mode && !anyLiveAi) loadStandbyHistoryPreview();
 
     renderTopbar(data);
     renderWorkContext(data, stock);
@@ -5715,6 +6522,7 @@
     renderShadowAI(stock, data.live_ai);
     renderExec(stock);
     renderSignals(stock);
+    if (app.replay.open) renderDatePopover();
     if (!$("push-modal").classList.contains("hidden")) renderPushModal(false);
     if (!$("settings-modal").classList.contains("hidden") && app.settings.tab === "push") renderSettingsModal(false);
   }
@@ -5739,7 +6547,7 @@
 
     $("op-tabs").addEventListener("click", (ev) => {
       const btn = ev.target.closest(".op-pill");
-      if (!btn) return;
+      if (!btn || btn.dataset.op === app.focusedOp) return;
       app.focusedOp = btn.dataset.op;
       renderOps(currentStock());
     });
@@ -5826,7 +6634,7 @@
 
     $("chart-mode-switch").addEventListener("click", (ev) => {
       const btn = ev.target.closest(".seg-btn");
-      if (!btn) return;
+      if (!btn || btn.dataset.mode === app.chartMode) return;
       app.chartMode = btn.dataset.mode;
       localStorage.setItem("quant_t0_chart_mode", app.chartMode);
       renderChartChrome(currentStock());
@@ -5843,13 +6651,59 @@
     });
 
     $("btn-fit").addEventListener("click", () => {
+      const btn = $("btn-fit");
+      if (btn && !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
+        btn.classList.remove("fit-spinning");
+        void btn.offsetWidth;
+        btn.classList.add("fit-spinning");
+        setTimeout(() => btn.classList.remove("fit-spinning"), 300);
+      }
       if (chartCtrl) {
         chartCtrl.motion.finish();
         chartCtrl.fit();
       }
     });
-    $("btn-history").addEventListener("click", () => openHistoryModal({ code: currentStock()?.code || "" }));
-    $("btn-shadow-hist").addEventListener("click", () => openHistoryModal({ tab: "shadow", code: currentStock()?.code || "" }));
+    $("btn-work-date")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleDatePopover();
+    });
+    $("btn-work-date-mobile")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleDatePopover();
+    });
+    $("btn-date-prev")?.addEventListener("click", () => {
+      const { prevDate } = getReplayNeighbors();
+      if (prevDate) enterReplayDate(prevDate);
+    });
+    $("btn-date-next")?.addEventListener("click", () => {
+      const { nextDate } = getReplayNeighbors();
+      if (nextDate) enterReplayDate(nextDate);
+    });
+    $("btn-replay-prev")?.addEventListener("click", () => {
+      const { prevDate } = getReplayNeighbors();
+      if (prevDate) enterReplayDate(prevDate);
+    });
+    $("btn-replay-next")?.addEventListener("click", () => {
+      const { nextDate } = getReplayNeighbors();
+      if (nextDate) enterReplayDate(nextDate);
+    });
+    $("btn-replay-ai-log")?.addEventListener("click", () => {
+      openHistoryModal({ date: app.replay.date || "", code: currentStock()?.code || "" });
+    });
+    $("btn-exit-replay")?.addEventListener("click", () => exitReplayMode());
+    $("date-picker-popover")?.addEventListener("click", (ev) => {
+      const opt = ev.target.closest("[data-pick-day]");
+      if (opt) enterReplayDate(opt.dataset.pickDay);
+    });
+    $("btn-history").addEventListener("click", () => openHistoryModal({
+      ...(app.replay.date ? { date: app.replay.date } : {}),
+      code: currentStock()?.code || "",
+    }));
+    $("btn-shadow-hist").addEventListener("click", () => openHistoryModal({
+      tab: "shadow",
+      ...(app.replay.date ? { date: app.replay.date } : {}),
+      code: currentStock()?.code || "",
+    }));
     $("btn-hist-refresh").addEventListener("click", () => loadAiHistory());
     $("btn-report").addEventListener("click", () => openModal("report-modal"));
     $("btn-report-refresh").addEventListener("click", () => loadReport());
@@ -5883,10 +6737,14 @@
       $("report-range").querySelectorAll("[data-report-range]").forEach((x) => {
         x.classList.toggle("active", x === btn);
       });
+      syncLiquidIndicator($("report-range"));
       loadReport();
     });
     $("btn-push").addEventListener("click", () => openModal("push-modal"));
     $("btn-settings").addEventListener("click", () => openModal("settings-modal"));
+    $("btn-theme")?.addEventListener("click", () => {
+      setTheme(currentTheme() === "titanium" ? "light" : "titanium");
+    });
     $("btn-settings-refresh").addEventListener("click", () => {
       pullSettingsFormDom();
       loadLlmOverview({ resetForm: false, renderLoading: true });
@@ -5894,7 +6752,7 @@
 
     $("settings-tabs").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-settings-tab]");
-      if (!btn) return;
+      if (!btn || btn.dataset.settingsTab === app.settings.tab) return;
       if (app.settings.tab === "models") pullSettingsFormDom();
       app.settings.tab = btn.dataset.settingsTab;
       app.settings._tabChanged = true;
@@ -5910,14 +6768,17 @@
     });
     $("hist-stock-pills").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-hist-code]");
-      if (!btn) return;
-      app.history.code = btn.dataset.histCode || "";
+      const code = btn?.dataset.histCode || "";
+      if (!btn || code === (app.history.code || "")) return;
+      app.history.code = code;
+      syncHistoryControlsOptimistic();
       loadAiHistory();
     });
     $("hist-tabs").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-hist-tab]");
-      if (!btn) return;
+      if (!btn || btn.dataset.histTab === app.history.tab) return;
       app.history.tab = btn.dataset.histTab;
+      syncHistoryControlsOptimistic();
       if (app.history.tab === "report" && !app.history.data?.shadow_report) {
         loadAiHistory();
       } else if (app.history.data) {
@@ -5926,22 +6787,26 @@
     });
     $("hist-mode-bar").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-hist-mode]");
-      if (!btn) return;
+      if (!btn || btn.dataset.histMode === app.history.mode) return;
       app.history.mode = btn.dataset.histMode;
+      syncHistoryControlsOptimistic();
       loadAiHistory();
     });
     $("hist-body").addEventListener("click", (ev) => {
       const pick = ev.target.closest("[data-pick-hist-code]");
       if (pick) {
         app.history.code = pick.dataset.pickHistCode || "";
+        syncHistoryControlsOptimistic();
         loadAiHistory();
         return;
       }
       if (ev.target.id === "btn-hist-show-all") {
         app.history.mode = "all";
+        syncHistoryControlsOptimistic();
         loadAiHistory();
       } else if (ev.target.id === "btn-hist-all-code") {
         app.history.code = "";
+        syncHistoryControlsOptimistic();
         loadAiHistory();
       }
     });
@@ -5949,6 +6814,9 @@
     document.addEventListener("click", async (ev) => {
       const notice = $("notice-center");
       if (notice.open && !notice.contains(ev.target)) notice.open = false;
+      if (app.replay.open && !ev.target.closest("#date-picker-popover, #btn-work-date, #btn-work-date-mobile")) {
+        closeDatePopover(false);
+      }
       const destination = ev.target.closest("[data-view-link]");
       if (destination) {
         showWorkspaceView(destination.dataset.viewLink, true);
@@ -5999,7 +6867,7 @@
       if (openHist) {
         openHistoryModal({
           tab: openHist.dataset.openHistory || "shadow",
-          date: openHist.dataset.date || "",
+          date: openHist.dataset.date || app.replay.date || "",
           code: "",
         });
         return;
@@ -6010,6 +6878,10 @@
     document.addEventListener("keydown", (ev) => {
       keepToolDialogFocus(ev);
       if (ev.key === "Escape") {
+        if (app.replay.open) {
+          closeDatePopover(true);
+          return;
+        }
         if ($("notice-center").open) {
           $("notice-center").open = false;
           $("notice-center").querySelector("summary").focus();
@@ -6027,6 +6899,7 @@
     });
 
     $("btn-ask").addEventListener("click", async () => {
+      if (app.data?.replay_mode) return;
       const s = currentStock();
       if (!s) return;
       $("btn-ask").disabled = true;
@@ -6422,7 +7295,17 @@
       }
       const pBtn = ev.target.closest("[data-tok-period]");
       if (pBtn) {
-        app.settings.period = pBtn.dataset.tokPeriod || "today";
+        const nextP = pBtn.dataset.tokPeriod || "today";
+        if (nextP === app.settings.period) return;
+        app.settings.period = nextP;
+        app.settings._periodOptimistic = true;
+        const pTabs = $("settings-period-tabs");
+        pTabs?.querySelectorAll("[data-tok-period]").forEach((b) => {
+          const act = b === pBtn;
+          b.classList.toggle("active", act);
+          b.setAttribute("aria-pressed", String(act));
+        });
+        syncLiquidIndicator(pTabs);
         loadLlmOverview({ resetForm: false, renderLoading: false });
         return;
       }
@@ -6634,10 +7517,16 @@
         if (!res.ok) return false;
         const next = await res.json();
         if (!next || !Array.isArray(next.stocks)) return false;
-        app.data = next;
+        app.liveData = next;
         app.sseConnected = true;
         $("sse-dot")?.classList.remove("offline");
-        renderAll();
+        if (!app.replay.date) {
+          app.data = next;
+          renderAll();
+        } else {
+          if ($("push-count-badge")) $("push-count-badge").textContent = String((next.channels || []).length);
+          if (app.replay.open) renderDatePopover();
+        }
         return true;
       } catch (_) {
         return false;
@@ -6684,8 +7573,11 @@
               return;
             }
             if (msg && Array.isArray(msg.stocks)) {
-              app.data = msg;
-              renderAll();
+              app.liveData = msg;
+              if (!app.replay.date) {
+                app.data = msg;
+                renderAll();
+              }
             }
           } catch (_) {}
         };
@@ -6733,10 +7625,20 @@
       await new Promise((resolve) => setTimeout(resolve, 1200));
       ok = await refreshOnce();
     }
+    loadReplayDays().catch(() => {});
     connectStream();
   }
 
+  window.addEventListener("resize", () => {
+    syncAllLiquidIndicators(true);
+    const tabs = $("tabs");
+    if (tabs && tabs.scrollWidth > tabs.clientWidth) {
+      tabs.querySelector(".active")?.scrollIntoView({ behavior: "auto", inline: "center", block: "nearest" });
+    }
+  });
+
   window.addEventListener("DOMContentLoaded", () => {
+    initTheme();
     bindEvents();
     bootLoad();
   });

@@ -709,3 +709,240 @@ def test_live_shadow_auto_failover_on_429_and_stale_worker_guard(tmp_path):
     shadow.close()
     shadow2.close()
 
+
+def test_d037_timeout_wave_dedup_no_false_failover_and_smart_throttle(tmp_path, monkeypatch):
+    """D-037：并发同波超时合并防误熔断、3独立波次才切备、workers=2生效、90s智能节流+三路异动直通。"""
+    monkeypatch.setenv("MAGPIE_API_KEY", "local")
+    db = journal.conn(tmp_path / "d037.db")
+
+    # 1) 并发同波超时合并计数 + 前2波短退避不切备 + 第3波独立超时才切备（正式裁判纹丝不动）
+    cfg = {
+        **_cfg(),
+        "ai_base_url": "http://127.0.0.1:3425/v1",
+        "ai_api_key_env": "MAGPIE_API_KEY",
+        "model": "trae-cn/deepseek-v4.1-flash-max",
+        "live_ai_model": "codex/gpt-6-luna",
+        "ai_fallback_enabled": True,
+        "ai_fallback_base_url": "http://127.0.0.1:3425/v1",
+        "ai_fallback_api_key_env": "MAGPIE_API_KEY",
+        "ai_fallback_model": "auto/deepseek-v4.1-flash",
+        "live_ai_workers": 2,
+        "live_ai_timeout_sec": 45,
+        "live_ai_max_latency_sec": 45,
+        "live_ai_timeout_wave_sec": 20,
+        "live_ai_failover_timeout_waves": 3,
+        "live_ai_min_interval_sec": 90,
+        "live_ai_fast_move_pct": 0.0035,
+    }
+    sent_payloads = []
+
+    def _fake_factory():
+        class _Client:
+            class chat:
+                class completions:
+                    @staticmethod
+                    def create(**kwargs):
+                        sent_payloads.append(kwargs["messages"])
+                        class _Msg:
+                            content = json.dumps(_raw())
+                        class _Choice:
+                            message = _Msg()
+                        class _Usage:
+                            prompt_tokens = 100
+                            completion_tokens = 20
+                            total_tokens = 120
+                        class _Resp:
+                            choices = [_Choice()]
+                            usage = _Usage()
+                        return _Resp()
+        return _Client()
+
+    shadow = live_brain.LiveShadow(cfg, db, client_factory=_fake_factory, news_provider=lambda: {"002555": []})
+    shadow.reset_day("2026-11-23")
+    assert shadow.workers == 2  # 不再被强拉到 4
+
+    timeout_res = {
+        "model": "codex/gpt-6-luna",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "error": "APITimeoutError: Request timed out.",
+    }
+    timeout_v = {"action": "PASS", "note": "APITimeoutError: Request timed out."}
+
+    # 第 1 波：同一秒/5秒内 4 个并发超时全部合并计为第 1 波，仅短退避 15s，绝不切备！
+    with shadow._lock:
+        for dt_s in (0, 0, 1, 5):
+            fo = shadow._update_breaker_locked(NOW + timedelta(seconds=dt_s), timeout_res, timeout_v)
+            assert fo is None
+        assert shadow._timeout_waves == 1
+        assert shadow.cfg["live_ai_model"] == "codex/gpt-6-luna"
+        assert shadow.breaker_status(NOW + timedelta(seconds=5))["tripped"] is True
+        assert shadow.breaker_status(NOW + timedelta(seconds=5))["remaining_sec"] <= 15
+
+        # 第 2 波独立超时（+25s >= 20s）：短退避 30s，仍不切备
+        fo2 = shadow._update_breaker_locked(NOW + timedelta(seconds=25), timeout_res, timeout_v)
+        assert fo2 is None
+        assert shadow._timeout_waves == 2
+        assert shadow.cfg["live_ai_model"] == "codex/gpt-6-luna"
+        assert shadow.breaker_status(NOW + timedelta(seconds=26))["remaining_sec"] <= 30
+
+        # 中间若有 1 次成功返回，波次立刻清零
+        fo_ok = shadow._update_breaker_locked(
+            NOW + timedelta(seconds=60),
+            {"model": "codex/gpt-6-luna", "base_url": "http://127.0.0.1:3425/v1", "error": ""},
+            {"action": "WATCH", "note": ""},
+        )
+        assert fo_ok is None and shadow._timeout_waves == 0
+
+        # 真正连续 3 个独立超时波次（+100s, +130s, +165s）才切备至 auto/deepseek-v4.1-flash，正式裁判不变
+        assert shadow._update_breaker_locked(NOW + timedelta(seconds=100), timeout_res, timeout_v) is None
+        assert shadow._update_breaker_locked(NOW + timedelta(seconds=130), timeout_res, timeout_v) is None
+        fo3 = shadow._update_breaker_locked(NOW + timedelta(seconds=165), timeout_res, timeout_v)
+        assert fo3 is not None and fo3["to_model"] == "auto/deepseek-v4.1-flash"
+        assert shadow.cfg["live_ai_model"] == "auto/deepseek-v4.1-flash"
+        assert shadow.cfg["model"] == "trae-cn/deepseek-v4.1-flash-max"
+
+    # 2) 90s 智能节流 + 三路异动直通车（价格>=0.35% / 规则触发_urgent / CANDIDATE态）
+    shadow.reset_day("2026-11-23")
+    t0 = NOW
+    # 首次无冷却，直接派发并完成回收
+    assert _submit(shadow, "v1", t0, 10.00) is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    shadow.collect(t0 + timedelta(seconds=5), {"002555": "v1"}, {"002555": _quote(t0 + timedelta(seconds=5), 10.00)}, lambda q, n: True)
+    # 30s 后微动 +0.10% (10.01 < 0.35%) -> 被 90s 节流拦截，计入 throttled
+    assert _submit(shadow, "v2", t0 + timedelta(seconds=30), 10.01) is False
+    assert shadow.payload(t0 + timedelta(seconds=30))["counts"]["throttled"] >= 1
+    assert shadow.payload(t0 + timedelta(seconds=30))["min_interval_sec"] == 90.0
+
+    # 40s 后突然价格异动 +0.50% (10.05 >= 0.35%) -> 突破 90s 冷却秒发直通！
+    assert _submit(shadow, "v3", t0 + timedelta(seconds=40), 10.05) is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    shadow.collect(t0 + timedelta(seconds=45), {"002555": "v3"}, {"002555": _quote(t0 + timedelta(seconds=45), 10.05)}, lambda q, n: True)
+
+    # 60s 后无价格大动（10.06），但硬规则触发 _urgent=True -> 秒发直通且不向 LLM 泄露 _urgent
+    ev_u = live_brain.build_event(t0 + timedelta(seconds=60), "v4", cfg["profiles"][0], _quote(t0 + timedelta(seconds=60), 10.06), {"stock": _frame()}, 45)
+    ev_u["_now"] = t0 + timedelta(seconds=60)
+    ev_u["_urgent"] = True
+    assert shadow.submit("002555", "v4", ev_u) is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    assert "_urgent" not in sent_payloads[-1][1]["content"]
+    shadow.collect(t0 + timedelta(seconds=65), {"002555": "v4"}, {"002555": _quote(t0 + timedelta(seconds=65), 10.06)}, lambda q, n: True)
+
+    # 满 90s 后（t0 + 160s > 65s + 90s）即使无大波动也恢复正常轮巡放行
+    assert _submit(shadow, "v5", t0 + timedelta(seconds=160), 10.07) is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    shadow.collect(t0 + timedelta(seconds=165), {"002555": "v5"}, {"002555": _quote(t0 + timedelta(seconds=165), 10.07)}, lambda q, n: True)
+
+    # 上一条有效结论为 CANDIDATE 时，10s 内无视冷却直接直通紧盯
+    shadow.latest["002555"] = {"current": True, "verdict": {"action": "CANDIDATE", "direction": "BUY_T"}}
+    assert _submit(shadow, "v6", t0 + timedelta(seconds=175), 10.07) is True
+    shadow.close()
+
+
+def test_d038_urgent_rising_edge_and_cooldown_prevents_throttle_bypass(tmp_path, monkeypatch):
+    """D-038：规则持续触发期间不得击穿 90s 节流（LiveShadow 冷却防抖 + Engine 上升沿检测双保险）。"""
+    from quant_orchestrator.watch import engine as eng, history
+
+    monkeypatch.setenv("MAGPIE_API_KEY", "local")
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "d038_urgent.db")
+    cfg = {
+        **_cfg(),
+        "trade_cal_path": None,
+        "live_ai_min_interval_sec": 90,
+        "live_ai_fast_move_pct": 0.0035,
+        "live_ai_urgent_cooldown_sec": 30,
+        "live_ai_workers": 2,
+    }
+
+    def _fake_factory():
+        class _Client:
+            class chat:
+                class completions:
+                    @staticmethod
+                    def create(**kwargs):
+                        class _Msg:
+                            content = json.dumps(_raw())
+                        class _Choice:
+                            message = _Msg()
+                        class _Usage:
+                            prompt_tokens = 100
+                            completion_tokens = 20
+                            total_tokens = 120
+                        class _Resp:
+                            choices = [_Choice()]
+                            usage = _Usage()
+                        return _Resp()
+        return _Client()
+
+    # 1) LiveShadow 层：连续 _urgent=True 在 30s 冷却内不重复击穿 90s 节流，满 30s 后再次允许
+    shadow = live_brain.LiveShadow(cfg, db, client_factory=_fake_factory, news_provider=lambda: {"002555": []})
+    shadow.reset_day("2026-11-23")
+    t0 = NOW
+    assert _submit(shadow, "u0", t0, 10.00) is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    shadow.collect(t0 + timedelta(seconds=5), {"002555": "u0"}, {"002555": _quote(t0 + timedelta(seconds=5), 10.00)}, lambda q, n: True)
+
+    def _submit_u(ver, ts, px):
+        ev = live_brain.build_event(ts, ver, cfg["profiles"][0], _quote(ts, px), {"stock": _frame()}, 45)
+        ev["_now"] = ts
+        ev["_urgent"] = True
+        return shadow.submit("002555", ver, ev)
+
+    assert _submit_u("u1", t0 + timedelta(seconds=15), 10.00) is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    shadow.collect(t0 + timedelta(seconds=20), {"002555": "u1"}, {"002555": _quote(t0 + timedelta(seconds=20), 10.00)}, lambda q, n: True)
+
+    # 仅过 10s (< 30s urgent 冷却) 再送 _urgent=True，应被节流拦下！
+    assert _submit_u("u2", t0 + timedelta(seconds=25), 10.00) is False
+    # 过 35s (>= 30s urgent 冷却，相对 t0+15s) 再送 _urgent=True，允许直通
+    assert _submit_u("u3", t0 + timedelta(seconds=50), 10.00) is True
+    # 在途请求未完成期间：先来一笔满冷却后的 _urgent=True 落入 waiting，3s 后再来普通快照覆盖 waiting，
+    # 应保留 _urgent=True 标记，确保 collect() 时立即派发而非被 90s 节流丢弃
+    ev_u4 = live_brain.build_event(t0 + timedelta(seconds=85), "u4", cfg["profiles"][0], _quote(t0 + timedelta(seconds=85), 10.00), {"stock": _frame()}, 45)
+    ev_u4["_now"] = t0 + timedelta(seconds=85)
+    ev_u4["_urgent"] = True
+    assert shadow.submit("002555", "u4", ev_u4) is True
+    assert shadow.waiting["002555"][1].get("_urgent") is True
+    ev_u5 = live_brain.build_event(t0 + timedelta(seconds=88), "u5", cfg["profiles"][0], _quote(t0 + timedelta(seconds=88), 10.00), {"stock": _frame()}, 45)
+    ev_u5["_now"] = t0 + timedelta(seconds=88)
+    ev_u5["_urgent"] = False
+    assert shadow.submit("002555", "u5", ev_u5) is True
+    assert shadow.waiting["002555"][0] == "u5"
+    assert shadow.waiting["002555"][1].get("_urgent") is True
+    for _, _, fut in shadow.pending:
+        fut.result(timeout=5)
+    shadow.close()
+
+    # 2) Engine.submit_live 上升沿保护：r.fired 持续为 ["脉冲衰竭"] 时仅首轮置 _urgent=True，后续全为 False
+    e = eng.Engine(cfg, db=journal.conn(tmp_path / "d038_eng.db"))
+    e.new_day("2026-11-23")
+    e.trading_day = True
+    r = e.rt["002555"]
+    ts_base = datetime(2026, 11, 23, 13, 20, 0)
+    f = _frame(10.00)
+    f["datetime"] = pd.date_range(end=ts_base, periods=len(f), freq="1min")
+    for s in r.syms.values():
+        e.frames[s] = f
+        e.quotes[s] = _quote(ts_base, 10.00)
+    seen_urgent = []
+    monkeypatch.setattr(e.live_shadow, "submit", lambda code, ver, ev: seen_urgent.append(bool(ev.get("_urgent"))) or True)
+
+    r.fired = ["脉冲衰竭"]
+    e.submit_live(ts_base)                             # 上升沿 -> True
+    e.submit_live(ts_base + timedelta(seconds=10))     # 持续触发 -> False
+    e.submit_live(ts_base + timedelta(seconds=45))     # 即使已过 30s 冷却，只要未归零重触发仍是 False
+    r.fired = []
+    e.submit_live(ts_base + timedelta(seconds=50))     # 归零 -> False
+    r.fired = ["脉冲衰竭"]
+    e.submit_live(ts_base + timedelta(seconds=55))     # 距上次 True 仅 55s >= 30s -> 再次上升沿 True
+    assert seen_urgent == [True, False, False, False, True]
+    e.close()
+
+
+

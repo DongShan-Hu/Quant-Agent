@@ -23,6 +23,8 @@ import urllib.request
 import pandas as pd
 
 _UA = {"User-Agent": "Mozilla/5.0"}
+# D-038：国内行情接口强制直连，绕过 urllib 全局 _opener 首次缓存系统代理导致切网/关代理后永久 URLError 的隐患。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _tencent_symbol(symbol: str) -> str:
@@ -35,7 +37,8 @@ def _tencent_symbol(symbol: str) -> str:
 
 def _http_get(url: str, encoding: str = "gbk", timeout: float = 5) -> str:
     req = urllib.request.Request(url, headers=_UA)
-    return urllib.request.urlopen(req, timeout=timeout).read().decode(encoding, errors="ignore")
+    with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+        return resp.read().decode(encoding, errors="ignore")
 
 
 def _f(fields: list[str], i: int, default: float = 0.0) -> float:

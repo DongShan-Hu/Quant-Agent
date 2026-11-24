@@ -63,7 +63,16 @@ DEFAULT: dict = {
     "max_ai_latency_sec": 90,        # 从触发到 AI 返回超过它，信号作废，避免追价
     "ai_run_start": "09:15",         # 仅在 A 股开盘日该时间段内自动运行 AI，避免盘外空跑 token
     "ai_run_end": "15:30",
-    "max_price_drift": 0.005,        # AI 返回时现价相对触发价的自动放行漂移上限（0.50%）；超限至 1.0% 内转预警可人工确认
+    "max_price_drift": 0.005,        # AI 返回时现价相对触发价的不利追价漂移自动放行上限（0.50%）；超限至 1.0% 内转预警可人工确认
+    "max_favorable_drift": 0.015,    # 有利漂移（倒T涨更高 / 正T跌更低）自动放行上限（1.50%）；1.50%~2.50% 转复核预警，>2.50% 硬作废
+    "signal_dedup_pct": 0.005,       # 同标的同方向活跃参考跟踪/近窗口同价位防重复价差上限（0.50%）
+    "signal_dedup_min": 30,          # 同标的同方向放行后同价位防重复发单窗口（分钟）
+    "op1_index_drop_block": -0.020,  # D-036：基准指数当日跌幅 <= -2.0%（系统性单边暴跌）禁止 OP1 正T接飞刀
+    "op1_pm_etf_drop_block": -0.025, # D-036：午盘(>=13:00)非脱钩行业ETF <= -2.5% 且低于分时均线时禁止 OP1 弱反抽接飞刀
+    "op3_leader_pb_max_e_speed5": 0.002,  # D-038：OP3 仅凭龙头距日高回落触发时，若行业ETF 5分钟涨速 > +0.20% 视为早盘旧高/反攻陷阱
+    "op3_sector_surge_etf_chg": 0.020,    # D-038：OP3 强联动下行业ETF日涨 >= +2.0% 且底仓落后龙头 >= +1.5% 时禁主升浪逆势倒T
+    "op3_sector_surge_lag": 0.015,        # D-038：OP3 强板块主升禁倒T配套落后龙头幅度（+1.5%）
+    "same_side_sl_block_day": True,       # D-038：同标的同方向当日已触发止损（实盘或参考跟踪）后，当日不再同方向重复开单
     "bias_quantile": 0.85,           # 校准用的极值分位
     "calib_days": 30,                # 阈值用最近多少个交易日
     "stats_days": 60,                # 历史胜率用最近多少个交易日
@@ -76,13 +85,19 @@ DEFAULT: dict = {
     "fee_transfer_rate": 0.00001,    # 双边过户费：万0.1（A 股双边 0.002%，ETF 自动免收）
     "fee_slippage": 0.0,             # 实盘限价挂单默认滑点（0.0）
     "fee_stress_slippage": 0.001,    # 压力测试/含滑点对照单边滑点（双边 0.20%）
-    # D-030 持仓陪跑「先挂再纠正」动态出场算子参数（完整版：纯规则零延迟监听）
+    # D-030/D-036 持仓陪跑「先挂再纠正」动态出场算子参数（完整版：纯规则零延迟监听）
     "dynamic_exit_enabled": True,       # 开启持仓陪跑动态出场算子
-    "exit_arm_tp_ratio": 0.65,          # 浮盈达到原止盈目标的 65% 且 >= exit_arm_min_pct 即锁定保本止损
-    "exit_arm_min_pct": 0.0045,         # 保本止损激活最低浮盈门槛（+0.45%）
+    "exit_arm_tp_ratio": 0.70,          # 保本激活默认比例兜底（向后兼容旧配置）
+    "exit_arm_min_pct": 0.0050,         # 保本激活最低浮盈兜底（向后兼容旧配置）
+    "exit_arm_tp_ratio_buy": 0.80,      # 正T（BUY_T）保本激活比例：80%×TP，给足企稳震荡空间防震飞主升
+    "exit_arm_min_pct_buy": 0.0060,     # 正T保本激活最低浮盈门槛（+0.60%）
+    "exit_arm_tp_ratio_sell": 0.70,     # 倒T（SELL_T）保本激活比例：70%×TP，兼顾落袋胜率与完整止盈
+    "exit_arm_min_pct_sell": 0.0050,    # 倒T保本激活最低浮盈门槛（+0.50%）
     "exit_breakeven_buffer": 0.0010,    # 保本位在真实往返费率之上多留的安全利润垫（+0.10%）
     "exit_stall_tp_ratio": 0.75,        # 冲高受阻判定门槛：最高浮盈 >= 原目标 75%
-    "exit_stall_minutes": 3,            # 冲高受阻停滞时间（分钟，未再创新高且动能转弱则推送微调改挂）
+    "exit_stall_minutes": 3,            # 冲高受阻默认停滞时间（向后兼容）
+    "exit_stall_minutes_buy": 5,        # 正T冲高受阻停滞时间（分钟，防洗盘误催贱卖）
+    "exit_stall_minutes_sell": 3,       # 倒T深探停滞时间（分钟，倒T节奏快）
     "exit_strong_near_pct": 0.0020,     # 距预挂价 <= 0.20% 且脉冲强劲时提示可撤单转移动止盈追踪
     "exit_trail_drop_low_amp": 0.0025,  # 低波标的移动止盈最高点回吐触发幅度（0.25%）
     "exit_trail_drop_standard": 0.0030, # 标准/高波标的移动止盈最高点回吐触发幅度（0.30%）
@@ -112,10 +127,15 @@ DEFAULT: dict = {
     "live_ai_trim_bars": 10,
     "live_ai_bars": 45,
     "live_ai_max_tokens": 6000,
-    "live_ai_timeout_sec": 30,
-    "live_ai_max_latency_sec": 30,
-    # 单票严格单飞（1 in-flight + 最新快照覆盖排队），同时限制总线程池大小。
-    "live_ai_workers": 6,
+    "live_ai_timeout_sec": 45,
+    "live_ai_max_latency_sec": 45,
+    # D-037：低并发错峰 + 公开可配智能节流（默认 0 兼容全量单测；线上可设 90s + 0.35% 异动直通）+ 并发超时同波去重防误熔断
+    "live_ai_workers": 2,
+    "live_ai_min_interval_sec": 0,        # 单票最小评估间隔秒数（0=不节流；线上可配 90 省 80% 额度）
+    "live_ai_fast_move_pct": 0.0035,      # 节流期间价格异动 >= 0.35% / 规则触发 / CANDIDATE 态无视冷却秒发直通
+    "live_ai_urgent_cooldown_sec": 30,    # D-038：规则触发 _urgent 破冷却直通的最小间隔秒数，防持续触发击穿 90s 节流
+    "live_ai_timeout_wave_sec": 20,       # 20s 内同波并发超时合并计为 1 次故障波次，防一次抖动 3 连杀误切备
+    "live_ai_failover_timeout_waves": 3,  # 连续 3 个独立超时波次才切备（前 2 波仅短退避 15s/30s 重试；429/402 仍立刻切备）
     "live_ai_news_ttl_sec": 900,
     # 故障切换（A+B双轨：默认手动热切；开启后遇到429/402或连续熔断自动切去指定备用模型）
     "ai_fallback_enabled": False,

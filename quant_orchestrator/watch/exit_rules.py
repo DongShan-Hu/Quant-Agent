@@ -181,6 +181,19 @@ def _is_weak_deteriorating(buy: bool, price: float, row: dict | None) -> bool:
     return above_vwap and anchor_bad
 
 
+def _arm_pct_for(side: str, base_tp: float, cfg: dict | None) -> float:
+    """D-036：正/倒 T 差异化保本激活门槛（正T 80%×TP / 0.60% 防洗盘震飞；倒T 70%×TP / 0.50%）。"""
+    c = cfg or {}
+    buy = side == "BUY_T"
+    if buy:
+        arm_ratio = float(c.get("exit_arm_tp_ratio_buy", c.get("exit_arm_tp_ratio", 0.80)))
+        arm_min = float(c.get("exit_arm_min_pct_buy", c.get("exit_arm_min_pct", 0.0060)))
+    else:
+        arm_ratio = float(c.get("exit_arm_tp_ratio_sell", c.get("exit_arm_tp_ratio", 0.70)))
+        arm_min = float(c.get("exit_arm_min_pct_sell", c.get("exit_arm_min_pct", 0.0050)))
+    return min(max(arm_min, base_tp * arm_ratio), max(arm_min, base_tp * 0.90))
+
+
 def init_position_state(
     sid: int,
     code: str,
@@ -210,9 +223,7 @@ def init_position_state(
     be_pct = max(float(cost_pct) + be_buf, 0.0025)
     be_px = _price_from_fav(fill_r, be_pct, buy, code)
 
-    arm_ratio = float(cfg.get("exit_arm_tp_ratio", 0.65))
-    arm_min = float(cfg.get("exit_arm_min_pct", 0.0045))
-    arm_pct = min(max(arm_min, base_tp * arm_ratio), max(arm_min, base_tp * 0.90))
+    arm_pct = _arm_pct_for(side, base_tp, cfg)
 
     trail_drop = (
         float(cfg.get("exit_trail_drop_low_amp", 0.0025))
@@ -555,7 +566,8 @@ def evaluate_position(
     if price <= 0 or fill <= 0:
         return {"close_result": None, "close_title": "", "close_text": "", "close_color": "", "events": [], "changed": False}
 
-    # 待用户确认已平仓期间（2A）：绝不每 3 秒重复发触发邮件，仅静默刷新极值供页面参考
+    # 待用户确认已平仓期间（2A）：绝不每 3 秒重复发触发邮件，静默刷新极值；
+    # D-036：若此前因保本/止损待确认但用户未平，现价反而重新突破原预挂止盈价，补发一次去重提醒消除盲区
     if isinstance(pos.get("pending_close"), dict):
         fav = _fav_pct(fill, price, buy)
         if fav > float(pos.get("peak_fav_pct") or 0.0):
@@ -563,7 +575,27 @@ def evaluate_position(
             pos["peak_price"] = costs.round_price(price, code)
             pos["peak_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
             changed = True
-        return {"close_result": None, "close_title": "", "close_text": "", "close_color": "", "events": [], "changed": changed}
+        pc_reason = str(pos["pending_close"].get("reason") or "")
+        hit_orig_hang = (hang_px > 0) and ((price >= hang_px) if buy else (price <= hang_px))
+        if (
+            hit_orig_hang
+            and pc_reason != "止盈"
+            and (pos.get("mode") or "prehang") == "prehang"
+            and "PENDING_HIT_TARGET" not in notified
+        ):
+            tip = (
+                f"你此前触发【{pc_reason}】尚未确认平仓，现价 ¥{_fmt_px(price, code)} 已重新突破原预挂止盈价 "
+                f"¥{_fmt_px(hang_px, code)}！若券商原限价挂单未撤，可能已止盈成交，请核对券商成交并点「确认已平仓」按实价结账"
+            )
+            pos["advice_text"] = tip
+            _emit(
+                "PENDING_HIT_TARGET",
+                f"💡 {name} 重破原预挂止盈价 ¥{_fmt_px(hang_px, code)}",
+                tip,
+                color="red",
+                event_tag="PENDING_HIT_TARGET",
+            )
+        return {"close_result": None, "close_title": "", "close_text": "", "close_color": "", "events": events, "changed": changed}
 
     # --- 1. 离场触发判定（先查防守/移动止盈，再查预挂限价止盈） ---
     sl_allowed = (not is_overnight) or (t_hm >= int(sl_start_hm))
@@ -667,7 +699,7 @@ def evaluate_position(
     hang_fav = max(0.001, _fav_pct(fill, hang_px, buy))
     be_pct = float(pos.get("breakeven_pct") or 0.0025)
     be_px = float(pos.get("breakeven_price") or _price_from_fav(fill, be_pct, buy, code))
-    arm_pct = float(pos.get("arm_pct") or max(0.0045, base_tp * 0.65))
+    arm_pct = float(pos.get("arm_pct") or _arm_pct_for(pos["side"], base_tp, cfg))
     trail_drop = float(pos.get("trail_drop") or 0.0030)
     bid_ratio, bid1, ask1 = _book_bid_ratio(quote)
 
@@ -738,9 +770,13 @@ def evaluate_position(
         )
         return {"close_result": None, "close_title": "", "close_text": "", "close_color": "", "events": events, "changed": changed}
 
-    # --- 6. 情景 B：冲高受阻（距挂价差几分钱、停滞 >= 3 分钟且动能转弱）→ 建议微调改挂 ---
+    # --- 6. 情景 B：冲高受阻（距挂价差几分钱、停滞达标且动能转弱）→ 建议贴高点微调改挂 ---
     stall_ratio = float(cfg.get("exit_stall_tp_ratio", 0.75))
-    stall_mins = float(cfg.get("exit_stall_minutes", 3.0))
+    stall_mins = (
+        float(cfg.get("exit_stall_minutes_buy", cfg.get("exit_stall_minutes", 5.0)))
+        if buy
+        else float(cfg.get("exit_stall_minutes_sell", cfg.get("exit_stall_minutes", 3.0)))
+    )
     peak_dt = _parse_ts(pos.get("peak_at"))
     stalled_sec = (now - peak_dt).total_seconds() if peak_dt else 0.0
     if (
@@ -750,30 +786,36 @@ def evaluate_position(
         and _is_stalling_fading(buy, row, bid_ratio, fav, peak_fav)
         and "AMEND_NEAR_HIGH" not in notified
     ):
-        # 贴盘口主动价：正T卖出看买一/现价，倒T买回看卖一/现价，但严格不劣于保本位
+        # D-036 收窄改挂让幅：贴近高点回吐 <=0.15% 与盘口价取较优者，避免一次性贱卖，同时严格优于保本线+0.15%
         raw_sug = (bid1 if (buy and bid1 and bid1 > 0) else (ask1 if ((not buy) and ask1 and ask1 > 0) else price))
-        sug_px = costs.round_price(raw_sug, code)
+        raw_sug_r = costs.round_price(raw_sug, code)
+        peak_tight = _price_from_fav(fill, max(be_pct + 0.0015, peak_fav - 0.0015), buy, code)
+        floor_px = _price_from_fav(fill, be_pct + 0.0015, buy, code)
+        tick = 10 ** (-costs.tick_decimals(code))
         if buy:
-            sug_px = max(sug_px, be_px)
+            sug_px = min(costs.round_price(hang_px - tick, code), max(raw_sug_r, peak_tight, floor_px, be_px))
+            valid_amend = sug_px < hang_px and sug_px >= be_px
         else:
-            sug_px = min(sug_px, be_px)
-        gap_yuan = abs(hang_px - float(pos["peak_price"]))
-        pos["suggested_hang"] = sug_px
-        pos["stage"] = "STALL_AMEND"
-        pos["stage_label"] = STAGE_LABELS["STALL_AMEND"]
-        pos["advice_code"] = "AMEND_NEAR_HIGH"
-        pos["advice_text"] = (
-            f"冲高受阻（最高 ¥{_fmt_px(pos['peak_price'], code)} 距挂价差 ¥{_fmt_px(gap_yuan, code)}，停滞 {stalled_sec / 60:.0f} 分钟且动能转弱）："
-            f"建议撤原挂单 ¥{_fmt_px(hang_px, code)}，微调改挂 ¥{_fmt_px(sug_px, code)} 主动落袋"
-        )
-        _emit(
-            "AMEND_NEAR_HIGH",
-            f"⚡ {name} 冲高受阻，建议改挂 ¥{_fmt_px(sug_px, code)}",
-            pos["advice_text"],
-            color="orange",
-            event_tag="AMEND_NEAR_HIGH",
-        )
-        return {"close_result": None, "close_title": "", "close_text": "", "close_color": "", "events": events, "changed": changed}
+            sug_px = max(costs.round_price(hang_px + tick, code), min(raw_sug_r, peak_tight, floor_px, be_px))
+            valid_amend = sug_px > hang_px and sug_px <= be_px
+        if valid_amend:
+            gap_yuan = abs(hang_px - float(pos["peak_price"]))
+            pos["suggested_hang"] = sug_px
+            pos["stage"] = "STALL_AMEND"
+            pos["stage_label"] = STAGE_LABELS["STALL_AMEND"]
+            pos["advice_code"] = "AMEND_NEAR_HIGH"
+            pos["advice_text"] = (
+                f"冲高受阻（最高 ¥{_fmt_px(pos['peak_price'], code)} 距挂价差 ¥{_fmt_px(gap_yuan, code)}，停滞 {stalled_sec / 60:.0f} 分钟且动能转弱）："
+                f"建议撤原挂单 ¥{_fmt_px(hang_px, code)}，微调改挂 ¥{_fmt_px(sug_px, code)} 主动落袋"
+            )
+            _emit(
+                "AMEND_NEAR_HIGH",
+                f"⚡ {name} 冲高受阻，建议改挂 ¥{_fmt_px(sug_px, code)}",
+                pos["advice_text"],
+                color="orange",
+                event_tag="AMEND_NEAR_HIGH",
+            )
+            return {"close_result": None, "close_title": "", "close_text": "", "close_color": "", "events": events, "changed": changed}
 
     # --- 7. 情景 D：弱势久盘 + 板块转差 → 建议把高目标预挂降级至保本微盈位 ---
     weak_mins = float(cfg.get("exit_weak_hold_minutes", 45.0))

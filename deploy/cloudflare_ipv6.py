@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
+import subprocess
 import time
 import sys
 import urllib.error
@@ -34,7 +37,6 @@ SWITCH_FILE = ROOT / "deploy" / "ipv6-direct.enabled"
 DNS_API = "https://api.cloudflare.com/client/v4"
 ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
 PREFERRED_IPV6_FILE = ROOT / "deploy" / "preferred-ipv6.txt"
-INTERFACE = "en1"
 CHALLENGE_NAME = f"_acme-challenge.{HOSTNAME}"
 
 
@@ -96,25 +98,31 @@ def api_request(path: str, method: str = "GET", body: dict | None = None, token:
 
 
 def select_ipv6() -> str:
-    output = __import__("subprocess").check_output(["/sbin/ifconfig", INTERFACE], text=True)
+    output = subprocess.check_output(["/sbin/ifconfig", "-a"], text=True)
+    route = subprocess.run(["/sbin/route", "-n", "get", "-inet6", "default"],
+                           capture_output=True, text=True, check=False)
+    match = re.search(r"^\s*interface:\s+(\S+)", route.stdout, re.MULTILINE)
+    default_iface = match[1] if match else None
+    global_unicast = ipaddress.IPv6Network("2000::/3")
+    unusable = {"deprecated", "tentative", "duplicated", "detached"}
     addresses = []
-    for line in output.splitlines():
-        line = line.strip()
-        if not line.startswith("inet6 "):
+    for block in re.split(r"\n(?=\w+:)", output):
+        interface, _, _ = block.partition(":")
+        lines = [line.strip() for line in block.splitlines()]
+        if not re.fullmatch(r"en\d+", interface) or "status: active" not in lines:
             continue
-        address = line.split()[1].split("%")[0]
-        if address.startswith("fe80:") or address.startswith("fd") or address == "::1":
-            continue
-        temporary = "temporary" in line
-        secured = "secured" in line
-        deprecated = "deprecated" in line
-        if deprecated:
-            continue
-        addresses.append((not temporary, secured, address))
+        for line in lines:
+            if not line.startswith("inet6 "):
+                continue
+            _, value, *options = line.split()
+            address = ipaddress.IPv6Address(value.split("%", 1)[0])
+            flags = set(options)
+            if address in global_unicast and address.is_global and not unusable & flags:
+                addresses.append((interface == default_iface, "temporary" not in flags,
+                                  "secured" in flags, address))
     if not addresses:
-        raise RuntimeError("no global IPv6 address on " + INTERFACE)
-    addresses.sort(reverse=True)
-    return addresses[0][2]
+        raise RuntimeError("no usable global IPv6 address on an active Ethernet or Wi-Fi interface")
+    return str(max(addresses)[-1])
 
 
 def ensure_aaaa(*, update_dns: bool | None = None) -> None:

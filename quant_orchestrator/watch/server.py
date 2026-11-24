@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import journal, live_journal, live_report, llm, notify, settings
+from . import day_replay, journal, live_journal, live_report, llm, notify, settings
 from .engine import Engine
 from ..log import get_logger
 
@@ -591,6 +591,32 @@ def create_app(cfg: dict, engine: Engine | None = None, start_engine: bool = Tru
             })
 
         return JSONResponse(await run_in_threadpool(_query))
+
+    @app.get("/api/replay/days")
+    async def replay_days():
+        """列出可供工作台整日只读回看的历史交易日列表及摘要计数。"""
+        def _query() -> dict:
+            with engine.lock:
+                cfg_copy = dict(engine.cfg)
+                live_date = engine.date or datetime.now().strftime("%Y-%m-%d")
+            days = day_replay.available_days(cfg_copy, engine.db, live_date=live_date)
+            return clean({"live_date": live_date, "days": days})
+
+        return JSONResponse(await run_in_threadpool(_query))
+
+    @app.get("/api/replay/day")
+    async def replay_day(date: str = ""):
+        """按日期只读重建指定历史交易日全量工作台数据，不修改实时引擎状态。"""
+        def _query() -> dict:
+            with engine.lock:
+                cfg_copy = dict(engine.cfg)
+            return day_replay.build_day_payload(cfg_copy, engine.db, date)
+
+        try:
+            data = await run_in_threadpool(_query)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(clean(data))
 
     return app
 

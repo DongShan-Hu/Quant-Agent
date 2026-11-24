@@ -6,7 +6,7 @@
 
 - `ipv6_proxy.py`：默认监听 `:::443`，可用 `QUANT_IPV6_PROXY_PORT=8443` 改为高端口，用本机源站证书代理到 `127.0.0.1:8765`，支持 HTTP、SSE、WebSocket 风格请求。
 - `com.yiyeying.quant-ipv6-proxy-8443.plist`：8443 高端口反代的 launchd 常驻配置；证书存在时自动优先使用 `certs/cloudflare-origin.pem/.key`。
-- `cloudflare_ipv6.py`：读取本机 `en1` 稳定 IPv6，按开关更新 `quant.yiyeying.com` 的 `AAAA`（默认 `QUANT_IPV6_PROXIED=0` 灰云纯 DNS，`TTL=60`，不经过 Cloudflare 代理中转）；也包含 Let's Encrypt 生产 ACME DNS-01 签发逻辑。
+- `cloudflare_ipv6.py`：从活动的以太网或 Wi-Fi 网口选取公网 IPv6，优先使用 IPv6 默认路由网口的稳定地址，按开关更新 `quant.yiyeying.com` 的 `AAAA`（默认 `QUANT_IPV6_PROXIED=0` 灰云纯 DNS，`TTL=60`，不经过 Cloudflare 代理中转）；也包含 Let's Encrypt 生产 ACME DNS-01 签发逻辑。
 - `restore_tunnel_dns.py`：把 DNS 幂等恢复为原 Tunnel CNAME；Cloudflare API 固定走 IPv4，并带重试与回读校验。
 - `ensure_self_signed.py`：在正式源站证书不可用前，生成长期自签源站证书；浏览器侧仍由 Cloudflare 提供正式证书。
 - `switch_ipv6_direct.sh on|off|status`：启用/回滚/查看 IPv6 直连开关；`on` 先写入 AAAA 成功后才创建 `deploy/ipv6-direct.enabled`。
@@ -17,7 +17,7 @@
 ## 当前模式（灰云纯 DNS + 8443 直连）
 
 - 当前已通过 `switch_ipv6_direct.sh on` 创建 `deploy/ipv6-direct.enabled`，并将 `quant.yiyeying.com` 切换为 **Cloudflare 灰云纯 DNS（`proxied=False`，`TTL=60`）+ `:8443` 高位端口 + Let's Encrypt 正式证书**，彻底绕开 Cloudflare 洛杉矶（LAX）中转。
-- 外部原生 IPv6 设备（如手机 4G/5G 流量）直接访问入口：**`https://quant.yiyeying.com:8443/`**；后台 `com.yiyeying.quant-ipv6-ddns` 每 120 秒巡检并同步 `en1` 最新稳定 IPv6。
+- 具备原生 IPv6 的外部设备可打开 **`https://quant.yiyeying.com:8443/`**。后台 `com.yiyeying.quant-ipv6-ddns` 每 120 秒检查活动网口，并同步当前选中的公网 IPv6 地址。
 - 注意：`com.yiyeying.quant-tunnel`（`cloudflared`）仍在线待命，如需随时切回无端口 Cloudflare Tunnel CNAME，执行下方一键回滚命令即可。
 
 ## 切换条件

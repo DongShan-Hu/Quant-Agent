@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -188,6 +189,8 @@ async def lifespan(app: Starlette):
         timeout=None,
         follow_redirects=False,
         trust_env=False,
+        # Authentication cookies belong to the requesting browser.
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
     )
     try:
         yield

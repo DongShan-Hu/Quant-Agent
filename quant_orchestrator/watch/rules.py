@@ -94,16 +94,43 @@ def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = No
     l_speed3 = a["l_speed3"] if "l_speed3" in a else pd.Series(float("nan"), index=a.index)
     l_corr = a["l_corr"] if "l_corr" in a else pd.Series(0.5, index=a.index)
     e_corr = a["e_corr"] if "e_corr" in a else pd.Series(0.5, index=a.index)
+    i_chg = a["i_chg"] if "i_chg" in a else pd.Series(float("nan"), index=a.index)
+    e_chg = a["e_chg"] if "e_chg" in a else pd.Series(float("nan"), index=a.index)
+    idx_drop_block = float(cfg.get("op1_index_drop_block", -0.020))
+    pm_etf_drop_block = float(cfg.get("op1_pm_etf_drop_block", -0.025))
+    op3_lpb_max_es5 = cfg.get("op3_leader_pb_max_e_speed5", 0.002)
+    op3_surge_etf = cfg.get("op3_sector_surge_etf_chg", 0.020)
+    op3_surge_lag = cfg.get("op3_sector_surge_lag", 0.015)
+
     etf_decoupled = (e_corr < 0.20) & (a["i_speed5"] >= -0.002)
     leader_decoupled = (l_corr < 0.25) & (a["i_speed5"] >= -0.003)
-    indep_exhaust = (l_corr < 0.25) & (e_corr < 0.25) & (a["dev"] >= 0.015) & (a["rsi"] >= 75)
+    # D-036：OP3 脱钩时屏蔽无关龙头/ETF条件（防 OR 穿透），双锚点脱钩改用自身显著高偏离 >= +2.0%
+    l_linked = l_corr >= 0.25
+    e_linked = e_corr >= 0.25
+    indep_exhaust = (~l_linked) & (~e_linked) & (a["dev"] >= 0.020)
+    # D-038：OP3 仅凭龙头距日高回落触发时，若关联行业ETF 5分钟仍在强拉（> +0.20%）视为早盘旧高/深V反攻陷阱
+    l_pb_not_surging = (
+        True if op3_lpb_max_es5 is None
+        else ((~e_linked) | a["e_speed5"].isna() | (a["e_speed5"] <= float(op3_lpb_max_es5)))
+    )
+    l_pb_ok = l_linked & (a["l_pullback"] <= -th["leader_pullback"]) & l_pb_not_surging
+    # D-038：强联动板块大涨（ETF日涨 >= +2.0%）且底仓明显落后龙头（>= +1.5%）时，禁在主升补涨浪逆势倒T
+    sector_surge_block = (
+        e_linked
+        & pd.notna(e_chg) & (e_chg >= float(op3_surge_etf))
+        & pd.notna(a["l_chg"]) & pd.notna(a["chg"])
+        & ((a["l_chg"] - a["chg"]) >= float(op3_surge_lag))
+    ) if (op3_surge_etf is not None and op3_surge_lag is not None) else False
 
-    etf_ok = (a["e_close"] >= a["e_vwap"]) | (e_speed3 >= 0.0005) | etf_decoupled
+    etf_in_vwap = a["e_close"] >= a["e_vwap"]
+    pm_etf_weak = (a["hm"] >= 1300) & (~etf_decoupled) & pd.notna(e_chg) & (e_chg <= pm_etf_drop_block) & (~etf_in_vwap)
+    etf_ok = (etf_in_vwap | (e_speed3 >= 0.0005) | etf_decoupled) & (~pm_etf_weak)
+    i_chg_ok = i_chg.isna() | (i_chg > idx_drop_block)
     leader_ok = (((l_speed3.fillna(a["l_speed5"]) >= 0) | (a["l_speed5"] >= 0)) & (a["l_speed5"] >= -0.002)) | leader_decoupled
     op1 = (buy_ok
            & (a["dev"] <= th["vwap_bias_buy"]) & (a["rsi"] < th["rsi_oversold"])
            & etf_ok & leader_ok
-           & (a["i_speed5"] >= -0.003) & a["stabilized"] & bid_ok)
+           & (a["i_speed5"] >= -0.003) & i_chg_ok & a["stabilized"] & bid_ok)
     burst = (a["l_speed3"] >= th["leader_burst_speed"]) | (a["l_chg"] >= th["leader_burst_chg"])
     op2 = (buy_ok
            & (a["l_vol_ratio3"] >= th["leader_vol_ratio"]) & burst
@@ -117,7 +144,8 @@ def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = No
     op3 = (win
            & pd.notna(a["chg"]) & (a["chg"] >= 0)
            & (a["dev"] >= th["vwap_bias_sell"])
-           & ((a["l_pullback"] <= -th["leader_pullback"]) | (a["e_speed5"] < 0) | indep_exhaust)
+           & (l_pb_ok | (e_linked & (a["e_speed5"] < 0)) | indep_exhaust)
+           & (~sector_surge_block)
            & (eff_pb <= -0.001) & (eff_pb >= -0.005))
     a = a.copy()
     a["op_急跌错杀"], a["op_龙头补涨"], a["op_脉冲衰竭"] = op1.fillna(False), op2.fillna(False), op3.fillna(False)
@@ -149,16 +177,27 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
     ls3 = row["l_speed3"] if "l_speed3" in row.index else row["l_speed5"]
     l_corr = float(row["l_corr"]) if "l_corr" in row.index and pd.notna(row["l_corr"]) else 0.5
     e_corr = float(row["e_corr"]) if "e_corr" in row.index and pd.notna(row["e_corr"]) else 0.5
+    i_chg_val = row["i_chg"] if "i_chg" in row.index else float("nan")
+    e_chg_val = row["e_chg"] if "e_chg" in row.index else float("nan")
+    idx_drop_block = float(cfg.get("op1_index_drop_block", -0.020))
+    pm_etf_drop_block = float(cfg.get("op1_pm_etf_drop_block", -0.025))
+    op3_lpb_max_es5 = cfg.get("op3_leader_pb_max_e_speed5", 0.002)
+    op3_surge_etf = cfg.get("op3_sector_surge_etf_chg", 0.020)
+    op3_surge_lag = cfg.get("op3_sector_surge_lag", 0.015)
     etf_decoupled = (e_corr < 0.20) and pd.notna(row["i_speed5"]) and (row["i_speed5"] >= -0.002)
     leader_decoupled = (l_corr < 0.25) and pd.notna(row["i_speed5"]) and (row["i_speed5"] >= -0.003)
-    indep_exhaust = (
-        (l_corr < 0.25) and (e_corr < 0.25)
-        and pd.notna(row["dev"]) and (row["dev"] >= 0.015)
-        and pd.notna(row["rsi"]) and (row["rsi"] >= 75)
-    )
+    l_linked = l_corr >= 0.25
+    e_linked = e_corr >= 0.25
+    indep_exhaust = (not l_linked) and (not e_linked) and pd.notna(row["dev"]) and (row["dev"] >= 0.020)
 
     etf_in_vwap = pd.notna(row["e_close"]) and pd.notna(row["e_vwap"]) and (row["e_close"] >= row["e_vwap"])
-    etf_ok = etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005) or etf_decoupled
+    pm_etf_weak = (
+        (t >= 1300) and (not etf_decoupled)
+        and pd.notna(e_chg_val) and (float(e_chg_val) <= pm_etf_drop_block)
+        and (not etf_in_vwap)
+    )
+    etf_ok = (etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005) or etf_decoupled) and (not pm_etf_weak)
+    i_chg_ok = (not pd.notna(i_chg_val)) or (float(i_chg_val) > idx_drop_block)
     etf_val = es3 if pd.notna(es3) else (
         (row["e_close"] / row["e_vwap"] - 1) if (pd.notna(row["e_close"]) and pd.notna(row["e_vwap"]) and row["e_vwap"] > 0) else float("nan")
     )
@@ -178,8 +217,19 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
         or (pd.notna(row["cross_up_ma"]) and row["cross_up_ma"])
         or (pd.notna(row["speed3"]) and row["speed3"] >= 0.002 and pd.notna(row["dev"]) and row["dev"] <= 0.004)
     )
-    l_pb_ok = pd.notna(row["l_pullback"]) and row["l_pullback"] <= -th["leader_pullback"]
-    e_sp5_ok = pd.notna(row["e_speed5"]) and row["e_speed5"] < 0
+    l_pb_raw_ok = l_linked and pd.notna(row["l_pullback"]) and row["l_pullback"] <= -th["leader_pullback"]
+    l_pb_not_surging = (
+        True if op3_lpb_max_es5 is None
+        else ((not e_linked) or (not pd.notna(row["e_speed5"])) or (float(row["e_speed5"]) <= float(op3_lpb_max_es5)))
+    )
+    l_pb_ok = l_pb_raw_ok and l_pb_not_surging
+    e_sp5_ok = e_linked and pd.notna(row["e_speed5"]) and row["e_speed5"] < 0
+    sector_surge_block = bool(
+        op3_surge_etf is not None and op3_surge_lag is not None
+        and e_linked
+        and pd.notna(e_chg_val) and float(e_chg_val) >= float(op3_surge_etf)
+        and pd.notna(spread) and float(spread) >= float(op3_surge_lag)
+    )
     l_pb_txt = f"{row['l_pullback']:+.2%}" if pd.notna(row["l_pullback"]) else "--"
     e_sp5_txt = f"{row['e_speed5']:+.2%}" if pd.notna(row["e_speed5"]) else "--"
     raw_age = row["day_high_age"] if "day_high_age" in row.index else 0
@@ -191,15 +241,30 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
                bool(pd.notna(eff_pb) and -0.005 <= eff_pb <= -0.001))
     if wave_fallback and pb_chk["shown"]:
         pb_chk["shown"] += " (30分波段高点兜底)"
-    etf_chk = c("行业ETF在均线上/止跌", etf_val, ">= 均线 或 ETF 3分涨速 >= +0.05%", etf_ok)
-    if etf_decoupled and not (etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005)):
+    etf_chk = c("行业ETF在均线上/止跌", etf_val, f">= 均线 或 ETF 3分涨速 >= +0.05%（午盘跌<={pm_etf_drop_block:.1%}且均线下拦截）", etf_ok)
+    if pm_etf_weak:
+        etf_chk["shown"] = f"{etf_chk['shown']} (午盘ETF深跌{float(e_chg_val):+.2%}均线下)"
+    elif etf_decoupled and not (etf_in_vwap or (pd.notna(es3) and es3 >= 0.0005)):
         etf_chk["shown"] = f"{etf_chk['shown']} (ETF脱钩豁免)" if etf_chk["shown"] else "ETF脱钩豁免"
     leader_chk = c("龙头3/5分钟止跌", ls3_val, "3分/5分任一 >= 0 且5分 >= -0.2%", leader_ok)
     if leader_decoupled and not leader_raw_ok:
         leader_chk["shown"] = f"{leader_chk['shown']} (龙头脱钩豁免)" if leader_chk["shown"] else "龙头脱钩豁免"
-    ext_shown = f"龙头 {l_pb_txt} / ETF5分 {e_sp5_txt}"
+    idx_chk = c(
+        "大盘5分钟涨速",
+        row["i_speed5"],
+        f">= -0.30% 且大盘日跌幅 > {idx_drop_block:.1%}",
+        pd.notna(row["i_speed5"]) and row["i_speed5"] >= -0.003 and i_chg_ok,
+    )
+    if not i_chg_ok and pd.notna(i_chg_val):
+        idx_chk["shown"] = f"{idx_chk['shown']} (大盘日跌{float(i_chg_val):+.2%}禁接飞刀)"
+    ext_shown = f"龙头 {l_pb_txt}{'(脱钩忽略)' if not l_linked else ''} / ETF5分 {e_sp5_txt}{'(脱钩忽略)' if not e_linked else ''}"
+    if l_pb_raw_ok and not l_pb_not_surging:
+        ext_shown += " (ETF急拉忽略旧高回落)"
     if indep_exhaust and not (l_pb_ok or e_sp5_ok):
-        ext_shown += " (独立行情高RSI豁免)"
+        ext_shown += " (独立行情高偏离>=+2.0%)"
+    if sector_surge_block:
+        ext_shown += f" (板块强涨{float(e_chg_val):+.2%}+落后龙头{float(spread):+.2%}禁逆势倒T)"
+    lpb_need_tail = f"(且ETF5分<=+{float(op3_lpb_max_es5):.1%})" if op3_lpb_max_es5 is not None else ""
     out = {
         "急跌错杀": [
             c("时间窗口", t, " / ".join(cfg["windows"]), buy_win),
@@ -207,7 +272,7 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
             c("1分钟RSI", row["rsi"], f"< {th['rsi_oversold']}", pd.notna(row["rsi"]) and row["rsi"] < th["rsi_oversold"]),
             etf_chk,
             leader_chk,
-            c("大盘5分钟涨速", row["i_speed5"], ">= -0.30%", pd.notna(row["i_speed5"]) and row["i_speed5"] >= -0.003),
+            idx_chk,
             c("企稳（不再创新低）", None, "是", bool(pd.notna(row["stabilized"]) and row["stabilized"])),
         ],
         "龙头补涨": [
@@ -229,8 +294,8 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
                 "label": "龙头回落或ETF转负",
                 "value": None if pd.isna(row["l_pullback"]) else float(row["l_pullback"]),
                 "shown": ext_shown,
-                "need": f"龙头 <= -{th['leader_pullback']:.1%} 或 ETF5分 < 0（脱钩且偏离>=+1.5%/RSI>=75豁免）",
-                "ok": bool(l_pb_ok or e_sp5_ok or indep_exhaust),
+                "need": f"相关龙头 <= -{th['leader_pullback']:.1%}{lpb_need_tail} 或相关ETF5分 < 0（双脱钩需偏离>=+2.0%，板块强涨滞涨禁倒T）",
+                "ok": bool((l_pb_ok or e_sp5_ok or indep_exhaust) and (not sector_surge_block)),
             },
             pb_chk,
         ],

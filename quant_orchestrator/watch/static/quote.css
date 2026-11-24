@@ -1,9 +1,9 @@
-/* Market quotes and instrument selection */
+/* Apple Stocks Pro Watchlist (Live Sparklines + Solid % Pills) & Sculpted Hero Quote Bar */
 #tabs {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
   height: auto;
   padding: 0;
@@ -11,121 +11,361 @@
 }
 
 #tabs .stock-tab {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   justify-content: center;
-  gap: 5px;
   width: 100%;
   min-width: 0;
   height: auto;
-  min-height: 59px;
+  min-height: 54px;
   margin: 0;
-  padding: 9px 12px;
+  padding: 8px 10px;
   border: 1px solid transparent;
   border-radius: var(--radius-inset);
   background: transparent;
   text-align: left;
+  cursor: pointer;
 }
 #tabs .stock-tab.active {
-  border-color: #285278;
-  background: linear-gradient(110deg, #193653, #102136 85%);
-  box-shadow: var(--specular);
+  border-color: var(--hairline-mid);
+  background: var(--seg-active);
+  box-shadow: var(--seg-shadow);
 }
+#tabs .stock-tab.active[data-tone="up"] {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--up) 7%, transparent) 0%, transparent 62%), var(--seg-active);
+  border-color: color-mix(in srgb, var(--up) 22%, var(--hairline-mid));
+}
+#tabs .stock-tab.active[data-tone="down"] {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--down) 7%, transparent) 0%, transparent 62%), var(--seg-active);
+  border-color: color-mix(in srgb, var(--down) 22%, var(--hairline-mid));
+}
+#tabs .stock-tab:active { opacity: 0.88; }
 #tabs .stock-tab::before {
-  content: ""; position: absolute; inset: 16px auto 16px 0; width: 2px;
-  border-radius: 2px; background: #74c6ff; opacity: 0; pointer-events: none;
+  content: "";
+  position: absolute;
+  inset: 10px auto 10px 0;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  opacity: 0;
+  pointer-events: none;
 }
-#tabs .stock-tab.active::before { opacity: .9; }
-#tabs .stock-tab:active { border-color: var(--hairline-strong); }
+#tabs .stock-tab[data-tone="up"]::before { background: var(--up-solid); }
+#tabs .stock-tab[data-tone="down"]::before { background: var(--down-solid); }
+#tabs .stock-tab.active::before { opacity: 1; }
 #tabs .stock-tab::after { content: none; }
+
 @media (min-width: 1000px) {
-  #tabs .stock-tab { min-height: 55px; border-radius: 8px; }
   #tabs .stock-tab:not(.active)::after {
-    content: ""; position: absolute; inset: auto 10px -2px; height: 1px; width: auto;
-    transform: none; background: linear-gradient(90deg, #223247, #1c293b); pointer-events: none;
+    content: "";
+    position: absolute;
+    inset: auto 10px -2px;
+    height: 1px;
+    width: auto;
+    background: var(--hairline);
+    pointer-events: none;
   }
+  #tabs .stock-tab:last-child::after { display: none; }
 }
-#tabs .st-main,
-#tabs .st-quote {
-  display: flex;
-  flex-direction: row;
-  align-items: baseline;
-  justify-content: space-between;
+
+#tabs .st-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
   gap: 5px;
   min-width: 0;
-  line-height: 1.2;
+}
+#tabs .st-name-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 #tabs .st-name {
   min-width: 0;
   overflow: hidden;
   color: var(--text-main);
-  font: 550 14px/1.35 var(--font-ui);
+  font: 600 13px/1.25 var(--font-display);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#tabs .stock-tab.active .st-code { color: #cfdbeb; }
-@media (hover: hover) and (pointer: fine) {
-  #tabs .stock-tab:hover { background: var(--bg-hover); }
+#tabs .st-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
 }
-#tabs .st-price,
-#tabs .st-code,
-#tabs .st-chg {
+#tabs .st-code {
   flex-shrink: 0;
-  font-family: var(--font-mono);
+  font: 500 10.5px/1.2 var(--font-mono);
   font-variant-numeric: tabular-nums;
-  letter-spacing: -.025em;
+  color: var(--text-mute);
 }
-#tabs .st-price { font-size: 14px; font-weight: 600; }
-#tabs .st-code { font-size: 11px; color: var(--text-mute); }
-#tabs .st-chg { margin-left: auto; font-size: 11.5px; font-weight: 550; }
 #tabs .st-badge {
   min-width: 0;
   padding: 0;
   background: transparent;
   overflow: hidden;
-  font: 500 10px/1.35 var(--font-ui);
+  font: 500 10px/1.2 var(--font-ui);
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 #tabs .st-badge.st-idle,
 #tabs .st-badge.st-done { color: var(--text-mute); }
+#tabs .st-badge.st-pending,
+#tabs .st-badge.st-calib { color: var(--amber); background: transparent; }
+#tabs .st-badge.st-pos,
+#tabs .st-badge.st-stale { color: var(--up); background: transparent; }
 
+/* Authentic Apple Stocks Mini Intraday Sparkline SVG */
+.st-spark {
+  width: 38px;
+  height: 18px;
+  flex: 0 0 38px;
+  overflow: visible;
+  opacity: 0.86;
+  transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+#tabs .stock-tab:hover .st-spark,
+#tabs .stock-tab.active .st-spark { opacity: 1; }
+.st-spark.up { color: var(--up); }
+.st-spark.down { color: var(--down); }
+.st-spark .sp-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.st-spark .sp-base {
+  stroke: var(--hairline-mid);
+  stroke-width: 0.85;
+  stroke-dasharray: 2 2;
+}
+
+#tabs .st-price-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+}
+#tabs .st-price {
+  font: 600 13px/1.15 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  color: var(--text-main);
+}
+
+/* Authentic Apple Stocks Solid Colored % Pill Badges */
+#tabs .st-chg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  font: 600 10.5px/1.25 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  background: var(--chip-bg);
+  color: var(--text-soft);
+}
+#tabs .st-chg.up {
+  background: var(--up-solid);
+  color: #ffffff;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--up) 28%, transparent);
+}
+#tabs .st-chg.down {
+  background: var(--down-solid);
+  color: #ffffff;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--down) 26%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #tabs .stock-tab:not(.active):hover {
+    background: var(--bg-hover);
+    border-color: var(--hairline);
+  }
+}
+
+/* ── Sculpted Executive Instrument Quote Stage ─────────────────────────────── */
 #quote-heading { display: contents; }
 .quote-topline, .quote-security, .quote-meta, .quote-trade, .quote-change, .quote-glance, .quote-glance div {
   display: flex;
-  align-items: baseline;
+  align-items: center;
 }
-.quote-topline { flex-basis: 100%; min-width: 0; flex-wrap: wrap; gap: 3px 19px; }
-.quote-security { min-width: 0; gap: 12px; }
+.quote-topline {
+  flex-basis: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 18px;
+}
+.quote-security { min-width: 0; gap: 14px; flex-wrap: wrap; }
 .quote-security h1 {
-  margin: 0; min-width: 0; color: var(--text-main);
-  font: 650 clamp(19px, 1.4vw, 24px)/1.22 var(--font-ui);
-  letter-spacing: -.025em; overflow-wrap: anywhere;
+  margin: 0;
+  min-width: 0;
+  color: var(--text-main);
+  font: 700 clamp(21px, 1.55vw, 25px)/1.18 var(--font-display);
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
 }
-.quote-trade { flex: none; gap: 7px; }
+.quote-trade { flex: none; gap: 10px; align-items: baseline; }
 .quote-price {
-  border-radius: 3px; font: 550 clamp(22px, 1.7vw, 29px)/1.14 var(--font-ui);
-  letter-spacing: -.035em; font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  font: 700 clamp(25px, 1.9vw, 31px)/1.08 var(--font-mono);
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
 }
-.quote-change { gap: 6px; font: 500 12px/1.3 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.quote-change b { font-weight: 600; }
-.quote-meta, .quote-symbol { gap: 9px; white-space: nowrap; }
-.quote-meta, .quote-stamp, .quote-symbol { color: var(--text-mute); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
-.quote-symbol { display: inline-flex; align-items: center; gap: 4px; color: var(--text-soft); font-family: var(--font-mono); }
-.quote-exchange { padding: 0 3px; border-radius: 3px; background: rgb(225 232 246 / 7%); font-size: 10px; line-height: 1.4; }
-.quote-glance {
-  flex-wrap: wrap; gap: 2px 16px; padding: 0 0 0 17px; margin: 0;
-  border-left: 1px solid var(--hairline-mid);
+.quote-change {
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font: 600 12.5px/1.25 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: var(--chip-bg);
+  border: 1px solid var(--hairline);
 }
-.quote-glance div { gap: 5px; white-space: nowrap; }
-.quote-glance dt { color: var(--text-mute); font-size: 12px; }
-.quote-glance dd { margin: 0; color: var(--text-soft); font: 550 12px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; }
+.quote-change.up {
+  background: var(--up-soft);
+  border-color: color-mix(in srgb, var(--up) 26%, transparent);
+  color: var(--up);
+}
+.quote-change.down {
+  background: var(--down-soft);
+  border-color: color-mix(in srgb, var(--down) 26%, transparent);
+  color: var(--down);
+}
+.quote-change b { font-weight: 700; }
 
+.quote-telemetry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  min-width: 0;
+}
+.quote-glance {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.quote-glance div {
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--bg-inset);
+  border: 1px solid var(--hairline);
+  white-space: nowrap;
+}
+.quote-glance dt { color: var(--text-mute); font-size: 11px; font-weight: 500; }
+.quote-glance dd {
+  margin: 0;
+  color: var(--text-main);
+  font: 600 12px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Intraday High-Low Range Position Meter */
+.quote-range-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--bg-inset);
+  border: 1px solid var(--hairline);
+}
+.qrm-edge {
+  font: 500 10.5px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-mute);
+}
+.qrm-track {
+  position: relative;
+  width: 68px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--hairline-mid);
+}
+.qrm-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
+}
+.qrm-fill.up { background: var(--up); }
+.qrm-fill.down { background: var(--down); }
+.qrm-dot {
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--accent);
+  border: 1.5px solid var(--bg-surface-solid);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent);
+  transition: left 320ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease, box-shadow 200ms ease;
+}
+
+@keyframes tickUp {
+  0% { background: color-mix(in srgb, var(--up) 22%, transparent); }
+  100% { background: transparent; }
+}
+@keyframes tickDown {
+  0% { background: color-mix(in srgb, var(--down) 22%, transparent); }
+  100% { background: transparent; }
+}
+.tick-flash-up { animation: tickUp 720ms cubic-bezier(0.22, 1, 0.36, 1); padding-inline: 3px; margin-inline: -3px; }
+.tick-flash-down { animation: tickDown 720ms cubic-bezier(0.22, 1, 0.36, 1); padding-inline: 3px; margin-inline: -3px; }
+.qrm-dot.up {
+  background: var(--up);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--up) 28%, transparent);
+}
+.qrm-dot.down {
+  background: var(--down);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--down) 28%, transparent);
+}
+
+.quote-meta, .quote-symbol { gap: 8px; white-space: nowrap; }
+.quote-meta, .quote-stamp, .quote-symbol {
+  color: var(--text-mute);
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.quote-symbol {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+.quote-exchange {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+/* ── Expandable KPI Ribbon ─────────────────────────────────────────────────── */
 #kpi-ribbon {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
-  gap: 12px 16px;
-  padding: 10px 0;
+  gap: 10px 14px;
+  padding: 10px 0 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -133,131 +373,267 @@
 }
 #kpi-ribbon .kpi-tile {
   min-width: 0;
-  padding: 3px 0 5px 11px;
-  border-left: 2px solid var(--hairline-mid);
-  background: transparent;
+  padding: 8px 11px;
+  border: 1px solid var(--hairline);
+  border-left: 2.5px solid var(--hairline-mid);
+  border-radius: 8px;
+  background: var(--bg-inset);
   box-shadow: none;
 }
-#kpi-ribbon .kpi-tile.alert { border-color: var(--amber); }
-#kpi-ribbon .kpi-tile.up-glow { border-color: var(--up); }
+#kpi-ribbon .kpi-tile.alert { border-left-color: var(--amber); }
+#kpi-ribbon .kpi-tile.up-glow { border-left-color: var(--up); }
 #kpi-ribbon .kpi-label,
-#kpi-ribbon .kpi-sub { color: var(--text-mute); font: 400 12px/1.5 var(--font-ui); white-space: normal; }
-#kpi-ribbon .kpi-val { margin: 2px 0; font-size: 16px; line-height: 1.4; letter-spacing: -.035em; }
+#kpi-ribbon .kpi-sub {
+  color: var(--text-mute);
+  font: 400 11.5px/1.45 var(--font-ui);
+  white-space: normal;
+}
+#kpi-ribbon .kpi-val {
+  margin: 2px 0;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+}
 
-#chart-layers { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+/* ── Tactile Chart Layer Chips & Band Tags ─────────────────────────────────── */
+#chart-layers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+}
 #chart-layers .layer-chip {
   min-width: 0;
-  min-height: 31px;
+  min-height: 27px;
   max-width: 100%;
-  padding: 4px 6px;
-  gap: 5px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
+  padding: 3px 8px;
+  gap: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--bg-inset);
   color: var(--text-main);
-  font: 500 11.5px/1.4 var(--font-ui);
+  font: 500 11.5px/1.35 var(--font-ui);
   text-align: left;
+  cursor: pointer;
 }
 #chart-layers .layer-chip:hover,
-#chart-layers .layer-chip:focus-visible { background: var(--bg-hover); }
-#chart-layers .layer-chip.off { color: var(--text-mute); opacity: 1; }
-#chart-layers .layer-chip.off .layer-swatch { opacity: .48; }
-#chart-layers .layer-swatch { width: 12px; height: 3px; flex: 0 0 12px; }
-#chart-layers .layer-val { color: var(--text-soft); font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; }
+#chart-layers .layer-chip:focus-visible {
+  background: var(--btn-hover);
+  border-color: var(--hairline-mid);
+}
+#chart-layers .layer-chip.off {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-mute);
+  opacity: 0.78;
+}
+#chart-layers .layer-chip.off .layer-swatch { opacity: 0.35; }
+#chart-layers .layer-swatch { width: 11px; height: 2.5px; flex: 0 0 11px; border-radius: 2px; }
+#chart-layers .layer-val {
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
 #chart-layers .layer-chip.off .layer-val { color: var(--text-mute); }
-.band-tags { gap: 4px 13px; align-items: baseline; }
-.band-tags .band-pill { border: 0; padding: 1px 0; background: transparent; color: var(--text-soft); }
-.band-tags .band-pill.buy::before, .band-tags .band-pill.sell::before {
-  content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 5px 1px 0; border-radius: 50%;
+
+.band-tags { gap: 6px 10px; align-items: center; }
+.band-tags .band-pill {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-inset);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.band-tags .band-pill.buy {
+  color: var(--up);
+  background: var(--up-soft);
+  border-color: color-mix(in srgb, var(--up) 24%, transparent);
+}
+.band-tags .band-pill.sell {
+  color: var(--down);
+  background: var(--down-soft);
+  border-color: color-mix(in srgb, var(--down) 24%, transparent);
+}
+.band-tags .band-pill.buy::before,
+.band-tags .band-pill.sell::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 5px 1px 0;
+  border-radius: 50%;
 }
 .band-tags .buy::before { background: var(--up); }
 .band-tags .sell::before { background: var(--down); }
-.band-tags .band-preview { color: var(--text-mute); }
+.band-tags .band-preview { color: var(--text-mute); font-family: var(--font-ui); }
 
-/* Keep the crosshair readable through the floating quote. */
+/* ── High-Transparency Frosted Crosshair Tooltip (D-008) ───────────────────── */
 #chart-tooltip {
   min-width: 0;
-  width: min(160px, calc(100% - 8px));
+  width: min(168px, calc(100% - 8px));
   max-width: none;
-  padding: 5px 8px 6px;
-  border: 1px solid rgb(179 208 248 / 28%);
-  border-radius: 9px;
-  background: rgb(9 17 31 / 42%);
-  -webkit-backdrop-filter: blur(2px);
-  backdrop-filter: blur(2px);
-  box-shadow: 0 2px 9px rgb(4 9 18 / 20%);
+  padding: 7px 10px 8px;
+  border: 1px solid var(--hairline-mid);
+  border-radius: 10px;
+  background: var(--glass-tooltip);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-main);
   font-size: 11px;
-  line-height: 1.32;
+  line-height: 1.38;
+  text-shadow: var(--tooltip-shadow);
 }
-#chart-tooltip .tt-head { margin-bottom: 3px; padding-bottom: 3px; }
-.tt-disclosure { font: 10px/1.3 var(--font-ui); color: #c2cfe3; }
-.tt-compact-row { display: flex; justify-content: space-between; align-items: baseline; gap: 5px; line-height: 1.36; }
-.tt-compact-row > span { color: #cedbed; font-family: var(--font-ui); }
-.tt-compact-row b { font-weight: 600; text-align: right; }
-#chart-tooltip.detail-tip { width: min(246px, calc(100% - 8px)); }
-#chart-tooltip.detail-tip .tt-grid { gap: 1px; }
+#chart-tooltip .tt-head {
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+.tt-disclosure { font: 10px/1.3 var(--font-ui); color: var(--text-mute); }
+.tt-compact-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.42;
+}
+.tt-compact-row > span { color: var(--text-soft); font-family: var(--font-ui); }
+.tt-compact-row b {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--text-main);
+}
+.tt-compact-row b.up { color: var(--up); }
+.tt-compact-row b.down { color: var(--down); }
+#chart-tooltip .tt-sep { background: var(--hairline); }
+#chart-tooltip.detail-tip { width: min(252px, calc(100% - 8px)); }
+#chart-tooltip.detail-tip .tt-grid { gap: 2px; }
 #chart-tooltip.detail-tip .tt-meta { column-gap: 6px; }
-.chart-touch-hint { display: none; color: var(--accent); font: 11px/1.4 var(--font-ui); }
+
+.chart-touch-hint { display: none; color: var(--text-mute); font: 11px/1.4 var(--font-ui); }
 @media (any-pointer: coarse) { .chart-touch-hint { display: inline; } }
 .chart-card:has(#chart-wrap[data-pointer="touch"]) .chart-touch-hint { display: inline; }
 .chart-card:has(.touch-detail:not([hidden])) .chart-touch-hint { display: none; }
+
 .touch-detail {
-  background: var(--bg-inset); border: 1px solid var(--hairline); border-radius: var(--radius-inset);
-  padding: 8px 12px 11px; color: var(--text-soft); font: 12px/1.45 var(--font-ui);
+  background: var(--bg-inset);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inset);
+  padding: 9px 12px 11px;
+  color: var(--text-soft);
+  font: 12px/1.45 var(--font-ui);
 }
 .touch-detail-head, .touch-detail .tt-head { display: flex; justify-content: space-between; align-items: center; }
-.touch-detail-head strong { color: var(--text-main); }
-.touch-detail-head button { border: 0; background: transparent; color: var(--accent); cursor: pointer; min-height: 32px; padding: 2px 6px; }
-.touch-detail .tt-head { font-family: var(--font-mono); margin: 0 0 5px; padding-bottom: 5px; }
-.touch-detail .tt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); column-gap: 18px; }
+.touch-detail-head strong { color: var(--text-main); font-weight: 600; }
+.touch-detail-head button {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  min-height: 30px;
+  padding: 2px 6px;
+  font-weight: 600;
+}
+.touch-detail .tt-head {
+  font-family: var(--font-mono);
+  margin: 0 0 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--hairline);
+}
+.touch-detail .tt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  column-gap: 18px;
+}
 .touch-detail .tt-name { font-size: 12px; overflow-wrap: anywhere; }
-.touch-detail .tt-val, .touch-detail .tt-meta b { font-family: var(--font-mono); }
-.touch-detail .tt-meta { font-size: 11px; line-height: 1.6; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); }
-@media (prefers-reduced-transparency: reduce) {
-  #chart-tooltip { background: var(--bg-inset); -webkit-backdrop-filter: none; backdrop-filter: none; }
+.touch-detail .tt-val, .touch-detail .tt-meta b { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.touch-detail .tt-meta {
+  font-size: 11px;
+  line-height: 1.6;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  #chart-tooltip {
+    background: var(--bg-elevated);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
 @media (prefers-reduced-motion: no-preference) {
-  #tabs .stock-tab, #chart-layers .layer-chip { transition: background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out; }
-  #tabs .stock-tab::before { transition: opacity 100ms ease-out; }
-  #tabs .st-code { transition: color 100ms ease-out; }
+  #tabs .stock-tab, #chart-layers .layer-chip {
+    transition: background 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out, color 140ms ease-out, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #tabs .stock-tab::before { transition: opacity 150ms ease-out; }
 }
 
 @media (max-width: 999px) {
   #tabs {
     flex-direction: row;
-    gap: 5px;
+    gap: 8px;
     overflow-x: auto;
     overscroll-behavior-x: contain;
-    padding: 2px 0 4px;
+    padding: 3px 0 5px;
     scroll-snap-type: x proximity;
     scrollbar-width: none;
   }
+  #tabs::-webkit-scrollbar { display: none; }
   #tabs .stock-tab {
-    width: 164px;
+    width: 196px;
     min-height: 54px;
-    padding: 7px 10px;
-    border-color: transparent;
+    padding: 8px 10px;
+    border-color: var(--hairline);
+    background: var(--bg-card-grad);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     scroll-snap-align: start;
   }
-  #tabs .stock-tab:not(.active)::after {
-    content: ""; position: absolute; inset: 11px -3px 11px auto; width: 1px; height: auto;
-    transform: none; background: var(--hairline); pointer-events: none;
+  #tabs .stock-tab.active {
+    background: var(--seg-active);
+    border-color: var(--hairline-strong);
+    box-shadow: var(--seg-shadow);
   }
-  #tabs .stock-tab:last-child::after { display: none; }
+  #tabs .st-spark { width: 34px; flex-basis: 34px; }
+  #tabs .stock-tab:not(.active)::after { display: none; }
 }
 
 @media (max-width: 740px) {
-  .instrument { gap: 3px 9px; }
-  .quote-topline { gap: 4px 10px; }
-  .quote-glance { flex-basis: 100%; padding-left: 0; border-left: 0; gap: 2px 12px; }
-  .quote-glance dt, .quote-glance dd, .quote-meta, .quote-stamp, .quote-symbol, .instrument .market-phase { font-size: 11px; }
+  .instrument { gap: 6px 10px; }
+  .quote-topline { gap: 7px 10px; }
+  .quote-telemetry { flex-basis: 100%; flex-direction: column; align-items: stretch; gap: 6px; }
+  .quote-glance {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    width: 100%;
+  }
+  .quote-glance div {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    padding: 5px 7px;
+  }
+  .quote-glance dt { font-size: 10px; line-height: 1.25; }
+  .quote-glance dd { font-size: 11.5px; line-height: 1.25; }
+  .quote-range-meter { width: 100%; justify-content: space-between; padding: 4px 8px; }
+  .qrm-track { flex: 1; width: auto; }
+  .quote-meta, .quote-stamp, .quote-symbol, .instrument .market-phase { font-size: 11px; }
   .quote-security { gap: 10px; }
   .quote-meta { gap: 7px; }
 }
 
 @media (max-width: 540px) {
-  #tabs .stock-tab { width: 148px; min-height: 54px; }
-  #chart-layers { gap: 2px; }
-  #chart-layers .layer-chip { min-height: 34px; padding-inline: 5px; }
+  #tabs .stock-tab { width: 178px; min-height: 52px; }
+  #tabs .st-spark { display: none; }
+  #chart-layers { gap: 4px; }
+  #chart-layers .layer-chip { min-height: 30px; padding-inline: 6px; }
 }
