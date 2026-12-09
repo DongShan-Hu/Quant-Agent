@@ -4202,20 +4202,155 @@ def test_d039_op1_etf_floor_red_block_sl_floor_and_http_fallback(tmp_path, monke
         tspot._http_fallback_until.clear()
 
 
+def test_d040_pair_corr_per_day_op2_linked_and_tp_sl_bounds(tmp_path, monkeypatch):
+    """D-040：_pair_corr 按日重置防跨夜失真、OP2 龙头/ETF 联动校验及 on_verdict 止盈止损双边夹紧。"""
+    cfg = _cfg()
+    th_d = dict(TH, leader_vol_ratio=1.6, leader_burst_speed=0.008, leader_burst_chg=0.03, leader_spread_trigger=0.012)
 
+    # 1. _pair_corr 跨日不串味：Day1 与 Day2 存在隔夜跳空，但 Day2 日内完全同步 -> 多日 align 与单日 align 逐行一致
+    t1 = pd.date_range("2026-11-25 14:00:00", periods=40, freq="1min")
+    t2 = pd.date_range("2026-11-26 09:35:00", periods=40, freq="1min")
+    dt_all = t1.append(t2)
 
+    def _mk_series(d1_vals, d2_vals):
+        vals = list(d1_vals) + list(d2_vals)
+        df = pd.DataFrame({
+            "datetime": dt_all,
+            "open": vals, "high": [v * 1.001 for v in vals],
+            "low": [v * 0.999 for v in vals], "close": vals,
+            "volume": [1000.0] * len(vals), "amount": [v * 1000.0 for v in vals],
+        })
+        return indicators.add(df, is_index=False)
 
+    # Day1 相反走势，Day2 完全同向正相关
+    s_d1 = [10.0 - 0.02 * i for i in range(40)]
+    l_d1 = [20.0 + 0.04 * i for i in range(40)]
+    s_d2 = [9.5 + 0.01 * i + (0.02 if i % 4 == 0 else 0.0) for i in range(40)]
+    l_d2 = [21.0 + 0.02 * i + (0.04 if i % 4 == 0 else 0.0) for i in range(40)]
+    idx_d = [3000.0 + 0.5 * i for i in range(40)]
+    stock_df = _mk_series(s_d1, s_d2)
+    leader_df = _mk_series(l_d1, l_d2)
+    etf_df = _mk_series(l_d1, l_d2)
+    index_df = _mk_series(idx_d, idx_d)
 
+    a_multi = rules.align(stock_df, leader_df, etf_df, index_df)
+    d2 = pd.to_datetime("2026-11-26").date()
+    a_single = rules.align(
+        stock_df[stock_df["day"] == d2].reset_index(drop=True),
+        leader_df[leader_df["day"] == d2].reset_index(drop=True),
+        etf_df[etf_df["day"] == d2].reset_index(drop=True),
+        index_df[index_df["day"] == d2].reset_index(drop=True),
+    )
+    a_multi_d2 = a_multi[a_multi["day"] == d2].reset_index(drop=True)
+    assert a_multi_d2["l_corr"].iloc[-1] == pytest.approx(a_single["l_corr"].iloc[-1], abs=1e-9)
+    assert a_multi_d2["e_corr"].iloc[-1] == pytest.approx(a_single["e_corr"].iloc[-1], abs=1e-9)
+    assert a_multi_d2["l_corr"].iloc[-1] > 0.7
 
+    # 2. OP2 龙头补涨联动度护栏：强联动放行，任一锚点脱钩 (<0.25) 拦截且 evaluate/checks 一致
+    base_op2 = dict(
+        BASE_ROW, hm=1012, chg=-0.010, dev=0.002, speed3=0.003,
+        cross_up_vwap=True, cross_up_ma=False,
+        l_vol_ratio3=2.2, l_speed3=0.010, l_chg=0.015,
+        e_speed3=0.004, e_speed5=0.005, e_close=10.1, e_vwap=10.0,
+        l_corr=0.65, e_corr=0.60,
+    )
+    df_ok = pd.DataFrame([base_op2])
+    assert bool(rules.evaluate(df_ok, th_d, cfg).iloc[0]["op_龙头补涨"]) is True
+    assert all(c["ok"] for c in rules.checks(df_ok.iloc[0], th_d, cfg)["龙头补涨"]) is True
 
+    df_decoupled_l = pd.DataFrame([dict(base_op2, l_corr=-0.27, e_corr=-0.14)])
+    assert bool(rules.evaluate(df_decoupled_l, th_d, cfg).iloc[0]["op_龙头补涨"]) is False
+    chks_dl = rules.checks(df_decoupled_l.iloc[0], th_d, cfg)["龙头补涨"]
+    assert all(c["ok"] for c in chks_dl) is False
+    corr_chk = next(c for c in chks_dl if "联动度" in c["label"])
+    assert corr_chk["ok"] is False and "脱钩禁补涨" in corr_chk["shown"]
 
+    df_decoupled_e = pd.DataFrame([dict(base_op2, l_corr=0.60, e_corr=0.10)])
+    assert bool(rules.evaluate(df_decoupled_e, th_d, cfg).iloc[0]["op_龙头补涨"]) is False
+    assert all(c["ok"] for c in rules.checks(df_decoupled_e.iloc[0], th_d, cfg)["龙头补涨"]) is False
 
+    # 3. on_verdict() TP/SL 双边夹紧（standard TP<=1.10%、两档 TP 下限 >= 0.55%，不绕过真实成本拦截）
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "d040.db")
+    cfg_e = {**cfg, "trade_cal_path": None}
+    e = eng.Engine(cfg_e, db=db)
+    e.new_day("2026-11-26")
+    e.trading_day = True
+    r = e.rt["002555"]
+    now = datetime(2026, 11, 26, 10, 12, 0)
+    r.p["calib"] = {"tp_sl_tier": "standard"}
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.011
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.015
+    e.quotes["002555"] = {"最新价": 30.0, "时间": "20261126101200", "涨停价": 33.0, "跌停价": 27.0}
+    r.fired = ["龙头补涨"]
 
+    # standard 档：AI 擅自抬高 TP 至 1.19%、SL 至 2.2% -> 夹紧到 1.10% / 1.725%
+    v_hi = brain.Verdict(action="BUY_T", confidence=72, target_pct=0.0119, stop_pct=0.022, reason="test")
+    sid_hi = e.on_verdict(r, {
+        "op": "龙头补涨", "side": "BUY_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_hi,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 30.0}), "asked_at": now - timedelta(seconds=3),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_hi > 0
+    assert v_hi.target_pct == pytest.approx(0.011, abs=1e-4)
+    assert v_hi.stop_pct == pytest.approx(0.0172, abs=2e-4)
 
+    # low_amp 档：AI 压低 TP 至 0.40%（仍高于往返成本+0.10%）-> 抬升至 0.55% 下限
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    r.p["calib"] = {"tp_sl_tier": "low_amp"}
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.007
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.010
+    r.fired = ["脉冲衰竭"]
+    v_lo = brain.Verdict(action="SELL_T", confidence=64, target_pct=0.004, stop_pct=0.010, reason="test")
+    sid_lo = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_lo,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 30.0}), "asked_at": now - timedelta(seconds=3),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_lo > 0
+    assert v_lo.target_pct == pytest.approx(0.0055, abs=1e-4)
 
+    # 真正盖不住往返成本的极端低目标（0.20% <= cost+0.10%）：绝不被 tp_floor 误抬而绕过成本拦截
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    v_tiny = brain.Verdict(action="SELL_T", confidence=70, target_pct=0.002, stop_pct=0.010, reason="test")
+    sid_tiny = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_tiny,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 30.0}), "asked_at": now - timedelta(seconds=3),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_tiny > 0
+    assert r.state == "IDLE"
+    assert "不足以覆盖往返成本" in journal.get_signal(db, sid_tiny)["ai_note"]
 
+    # 4. op_lost_grace_drift：开启 0.10% 容错时，跨分钟微抖但价差 <= 0.10% 且耗时 <= 35s 放行；超 0.10% 或超 35s 仍拦截
+    e.cfg["op_lost_grace_drift"] = 0.001
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    r.fired = []
+    e.quotes["002555"] = {"最新价": 29.99, "时间": "20261126101200", "涨停价": 33.0, "跌停价": 27.0}  # SELL_T 不利漂移 +0.033% <= 0.10%
+    v_gr = brain.Verdict(action="SELL_T", confidence=66, target_pct=0.007, stop_pct=0.010, reason="ok")
+    sid_gr = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_gr,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 29.99}), "asked_at": now - timedelta(seconds=27),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_gr > 0 and r.state == "PENDING"
 
-
-
-
-
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    e.quotes["002555"] = {"最新价": 29.95, "时间": "20261126101200", "涨停价": 33.0, "跌停价": 27.0}  # SELL_T 不利漂移 +0.167% > 0.10% -> 仍拦截
+    v_gr2 = brain.Verdict(action="SELL_T", confidence=66, target_pct=0.007, stop_pct=0.010, reason="ok")
+    sid_gr2 = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_gr2,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 29.95}), "asked_at": now - timedelta(seconds=20),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_gr2 > 0 and r.state == "IDLE"
+    assert "不再成立" in journal.get_signal(db, sid_gr2)["ai_note"]
+    e.close()

@@ -1412,19 +1412,33 @@ class Engine:
             raw_sl = round(sl_floor, 4)
         if v.approved and v.stop_pct is not None and v.stop_pct < sl_floor:
             v.stop_pct = round(sl_floor, 4)
-        # 低波分档保护（D-030）：防止 AI 在 low_amp 标的上擅自把 +0.7%/-1.0% 放大到 +1.1%/-1.2%
+        # D-030 / D-040：分档止盈/止损双边合理夹紧 ——
+        #   - low_amp：TP <= max(cal_tp*1.25, 0.90%)、SL <= max(cal_sl*1.15, 1.15%)；
+        #   - standard：TP <= max(cal_tp, 1.10%)（防止 AI 擅自抬高止盈如 1.19% 差 2 分钱错失止盈反变止损）、
+        #               SL <= max(cal_sl*1.15, 1.65%)；
+        #   - 两档止盈下限 tp_floor = min(tp_cap, max(cost_pct + 0.30%, 0.55%))（仅对已过成本底线的目标生效，防压成 0.40% 鸡肋单）。
         if tier == "low_amp":
             tp_cap = max(cal_tp * 1.25, 0.009)
             sl_cap = max(cal_sl * 1.15, 0.0115)
-            if raw_tp is not None and raw_tp > tp_cap:
+        else:
+            tp_cap = max(cal_tp, 0.011)
+            sl_cap = max(cal_sl * 1.15, 0.0165)
+        tp_floor = min(tp_cap, max(cost_pct + 0.0030, 0.0055))
+        if raw_tp is not None:
+            if raw_tp > tp_cap:
                 raw_tp = round(tp_cap, 4)
-            if raw_sl is not None and raw_sl > sl_cap:
-                raw_sl = round(sl_cap, 4)
-            if v.approved:
-                if v.target_pct is not None and v.target_pct > tp_cap:
+            elif raw_tp > cost_pct + 0.001 and raw_tp < tp_floor:
+                raw_tp = round(tp_floor, 4)
+        if raw_sl is not None and raw_sl > sl_cap:
+            raw_sl = round(sl_cap, 4)
+        if v.approved:
+            if v.target_pct is not None:
+                if v.target_pct > tp_cap:
                     v.target_pct = round(tp_cap, 4)
-                if v.stop_pct is not None and v.stop_pct > sl_cap:
-                    v.stop_pct = round(sl_cap, 4)
+                elif v.target_pct > cost_pct + 0.001 and v.target_pct < tp_floor:
+                    v.target_pct = round(tp_floor, 4)
+            if v.stop_pct is not None and v.stop_pct > sl_cap:
+                v.stop_pct = round(sl_cap, 4)
         default_tp = float(raw_tp or cal_tp)
         default_sl = float(raw_sl or cal_sl)
 
@@ -1462,7 +1476,16 @@ class Engine:
         elif favorable_drift > max_fav_drift:
             soft_reason = f"价格已从 {trigger:.2f} 有利漂移到 {price:.2f}（{favorable_drift:.2%}），幅度较大请复核盘口"
         elif res.get("op") not in r.fired:
-            soft_reason = "AI 返回时算子已不再成立（跨分钟波动）"
+            grace_drift = float(self.cfg.get("op_lost_grace_drift") or 0.0)
+            elapsed_sec = (now - asked_at).total_seconds()
+            grace_ok = (
+                grace_drift > 0
+                and adverse_drift <= grace_drift
+                and favorable_drift <= max(grace_drift * 3.0, 0.003)
+                and elapsed_sec <= 35.0
+            )
+            if not grace_ok:
+                soft_reason = "AI 返回时算子已不再成立（跨分钟波动）"
 
         hard_reason = fatal_reason or soft_reason
         cost_reason = ""

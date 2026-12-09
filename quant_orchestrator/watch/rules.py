@@ -33,14 +33,23 @@ def _rolling_corr(s1: pd.Series, s2: pd.Series, window: int = 60, min_periods: i
     return a1.rolling(window, min_periods=min_periods).corr(a2)
 
 
-def _pair_corr(out: pd.DataFrame, prefix: str) -> pd.Series:
-    """结合3分钟涨速与日内涨跌幅的近60分钟滚动相关系数；样本不足或常量序列回退中性 0.5。"""
-    cs = _rolling_corr(out["speed3"], out[f"{prefix}_speed3"]) if f"{prefix}_speed3" in out else pd.Series(float("nan"), index=out.index)
-    cc = _rolling_corr(out["chg"], out[f"{prefix}_chg"]) if f"{prefix}_chg" in out else pd.Series(float("nan"), index=out.index)
+def _pair_corr_slice(sub: pd.DataFrame, prefix: str) -> pd.Series:
+    cs = _rolling_corr(sub["speed3"], sub[f"{prefix}_speed3"]) if f"{prefix}_speed3" in sub else pd.Series(float("nan"), index=sub.index)
+    cc = _rolling_corr(sub["chg"], sub[f"{prefix}_chg"]) if f"{prefix}_chg" in sub else pd.Series(float("nan"), index=sub.index)
     both = cs.notna() & cc.notna()
     combined = cs.combine_first(cc)
     combined = combined.where(~both, 0.6 * cs + 0.4 * cc)
     return combined.clip(-1.0, 1.0).fillna(0.5)
+
+
+def _pair_corr(out: pd.DataFrame, prefix: str) -> pd.Series:
+    """结合3分钟涨速与日内涨跌幅的近60分钟日内滚动相关系数；按交易日重置避免跨夜跳空污染早盘联动度，样本不足或常量序列回退中性 0.5。"""
+    if out.empty:
+        return pd.Series(dtype=float, index=out.index)
+    if "day" not in out.columns or out["day"].nunique(dropna=False) <= 1:
+        return _pair_corr_slice(out, prefix)
+    parts = [_pair_corr_slice(grp, prefix) for _, grp in out.groupby("day", sort=False)]
+    return pd.concat(parts).reindex(out.index).fillna(0.5)
 
 
 def align(stock: pd.DataFrame, leader: pd.DataFrame, etf: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
@@ -104,6 +113,8 @@ def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = No
     pm_etf_drop_block = float(cfg.get("op1_pm_etf_drop_block", -0.025))
     op1_etf_min_dev = cfg.get("op1_etf_speed3_min_dev", -0.004)
     op1_max_chg = cfg.get("op1_max_chg", 0.0)
+    op2_min_l_corr = cfg.get("op2_min_l_corr", 0.25)
+    op2_min_e_corr = cfg.get("op2_min_e_corr", 0.25)
     op3_lpb_max_es5 = cfg.get("op3_leader_pb_max_e_speed5", 0.002)
     op3_surge_etf = cfg.get("op3_sector_surge_etf_chg", 0.020)
     op3_surge_lag = cfg.get("op3_sector_surge_lag", 0.015)
@@ -144,7 +155,10 @@ def evaluate(a: pd.DataFrame, th: dict, cfg: dict, bid_support: bool | None = No
            & etf_ok & leader_ok
            & (a["i_speed5"] >= -0.003) & i_chg_ok & a["stabilized"] & bid_ok)
     burst = (a["l_speed3"] >= th["leader_burst_speed"]) | (a["l_chg"] >= th["leader_burst_chg"])
+    op2_l_linked = True if op2_min_l_corr is None else (l_corr >= float(op2_min_l_corr))
+    op2_e_linked = True if op2_min_e_corr is None else (e_corr >= float(op2_min_e_corr))
     op2 = (buy_ok
+           & op2_l_linked & op2_e_linked
            & (a["l_vol_ratio3"] >= th["leader_vol_ratio"]) & burst
            & (e_speed3.fillna(a["e_speed5"]) > 0) & (a["e_close"] >= a["e_vwap"])
            & ((a["l_chg"] - a["chg"]) >= th["leader_spread_trigger"])
@@ -199,6 +213,8 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
     pm_etf_drop_block = float(cfg.get("op1_pm_etf_drop_block", -0.025))
     op1_etf_min_dev = cfg.get("op1_etf_speed3_min_dev", -0.004)
     op1_max_chg = cfg.get("op1_max_chg", 0.0)
+    op2_min_l_corr = cfg.get("op2_min_l_corr", 0.25)
+    op2_min_e_corr = cfg.get("op2_min_e_corr", 0.25)
     op3_lpb_max_es5 = cfg.get("op3_leader_pb_max_e_speed5", 0.002)
     op3_surge_etf = cfg.get("op3_sector_surge_etf_chg", 0.020)
     op3_surge_lag = cfg.get("op3_sector_surge_lag", 0.015)
@@ -229,6 +245,9 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
     )
     leader_ok = leader_raw_ok or leader_decoupled
     op2_es3 = es3 if pd.notna(es3) else row["e_speed5"]
+    op2_l_linked = True if op2_min_l_corr is None else (l_corr >= float(op2_min_l_corr))
+    op2_e_linked = True if op2_min_e_corr is None else (e_corr >= float(op2_min_e_corr))
+    op2_linked = bool(op2_l_linked and op2_e_linked)
     op2_etf_ok = (
         pd.notna(op2_es3) and op2_es3 > 0 and pd.notna(row["e_close"])
         and pd.notna(row["e_vwap"]) and row["e_close"] >= row["e_vwap"]
@@ -302,19 +321,35 @@ def checks(row: pd.Series, th: dict, cfg: dict, bid_support: bool | None = None)
         idx_chk,
         c("企稳（不再创新低）", None, "是", bool(pd.notna(row["stabilized"]) and row["stabilized"])),
     ])
+    op2_chks = [
+        c("时间窗口", t, " / ".join(cfg["windows"]), buy_win),
+    ]
+    if op2_min_l_corr is not None or op2_min_e_corr is not None:
+        need_parts = []
+        if op2_min_l_corr is not None:
+            need_parts.append(f"龙头 >= {float(op2_min_l_corr):.2f}")
+        if op2_min_e_corr is not None:
+            need_parts.append(f"ETF >= {float(op2_min_e_corr):.2f}")
+        op2_chks.append({
+            "label": "龙头/ETF联动度",
+            "value": min(l_corr, e_corr),
+            "shown": f"龙头 {l_corr:+.2f} / ETF {e_corr:+.2f}" + ("" if op2_linked else " (脱钩禁补涨)"),
+            "need": " 且 ".join(need_parts),
+            "ok": op2_linked,
+        })
+    op2_chks.extend([
+        c("龙头3分钟量比", row["l_vol_ratio3"], f">= {th['leader_vol_ratio']}",
+          pd.notna(row["l_vol_ratio3"]) and row["l_vol_ratio3"] >= th["leader_vol_ratio"]),
+        c("龙头3分钟急拉/涨幅", row["l_speed3"], f">= {th['leader_burst_speed']:+.1%} 或涨幅 >= {th['leader_burst_chg']:.0%}",
+          (pd.notna(row["l_speed3"]) and row["l_speed3"] >= th["leader_burst_speed"])
+          or (pd.notna(row["l_chg"]) and row["l_chg"] >= th["leader_burst_chg"])),
+        c("ETF3分转升且在均线上", es3, "> 0 且在均线上", op2_etf_ok),
+        c("落后龙头", spread, f">= {th['leader_spread_trigger']:.1%}", pd.notna(spread) and spread >= th["leader_spread_trigger"]),
+        c("刚站上均线/温和启动", None, "站上均线/MA20 或 3分>=+0.2%", op2_entry_ok),
+    ])
     out = {
         "急跌错杀": op1_chks,
-        "龙头补涨": [
-            c("时间窗口", t, " / ".join(cfg["windows"]), buy_win),
-            c("龙头3分钟量比", row["l_vol_ratio3"], f">= {th['leader_vol_ratio']}",
-              pd.notna(row["l_vol_ratio3"]) and row["l_vol_ratio3"] >= th["leader_vol_ratio"]),
-            c("龙头3分钟急拉/涨幅", row["l_speed3"], f">= {th['leader_burst_speed']:+.1%} 或涨幅 >= {th['leader_burst_chg']:.0%}",
-              (pd.notna(row["l_speed3"]) and row["l_speed3"] >= th["leader_burst_speed"])
-              or (pd.notna(row["l_chg"]) and row["l_chg"] >= th["leader_burst_chg"])),
-            c("ETF3分转升且在均线上", es3, "> 0 且在均线上", op2_etf_ok),
-            c("落后龙头", spread, f">= {th['leader_spread_trigger']:.1%}", pd.notna(spread) and spread >= th["leader_spread_trigger"]),
-            c("刚站上均线/温和启动", None, "站上均线/MA20 或 3分>=+0.2%", op2_entry_ok),
-        ],
+        "龙头补涨": op2_chks,
         "脉冲衰竭": [
             c("时间窗口", t, " / ".join(cfg["windows"]), win),
             c("当日涨幅", row["chg"], ">= +0.00%", pd.notna(row["chg"]) and row["chg"] >= 0),
