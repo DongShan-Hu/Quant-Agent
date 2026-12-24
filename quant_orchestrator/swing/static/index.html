@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QUANT·SWING — AI 选股与波段操盘工作台</title>
+  <script>
+    (function(){
+      var t = localStorage.getItem('qs-theme');
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css?v=3.1">
+</head>
+<body>
+  <header>
+    <div class="wrap topbar">
+      <div class="line brand">
+        <span id="logo"></span>
+        <strong>QUANT<span>·</span>SWING</strong>
+      </div>
+      <nav id="nav" aria-label="主导航"></nav>
+      <div class="line tools" id="tools"></div>
+    </div>
+  </header>
+
+  <section class="quotes" aria-label="指数行情">
+    <div id="indices" class="wrap"></div>
+  </section>
+
+  <main class="wrap">
+    <!-- 视图 1：交易看板 -->
+    <div id="view-home">
+      <section id="overview" class="layout" aria-label="当日概览">
+        <article class="pane" id="market"></article>
+        <article class="pane" id="account"></article>
+      </section>
+
+      <section class="layout workspace" aria-label="选股与分析">
+        <article class="pane watch" id="watch">
+          <div id="watchhead"></div>
+          <div id="rows"></div>
+          <div id="watchfoot"></div>
+        </article>
+        <article class="pane detail" id="detail"></article>
+      </section>
+
+      <section class="pane" id="ledger" aria-label="交易记录"></section>
+    </div>
+
+    <!-- 视图 2：策略回测 -->
+    <div id="view-test" hidden></div>
+
+    <!-- 视图 3：样本外盲测 -->
+    <div id="view-blind" hidden></div>
+
+    <footer>
+      <span>QUANT·SWING &nbsp; V2.2 &nbsp;·&nbsp; 独立端口 :8766</span>
+      <span id="foot-status">仅提供研究与决策提醒，绝不自动下单 · 真实行情直连</span>
+    </footer>
+  </main>
+
+  <dialog id="modal" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js?v=3.1"></script>
+</body>
+</html>

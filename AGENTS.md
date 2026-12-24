@@ -617,6 +617,19 @@
 - 用户原话：`"可以"`（明确授权查 Magpie 额度配稳主备路由并修复 `429` 冷却/预警与 `502` 波次防抖）。
 - 替代关系：替代 `D-046` 中正式与影子共用 `workbuddy-ai` + `workbuddy/minimax-m4` 备胎的旧路由；扩展 `D-045` 的切备与预警防抖；保持 `D-002`/`D-004`/`D-014`/`D-015`/`D-030`/`D-032`/`D-050` 全部策略与隔离边界。
 
+### D-052｜新增独立 AI 选股与波段操盘系统 `quant_orchestrator/swing/`（`:8766`，V2.2 审计校准版 + Master-Detail 前端）
+- 状态：有效
+- 日期：2026-12-24
+- 适用范围：`quant_orchestrator/swing/`、`tests/test_swing_system.py`、`data/swing.{json,db}`、`docs/兴戈一群_誠_操盘与选股逻辑蒸馏报告.md`、`docs/trader_cheng_distilled_skill.md`
+- 决定：基于「兴戈一群 · 誠」52 天实盘蒸馏与外部代码审计（6 项 P0 + 10 项 P1 + P2 全面修补），构建与 `:8765` 做 T 工作台彻底物理隔离的独立 AI 选股与波段操盘系统：
+  1. **严格模块隔离**：全部代码落于新包 `quant_orchestrator/swing/`，独立配置 `data/swing.json`、独立数据库 `data/swing.db`、独立端口 `http://127.0.0.1:8766/`；仅只读复用 `adapters/tencent_spot.py`、`watch/costs.py`、`watch/llm.py`、`watch/notify.py`，**零修改 `quant_orchestrator/watch/`、`quant_orchestrator/paper/`、`data/ai_watch.json`**；
+  2. **四策略全集 + V2.2 审计修补**：涵盖 `A_deep_dip`（冰点错杀/深水分歧低吸）、`B_anti_nuke`（上证/深证A指 10/30 日基准偏离压异动 + 非一字缩量反核）、`C_ma_swing`（多头均线 + MACD 水上缩绿柱 5 日波段）与 `D_cycle_rot`（出监管二波/退潮防御跷跷板）；盘中微结构禁用涨停板内盘误判与跌停板外盘失真，跨日/午休清空 Tick 缓冲并全链路 Fail-Closed；
+  3. **四态周期门禁（`PASS / ICE_PANIC / REDUCE / FREEZE`）与 10~30 万风控档**：默认 20 万账户、最多 3 只持仓、单票 35%（硬上限 40%）、同板块 `<= 2` 只、`-5.5%` 硬止损（C `-7.0%`/B `-6.5%`）、`T+1 09:45` 时间锚点、`14:35` 后硬锁禁新开仓；
+  4. **绝不自动下单 + 真实行情图表与 Master-Detail 工作台**：人工台账实扣 `watch/costs.py` 真实 A 股费率；提供 `GET /api/chart/{symbol}`（分时/日K/周K/月K）与 `GET /api/sparklines` 真实腾讯行情接口；按 `QuantSwing.html` 设计重构暗/亮双主题 Master-Detail 界面（遵守 `D-008` 红涨绿跌），内置全 A `3,177` 股零前视 + 逐日盯市（MTM）回测与 `2026-01~09` 排除 36 只训练股的样本外盲测。
+- 原因：将蒸馏出的操盘与选股思路落地为可运行、可验证、可推送且与做 T 工作台完全隔离的独立波段系统，并消除所有前视/盘口微结构/重扫熔断漏洞。
+- 用户原话：`"我需要一套自己的ai选股策略和操盘策略，通过蒸馏这个人的思路来搭建"` / `"开工"` / `"我给你参考这个你再重新设计一下前端？"` / `"合一下github的版本，然后合并上去"`
+- 替代关系：局部扩展 `D-014` 运行边界（允许 `watch/` `:8765` 与独立新系统 `swing/` `:8766` 各自独立运行；`ui/`、`paper/`、`pipeline.py`、`screener/` 等仍维持冷藏停用）；完整遵守 `D-004`、`D-008` 与全仓成本/样本外研究纪律。
+
 ## 二、待确认方案与待核实历史（未经确认不得直接当既定事实）
 
 > 详细反推数据与验证过程见 [`当前状态.md`](当前状态.md) 与 [`docs/决策记录.md`](docs/决策记录.md)。
