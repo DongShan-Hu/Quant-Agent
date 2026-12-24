@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import threading
 import time
@@ -23,13 +24,11 @@ import pandas as pd
 
 from ..adapters.tencent_spot import fetch_intraday_minutes_once
 from ..log import get_logger
-from . import brain, costs, exit_rules, feed, history, indicators, journal, live_brain, live_journal, llm, notify, rules, settings
+from . import brain, costs, exit_rules, feed, history, indicators, journal, live_brain, live_journal, llm, notify, overnight, rules, settings
 from .settings import hm, symbols_of
 
 logger = get_logger(__name__)
 
-# D-021：隔夜留仓的虚拟信号最多等待后续交易日数据的自然日天数，超期按现有数据结算防止永久悬挂。
-GRADE_DEFER_MAX_CALENDAR_DAYS = 10
 # 自动切备告警：失败后按此节奏重试（秒），最多 7 次；页面常驻提示不受次数限制。
 FAILOVER_NOTICE_RETRY_DELAYS = (0, 30, 120, 300, 600, 1800, 3600)
 FAILOVER_NOTICE_MAX_ATTEMPTS = len(FAILOVER_NOTICE_RETRY_DELAYS)
@@ -285,6 +284,8 @@ class Runtime:
         self.signal_count = 0
         self.last_wake: dict[str, datetime] = {}
         self.last_error: dict[str, bool] = {}
+        self.last_hard_error: dict[str, bool] = {}
+        self.last_ai_err_warn: dict[str, datetime] = {}
         self.last_manual_ask: datetime | None = None
         self.ai_busy = False
         self.verdict: dict | None = None
@@ -344,7 +345,9 @@ class Engine:
         self.outbox: list[tuple[datetime, dict, str | None, int | None, str | None]] = []
         self._in_tick = False
         # 影子AI与正式规则通道隔离：独立队列、独立日志、独立计数，永不推送或下单。
-        self.live_shadow = live_brain.LiveShadow(cfg, self.db, on_failover=self._handle_ai_failover)
+        self.live_shadow = live_brain.LiveShadow(
+            cfg, self.db, on_failover=self._handle_ai_failover, on_degraded=self._handle_live_degraded,
+        )
         self.live_versions: dict[str, str] = {}
         # 盘中高频快照记录每分钟真高低点，弥补腾讯分钟线只有 close 导致的回落失真。
         self.bar_hl: dict[tuple[str, str], dict[int, list[float]]] = {}
@@ -396,7 +399,7 @@ class Engine:
         cfg_sl = float(self.cfg.get("overnight_stop_loss", 0.020))
         orig_sl = abs(float(orig_stop) / float(fill) - 1.0) if (orig_stop and fill and fill > 0) else 0.0
         eff_sl = max(orig_sl, cfg_sl)
-        ov_stop = costs.round_price(float(fill) * (1.0 - eff_sl if side == "BUY_T" else 1.0 + eff_sl), code)
+        ov_stop = overnight.stop_price(float(fill), side, eff_sl, code)
         return ov_stop, eff_sl
 
     def new_day(self, date: str) -> None:
@@ -1273,8 +1276,12 @@ class Engine:
                     continue
                 last_w = r.last_wake.get(op)
                 if last_w:
-                    minutes = (self.cfg.get("ai_error_cooldown_min", 1) if r.last_error.get(op)
-                               else self.cfg["ai_cooldown_min"])
+                    if r.last_hard_error.get(op):
+                        minutes = float(self.cfg.get("ai_hard_error_cooldown_min", self.cfg["ai_cooldown_min"]))
+                    elif r.last_error.get(op):
+                        minutes = float(self.cfg.get("ai_error_cooldown_min", 1))
+                    else:
+                        minutes = float(self.cfg["ai_cooldown_min"])
                     if now - last_w < timedelta(minutes=minutes):
                         continue
                 if self._has_dup_active_ref(r, side_op, cur_px):
@@ -1371,17 +1378,24 @@ class Engine:
                 op = res["op"]
                 r.last_wake[op] = now
                 r.last_error[op] = bool(res.get("err"))
+                fo = None
                 if res.get("err"):
                     self.ai_available = False
                     self.last_ai_error = res["err"]
-                    if live_brain.LiveShadow._is_immediate_quota_or_rate(res["err"]):
+                    is_hard_err = live_brain.LiveShadow._is_immediate_failover_error(res["err"])
+                    if is_hard_err:
                         fo = llm.apply_failover_plan(self.cfg, res["err"], channel="formal", now=now)
                         if fo:
                             self._handle_ai_failover(fo)
+                    # D-051：429/402/401/403/404 硬故障且无可用备胎时切入长冷却（默认10分钟），
+                    # 避免每分钟撞墙消耗每日 20 次配额；若切备成功仍保留 1 分钟短冷却让新模型快速复审。
+                    r.last_hard_error[op] = bool(is_hard_err and fo is None)
                 else:
                     self.ai_available = True
                     self.last_ai_error = ""
+                    r.last_hard_error[op] = False
                 self.last_ai_ms = res.get("elapsed_ms")
+                res["failover_applied"] = bool(fo)
                 self.on_verdict(r, res, now)
             except Exception as exc:
                 logger.warning("处理 %s AI 结果失败: %s", code, exc)
@@ -1412,19 +1426,33 @@ class Engine:
             raw_sl = round(sl_floor, 4)
         if v.approved and v.stop_pct is not None and v.stop_pct < sl_floor:
             v.stop_pct = round(sl_floor, 4)
-        # 低波分档保护（D-030）：防止 AI 在 low_amp 标的上擅自把 +0.7%/-1.0% 放大到 +1.1%/-1.2%
+        # D-030 / D-040：分档止盈/止损双边合理夹紧 ——
+        #   - low_amp：TP <= max(cal_tp*1.25, 0.90%)、SL <= max(cal_sl*1.15, 1.15%)；
+        #   - standard：TP <= max(cal_tp, 1.10%)（防止 AI 擅自抬高止盈如 1.19% 差 2 分钱错失止盈反变止损）、
+        #               SL <= max(cal_sl*1.15, 1.65%)；
+        #   - 两档止盈下限 tp_floor = min(tp_cap, max(cost_pct + 0.30%, 0.55%))（仅对已过成本底线的目标生效，防压成 0.40% 鸡肋单）。
         if tier == "low_amp":
             tp_cap = max(cal_tp * 1.25, 0.009)
             sl_cap = max(cal_sl * 1.15, 0.0115)
-            if raw_tp is not None and raw_tp > tp_cap:
+        else:
+            tp_cap = max(cal_tp, 0.011)
+            sl_cap = max(cal_sl * 1.15, 0.0165)
+        tp_floor = min(tp_cap, max(cost_pct + 0.0030, 0.0055))
+        if raw_tp is not None:
+            if raw_tp > tp_cap:
                 raw_tp = round(tp_cap, 4)
-            if raw_sl is not None and raw_sl > sl_cap:
-                raw_sl = round(sl_cap, 4)
-            if v.approved:
-                if v.target_pct is not None and v.target_pct > tp_cap:
+            elif raw_tp > cost_pct + 0.001 and raw_tp < tp_floor:
+                raw_tp = round(tp_floor, 4)
+        if raw_sl is not None and raw_sl > sl_cap:
+            raw_sl = round(sl_cap, 4)
+        if v.approved:
+            if v.target_pct is not None:
+                if v.target_pct > tp_cap:
                     v.target_pct = round(tp_cap, 4)
-                if v.stop_pct is not None and v.stop_pct > sl_cap:
-                    v.stop_pct = round(sl_cap, 4)
+                elif v.target_pct > cost_pct + 0.001 and v.target_pct < tp_floor:
+                    v.target_pct = round(tp_floor, 4)
+            if v.stop_pct is not None and v.stop_pct > sl_cap:
+                v.stop_pct = round(sl_cap, 4)
         default_tp = float(raw_tp or cal_tp)
         default_sl = float(raw_sl or cal_sl)
 
@@ -1462,7 +1490,16 @@ class Engine:
         elif favorable_drift > max_fav_drift:
             soft_reason = f"价格已从 {trigger:.2f} 有利漂移到 {price:.2f}（{favorable_drift:.2%}），幅度较大请复核盘口"
         elif res.get("op") not in r.fired:
-            soft_reason = "AI 返回时算子已不再成立（跨分钟波动）"
+            grace_drift = float(self.cfg.get("op_lost_grace_drift") or 0.0)
+            elapsed_sec = (now - asked_at).total_seconds()
+            grace_ok = (
+                grace_drift > 0
+                and adverse_drift <= grace_drift
+                and favorable_drift <= max(grace_drift * 3.0, 0.003)
+                and elapsed_sec <= 35.0
+            )
+            if not grace_ok:
+                soft_reason = "AI 返回时算子已不再成立（跨分钟波动）"
 
         hard_reason = fatal_reason or soft_reason
         cost_reason = ""
@@ -1506,30 +1543,58 @@ class Engine:
             shares=shares_hint, ai_state=ai_state,
             asked_at=asked_at.strftime("%Y-%m-%d %H:%M:%S"), ai_ms=res.get("elapsed_ms"),
             model=str(res.get("model") or self.cfg.get("model") or ""))
+        min_score = int(self.cfg.get("ai_min_score", 60))
+        explicit_pass_high = (not v.approved) and (v.action == "PASS") and (int(v.confidence or 0) >= min_score)
         r.verdict = {"id": sid, "time": now.strftime("%H:%M:%S"), "op": res["op"], "side": side, **v.to_dict(),
                      "approved": approved, "can_force_confirm": can_force, "price": price,
                      "target": target, "stop": stop, "tp": tp, "sl": sl, "shares": shares_hint,
                      "breakeven_price": breakeven_px,
                      "expires": valid_until.strftime("%H:%M:%S"), "expires_dt": valid_until,
-                     "cost_pct": cost_pct, "notional": notional, "ai_state": ai_state}
+                     "cost_pct": cost_pct, "notional": notional, "ai_state": ai_state,
+                     "ai_min_score": min_score}
         if not approved:
             if can_force:
-                if v.approved and soft_reason:
+                ai_failed = bool(res.get("err")) or bad_output
+                if ai_failed:
+                    r.log(now, f"规则触发 · 正式 AI 不可用（降级预警，可人工确认）：{res.get('err') or v.note}")
+                elif v.approved and soft_reason:
                     r.log(now, f"规则+AI达标（{v.confidence}分）· 复核预警（可人工确认）：{soft_reason}")
+                elif explicit_pass_high:
+                    r.log(now, f"规则触发 · AI 主动否决（PASS，参考分 {v.confidence}，可人工确认）：{v.reason or v.note}")
                 else:
                     r.log(now, f"规则触发 · AI 低分预警（{v.confidence}分，可人工确认）：{v.reason or v.note}")
-                if bool(self.cfg.get("notify_on_rule_pass", True)) and not res.get("err") and not bad_output:
-                    warn_msg = notify.rule_warn_message({
-                        "name": r.p["stock_name"], "code": r.code, "side": side, "op": res["op"],
-                        "price": price, "target": target, "stop": stop, "breakeven_price": breakeven_px,
-                        "dev": row.get("dev") or 0.0,
-                        "spread": (row.get("l_chg") or 0.0) - (row.get("chg") or 0.0),
-                        "score": v.confidence, "reason": v.reason or v.note,
-                        "valid_until": valid_until.strftime("%H:%M"),
-                        "shares": shares_hint, "notional": notional,
-                        "ai_approved": v.approved, "soft_reason": soft_reason,
-                    })
-                    self._send(now, warn_msg, signal_id=sid)
+                if bool(self.cfg.get("notify_on_rule_pass", True)):
+                    if not ai_failed:
+                        warn_msg = notify.rule_warn_message({
+                            "name": r.p["stock_name"], "code": r.code, "side": side, "op": res["op"],
+                            "price": price, "target": target, "stop": stop, "breakeven_price": breakeven_px,
+                            "dev": row.get("dev") or 0.0,
+                            "spread": (row.get("l_chg") or 0.0) - (row.get("chg") or 0.0),
+                            "score": v.confidence, "reason": v.reason or v.note,
+                            "valid_until": valid_until.strftime("%H:%M"),
+                            "shares": shares_hint, "notional": notional,
+                            "ai_approved": v.approved, "ai_action": v.action, "ai_min_score": min_score,
+                            "soft_reason": soft_reason,
+                        })
+                        self._send(now, warn_msg, signal_id=sid)
+                    elif not res.get("failover_applied"):
+                        # D-051：AI 不可用且未能自动切备时，按同标的同算子冷却期发送单次规则降级预警，防零通知漏看又防刷屏
+                        warn_cd = float(self.cfg.get("ai_cooldown_min", 10))
+                        prev_warn = r.last_ai_err_warn.get(res["op"])
+                        if prev_warn is None or (now - prev_warn) >= timedelta(minutes=warn_cd):
+                            r.last_ai_err_warn[res["op"]] = now
+                            warn_msg = notify.rule_warn_message({
+                                "name": r.p["stock_name"], "code": r.code, "side": side, "op": res["op"],
+                                "price": price, "target": target, "stop": stop, "breakeven_price": breakeven_px,
+                                "dev": row.get("dev") or 0.0,
+                                "spread": (row.get("l_chg") or 0.0) - (row.get("chg") or 0.0),
+                                "score": 0, "reason": v.note or res.get("err") or "正式 AI 不可用",
+                                "valid_until": valid_until.strftime("%H:%M"),
+                                "shares": shares_hint, "notional": notional,
+                                "ai_approved": False, "ai_action": "PASS", "ai_min_score": min_score,
+                                "ai_unavailable": True, "ai_error": res.get("err") or v.note,
+                            })
+                            self._send(now, warn_msg, signal_id=sid)
             else:
                 r.log(now, f"AI 否决/失效（{v.confidence}分）：{v.reason or v.note}")
             return sid
@@ -2666,6 +2731,9 @@ class Engine:
     # ------------------------------------------------------------------ #
     # 收盘
     # ------------------------------------------------------------------ #
+    def _grade_snapshots(self, code: str, date: str) -> list[tuple[str, float]]:
+        return journal.overnight_snapshots(self.db, code, date)
+
     def grade_date(self, date: str) -> tuple[int, int]:
         """对某一天已批准但未对账的信号做虚拟对账。返回 (已对账, 待对账总数)。
 
@@ -2673,70 +2741,25 @@ class Engine:
         `overnight_max_days` 个交易日的分时数据补齐才能定论；数据不足时不能提前按
         14:52 / 次日收盘结成 `尾盘了结`，该信号保持 `graded=0` 留待之后补对账，
         且不计入返回的“待对账总数”（避免收盘重试误判失败），数量与 id 记在
-        `last_grade_deferred_ids`。超过 `GRADE_DEFER_MAX_CALENDAR_DAYS` 个自然日仍缺数据
-        则退回按现有数据结算，避免永久悬挂。
+        `last_grade_deferred_ids`。超过 `history.GRADE_DEFER_MAX_CALENDAR_DAYS` 个自然日仍缺
+        后续日时沿用已有完整行情结算。中间断档、缺到期价保留待核。
         """
-        sigs = [s for s in journal.signals_on(self.db, date, approved=True) if not s["graded"]]
+        sigs = [s for s in journal.signals_on(self.db, date, approved=True)
+                if not s["graded"] and not journal.is_manual_signal(s)]
         graded = 0
         deferred_ids: list[int] = []
         self.last_grade_deferred_ids = deferred_ids
-        ov_enabled = bool(self.cfg.get("overnight_hold_enabled", True))
-        max_hold_days = int(self.cfg.get("overnight_max_days", 2)) if ov_enabled else 0
-        ov_sl = float(self.cfg.get("overnight_stop_loss", 0.020))
-        ov_sl_hm = hm(str(self.cfg.get("overnight_sl_start_at") or "09:40"))
-        force_hm = hm(self.cfg["force_close_at"])
         now_dt = self._clock_override or datetime.now()
-        age_days = (now_dt.date() - pd.Timestamp(date).date()).days
         for s in sigs:
-            if not s.get("price") or not s.get("target") or not s.get("stop"):
+            o = history.grade_signal(s, self.cfg, history.load_store(s["code"]), now_dt, self._grade_snapshots)
+            if o is None:
                 continue
-            full_df = history.load_store(s["code"])
-            if full_df is None:
-                continue
-            date_str = full_df["datetime"].dt.strftime("%Y-%m-%d")
-            day = full_df[date_str == date].reset_index(drop=True)
-            if day.empty:
-                continue
-            day = day.copy()
-            day["hm"] = day["datetime"].dt.hour * 100 + day["datetime"].dt.minute
-            idx = day.index[day["datetime"] <= pd.Timestamp(s["ts"])]
-            if not len(idx):
-                continue
-            future_days: list[pd.DataFrame] = []
-            if ov_enabled and max_hold_days > 0:
-                later_df = full_df[date_str > date]
-                if not later_df.empty:
-                    later_copy = later_df.copy()
-                    later_copy["hm"] = later_copy["datetime"].dt.hour * 100 + later_copy["datetime"].dt.minute
-                    later_copy["_d"] = later_copy["datetime"].dt.strftime("%Y-%m-%d")
-                    for _, ndf in later_copy.groupby("_d", sort=True):
-                        future_days.append(ndf.sort_values("datetime").reset_index(drop=True))
-                        if len(future_days) >= max_hold_days:
-                            break
-            tp = abs(s["target"] / s["price"] - 1)
-            sl = abs(s["stop"] / s["price"] - 1)
-            cost_pct = s.get("cost_pct")
-            if cost_pct is None:
-                cost_pct = costs.round_trip_pct(self.cfg, s["price"], s.get("shares"), code=s["code"])
-            entry_hm = int(day["hm"].iloc[int(idx[-1])])
-            o = history.outcome(
-                day, int(idx[-1]), s["side"], tp, sl, force_hm,
-                cost_pct, entry=float(s["price"]),
-                future_days=future_days or None,
-                overnight_sl=ov_sl, overnight_sl_hm=ov_sl_hm, max_hold_days=max_hold_days,
-                day0_tail_hm=1457 if (ov_enabled and max_hold_days > 0) else None,
-            )
-            # 止盈/止损一旦触发即为定论；只有“尾盘了结”且后续交易日数据不足 overnight_max_days
-            # 天时，结果会随之后数据改变（提前结算会把仍在护栏内的单子当成已平仓）。
-            awaiting_future = (
-                ov_enabled and max_hold_days > 0 and o["result"] == "尾盘了结"
-                and entry_hm <= force_hm and len(future_days) < max_hold_days
-            )
-            if awaiting_future and age_days <= GRADE_DEFER_MAX_CALENDAR_DAYS:
+            if o["deferred"]:
                 deferred_ids.append(int(s["id"]))
                 continue
+            detail = json.dumps(o["v_exit"], allow_nan=False) if o.get("v_exit") else None
             journal.update_signal(self.db, s["id"], v_result=o["result"], v_net=o["net"],
-                                  v_minutes=o["minutes"], graded=1, cost_pct=cost_pct)
+                                  v_minutes=o["minutes"], graded=1, cost_pct=o["cost_pct"], v_exit_json=detail)
             graded += 1
         return graded, len(sigs) - len(deferred_ids)
 
@@ -2772,14 +2795,14 @@ class Engine:
 
     def end_of_day(self, now: datetime) -> None:
         date = now.strftime("%Y-%m-%d")
-        sigs = journal.signals_on(self.db, date, approved=True)
+        sigs = [s for s in journal.signals_on(self.db, date, approved=True) if not journal.is_manual_signal(s)]
         calib_today = all(str(p.get("calib", {}).get("updated", ""))[:10] == date for p in self.cfg["profiles"])
         if not sigs and calib_today:
             self._settle_older(date)
             self.eod_done = date
             return
         try:
-            calib = history.calibrate(self.cfg, fetch=True)      # 把今天滚进分时库 + 重算阈值/胜率
+            calib = history.calibrate(self.cfg, fetch=True, snapshot_loader=self._grade_snapshots)
             for p in self.cfg["profiles"]:
                 c = calib.get(p["stock_code"], {})
                 p["calib"] = c
@@ -2799,12 +2822,15 @@ class Engine:
         graded, total = self.grade_date(date)
         deferred_ids = set(getattr(self, "last_grade_deferred_ids", ()) or ())
         lines = []
-        for s in journal.signals_on(self.db, date, approved=True):
+        formal = [s for s in journal.signals_on(self.db, date) if not journal.is_manual_signal(s)]
+        for s in formal:
+            if not s["approved"]:
+                continue
             net = f"{s['v_net']:+.2%}" if s["v_net"] is not None else "-"
             res_txt = s["v_result"] or ("隔夜观察中（待次日补对账）" if s["id"] in deferred_ids else "未对账")
             lines.append(f"{s['ts'][11:16]} {s['name']} {s['op']} AI {s['ai_score']}分 → {res_txt} {net}"
                          f"（你：{s['state']}）")
-        wakes = len(journal.signals_on(self.db, date))
+        wakes = len(formal)
         defer_note = f"，另有 {len(deferred_ids)} 条隔夜观察中（待次日补对账）" if deferred_ids else ""
         old_note = f"，顺带补结算往日 {settled_older} 条" if settled_older else ""
         tail = f"\n对账 {graded}/{total} 条{defer_note}{old_note}" + ("，还有未完成，稍后重试" if graded < total else "")
@@ -2963,6 +2989,28 @@ class Engine:
             f"也可以手动重发或切回原主模型。"
         )
         return notify.plain_message(title, body, color="orange")
+
+    def _handle_live_degraded(self, info: dict) -> None:
+        """D-045：实时影子已落入备胎或无可用备胎且持续高错率/反复熔断时，同日同模型发送一次预警。"""
+        now_dt = self._clock_override or datetime.now()
+        model = str((info or {}).get("model") or self.cfg.get("live_ai_model") or "")
+        err_rate = float((info or {}).get("error_rate") or 0.0)
+        err_cnt = int((info or {}).get("error_count") or 0)
+        win_n = int((info or {}).get("window_n") or 0)
+        reason = str((info or {}).get("reason") or "持续异常")
+        title = f"⚠️ 实时影子模型持续异常（无可用备胎）：{model}"
+        body = (
+            f"- 当前影子模型：{model}\n"
+            f"- 近期异常率：{err_rate:.0%}（近 {win_n} 次中异常 {err_cnt} 次）\n"
+            f"- 最近故障原因：{reason}\n"
+            f"- 影响范围：仅影响实时影子观察通道，正式规则与裁判（{self.cfg.get('model') or '--'}）独立运行不受影响。\n"
+            f"- 建议操作：请在工作台「系统设置 → 模型路由」检查 Magpie 额度并切换可用影子模型。"
+        )
+        msg_line = f"⚠️ 实时影子持续异常（无备胎）：{model} 近期异常 {err_cnt}/{win_n}（{err_rate:.0%}），请切换模型"
+        with self.lock:
+            for r in self.rt.values():
+                r.log(now_dt, msg_line)
+        self._send(now_dt, notify.plain_message(title, body, color="orange"))
 
     def _handle_ai_failover(self, info: dict) -> None:
         """主模型限流/额度耗尽后自动切换至备用模型，持久化、记时间线并发通知。"""
@@ -3150,6 +3198,9 @@ class Engine:
             if changed_route:
                 now_dt = self._clock_override or datetime.now()
                 for r in self.rt.values():
+                    r.last_hard_error.clear()
+                    r.last_error.clear()
+                    r.last_ai_err_warn.clear()
                     r.log(now_dt, f"⚙️ 已热切换 AI：影子 {self.cfg.get('live_ai_model')} / 正式 {self.cfg.get('model')}")
         if reset_breaker or changed_route:
             self.live_shadow.reset_breaker()

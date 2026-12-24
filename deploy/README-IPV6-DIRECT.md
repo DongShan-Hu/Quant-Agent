@@ -18,7 +18,7 @@
 
 - 当前已通过 `switch_ipv6_direct.sh on` 创建 `deploy/ipv6-direct.enabled`，并将 `quant.yiyeying.com` 切换为 **Cloudflare 灰云纯 DNS（`proxied=False`，`TTL=60`）+ `:8443` 高位端口 + Let's Encrypt 正式证书**，彻底绕开 Cloudflare 洛杉矶（LAX）中转。
 - 具备原生 IPv6 的外部设备可打开 **`https://quant.yiyeying.com:8443/`**。后台 `com.yiyeying.quant-ipv6-ddns` 每 120 秒检查活动网口，并同步当前选中的公网 IPv6 地址。
-- 注意：`com.yiyeying.quant-tunnel`（`cloudflared`）仍在线待命，如需随时切回无端口 Cloudflare Tunnel CNAME，执行下方一键回滚命令即可。
+- 本机 `com.yiyeying.quant-tunnel` 已停用。`D-041` 要求沿原域名的 IPv6 直连排查，若要更改公网方式，先取得用户明确授权。
 
 ## 切换条件
 
@@ -43,10 +43,13 @@
 - 实测本机直连 `https://quant.yiyeying.com:8443/`（Let's Encrypt 正式证书 `ssl_verify_result=0`）：`/` `10.5ms`、`app.js?v=25` `17.5ms`、`lightweight-charts` `18.9ms`、`/api/state` `33.2ms` 全部 `200 OK`。
 - 注意：若本机同时开启代理的 TUN/Fake-IP 模式，系统 DNS 可能被拦截为假 IPv4（`198.18.x.x`）并抹除 `AAAA` 记录；此环境下本机请访问 `http://127.0.0.1:8765/` 或在代理软件关闭增强模式 / 将 `*.yiyeying.com` 加入 Fake-IP 直连规则，外网建议用手机 4G/5G 访问 `https://quant.yiyeying.com:8443/` 复核。
 
-## 一键回滚
+## 经用户授权后恢复历史 Tunnel 方式
 
 ```bash
-/Users/tutu/App/Quant-Agent/deploy/switch_ipv6_direct.sh off
+launchctl enable "gui/$(id -u)/com.yiyeying.quant-tunnel"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.yiyeying.quant-tunnel.plist"
+curl --noproxy '*' --fail http://127.0.0.1:20241/ready && \
+  /Users/tutu/App/Quant-Agent/deploy/switch_ipv6_direct.sh off
 ```
 
 该命令把 DNS 恢复为原 Cloudflare Tunnel CNAME，备份记录见 `logs/quant-dns-backup-20261114.json`。

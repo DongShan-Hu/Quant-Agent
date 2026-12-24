@@ -182,16 +182,16 @@ def _is_weak_deteriorating(buy: bool, price: float, row: dict | None) -> bool:
 
 
 def _arm_pct_for(side: str, base_tp: float, cfg: dict | None) -> float:
-    """D-036：正/倒 T 差异化保本激活门槛（正T 80%×TP / 0.60% 防洗盘震飞；倒T 70%×TP / 0.50%）。"""
+    """D-045：正/倒 T 统一高门槛保本激活（B85/S85，85%×TP / 最低 0.60%），在保留大亏保护的同时减少毛刺震飞止盈利润。"""
     c = cfg or {}
     buy = side == "BUY_T"
     if buy:
-        arm_ratio = float(c.get("exit_arm_tp_ratio_buy", c.get("exit_arm_tp_ratio", 0.80)))
+        arm_ratio = float(c.get("exit_arm_tp_ratio_buy", c.get("exit_arm_tp_ratio", 0.85)))
         arm_min = float(c.get("exit_arm_min_pct_buy", c.get("exit_arm_min_pct", 0.0060)))
     else:
-        arm_ratio = float(c.get("exit_arm_tp_ratio_sell", c.get("exit_arm_tp_ratio", 0.70)))
-        arm_min = float(c.get("exit_arm_min_pct_sell", c.get("exit_arm_min_pct", 0.0050)))
-    return min(max(arm_min, base_tp * arm_ratio), max(arm_min, base_tp * 0.90))
+        arm_ratio = float(c.get("exit_arm_tp_ratio_sell", c.get("exit_arm_tp_ratio", 0.85)))
+        arm_min = float(c.get("exit_arm_min_pct_sell", c.get("exit_arm_min_pct", 0.0060)))
+    return min(max(arm_min, base_tp * arm_ratio), max(arm_min, base_tp * 0.92))
 
 
 def init_position_state(

@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import threading
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
@@ -399,13 +400,15 @@ class LiveShadow:
 
     def __init__(self, cfg: dict, db, clock: Callable[[], datetime] = datetime.now,
                  client_factory: Callable | None = None, news_provider: Callable | None = None,
-                 on_failover: Callable[[dict], None] | None = None):
+                 on_failover: Callable[[dict], None] | None = None,
+                 on_degraded: Callable[[dict], None] | None = None):
         self.cfg = cfg
         self.db = db
         self.clock = clock
         self.client_factory = client_factory
         self.news_provider = news_provider
         self.on_failover = on_failover
+        self.on_degraded = on_degraded
         self.enabled = bool(cfg.get("live_shadow_enabled", True))
         self.workers = max(1, int(cfg.get("live_ai_workers") or max(2, len(cfg["profiles"]))))
         self.pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="live-ai")
@@ -434,6 +437,9 @@ class LiveShadow:
         self._cooldown_level = 0
         self._cooldown_until: datetime | None = None
         self._cooldown_reason = ""
+        self._recent_outcomes: deque[tuple[str, bool]] = deque(maxlen=20)
+        self._degraded_alerted: set[tuple[str, str]] = set()
+        self._pending_degraded: list[dict] = []
         self._closed = False
 
     @staticmethod
@@ -479,6 +485,9 @@ class LiveShadow:
             self._cooldown_level = 0
             self._cooldown_until = None
             self._cooldown_reason = ""
+            self._recent_outcomes.clear()
+            self._degraded_alerted.clear()
+            self._pending_degraded.clear()
 
     def reset_breaker(self) -> None:
         """手动解除异常退避熔断，立即恢复后续实时评估。"""
@@ -489,6 +498,8 @@ class LiveShadow:
             self._cooldown_level = 0
             self._cooldown_until = None
             self._cooldown_reason = ""
+            self._recent_outcomes.clear()
+            self._pending_degraded.clear()
             self.last_error = ""
             self.seen.clear()
             self.last_dispatch_at.clear()
@@ -643,27 +654,104 @@ class LiveShadow:
                                       "insufficient", "quota", "balance", "余额不足"))
 
     @staticmethod
+    def _is_immediate_model_unavailable(err: str) -> bool:
+        """D-045：识别模型下架/未勾选/权限失效（如 Magpie 403 model unticked、404 model_not_found、401 鉴权失败）。"""
+        low = str(err or "").lower()
+        return any(k in low for k in (
+            "403", "unticked", "model_not_found", "model not found", "does not exist",
+            "404", "permissiondenied", "authenticationerror", "invalid_api_key", "not enabled",
+            "error code: 401", "http 401",
+        ))
+
+    @classmethod
+    def _is_immediate_failover_error(cls, err: str) -> bool:
+        return cls._is_immediate_quota_or_rate(err) or cls._is_immediate_model_unavailable(err)
+
+    @staticmethod
     def _is_timeout_error(err: str) -> bool:
         low = str(err or "").lower()
         return any(k in low for k in ("timeout", "timed out", "readtimeout", "超时"))
 
+    @staticmethod
+    def _is_transient_network_or_5xx(err: str) -> bool:
+        """D-051：识别上游 502/503/504 或连接重置等网络瞬断，与超时一样按时间波次合并计数防误切备。"""
+        low = str(err or "").lower()
+        return any(k in low for k in (
+            "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout",
+            "econnreset", "connection reset", "connectionreseterror", "apiconnectionerror",
+            "remoteprotocolerror", "empty reply", "eof occurred", "socket connection was closed",
+            "broken pipe", "temporarily unavailable",
+        ))
+
+    @staticmethod
+    def _parse_ts_opt(val: str | None) -> datetime | None:
+        if not val:
+            return None
+        try:
+            return datetime.strptime(str(val).strip()[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+
+    def _has_alt_fallback_locked(self) -> bool:
+        if not self.cfg.get("ai_fallback_enabled"):
+            return False
+        cur_base, _, cur_env = llm.resolve(self.cfg)
+        cur_live = str(self.cfg.get("live_ai_model") or self.cfg.get("model") or "").strip()
+        fb_base = str(self.cfg.get("ai_fallback_base_url") or "").strip().rstrip("/") or cur_base
+        fb_env = str(self.cfg.get("ai_fallback_api_key_env") or "").strip() or cur_env
+        fb_model = str(self.cfg.get("ai_fallback_model") or "").strip() or cur_live
+        return (fb_base, fb_env, fb_model) != (cur_base, cur_env, cur_live)
+
+    def _maybe_queue_degraded_locked(self, now: datetime, cur_model: str, reason: str, force_no_fb: bool = False) -> None:
+        """D-045：当影子已落入备胎或无可用备胎且持续高错率/反复熔断时，同日同模型仅触发一次降级告警。"""
+        if not cur_model:
+            return
+        if not force_no_fb and self._has_alt_fallback_locked():
+            return
+        day_key = (now.strftime("%Y-%m-%d"), cur_model)
+        if day_key in self._degraded_alerted:
+            return
+        same = [ok for m, ok in self._recent_outcomes if m == cur_model]
+        win_n = len(same)
+        err_n = sum(1 for ok in same if not ok)
+        err_rate = (err_n / win_n) if win_n else 0.0
+        high_err = (win_n >= 20 and err_rate >= 0.40)
+        if not high_err and self._cooldown_level < 3:
+            return
+        self._degraded_alerted.add(day_key)
+        self._pending_degraded.append({
+            "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": day_key[0],
+            "model": cur_model,
+            "reason": str(reason or "持续异常")[:140],
+            "error_rate": round(err_rate, 4),
+            "error_count": err_n,
+            "window_n": win_n,
+            "cooldown_level": self._cooldown_level,
+        })
+
     def _update_breaker_locked(self, now: datetime, result: dict, verdict: dict) -> dict | None:
         res_model = str(result.get("model") or "")
         res_base = result.get("base_url")
+        cur_base = str(self.cfg.get("ai_base_url") or "").strip().rstrip("/")
+        cur_model = str(self.cfg.get("live_ai_model") or self.cfg.get("model") or "")
         if res_model and res_base is not None:
-            cur_base = str(self.cfg.get("ai_base_url") or "").strip().rstrip("/")
-            cur_model = str(self.cfg.get("live_ai_model") or self.cfg.get("model") or "")
             if (str(res_base).strip().rstrip("/"), res_model) != (cur_base, cur_model):
                 return None
 
         err = str(result.get("error") or "")
         v_note = str(verdict.get("note") or "")
         bad_json = ("AI回复不是JSON" in v_note)
-        immediate = self._is_immediate_quota_or_rate(err)
+        ok_req = (not err) and (not bad_json)
+        self._recent_outcomes.append((cur_model, ok_req))
+
+        is_unavail = self._is_immediate_model_unavailable(err)
+        immediate = self._is_immediate_quota_or_rate(err) or is_unavail
         is_timeout = (not immediate) and bool(err) and self._is_timeout_error(err)
+        is_transient = (not immediate) and (not is_timeout) and bool(err) and self._is_transient_network_or_5xx(err)
         if immediate:
             self._consecutive_failures += 1
-            kind = "限流/余额异常(429/402)"
+            kind = "模型不可用/未启用(403/404)" if is_unavail else "限流/余额异常(429/402)"
             detail = err or v_note
             reason = f"{kind}：{detail[:80]}" if detail else kind
             info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
@@ -674,6 +762,7 @@ class LiveShadow:
                 self._cooldown_level = 0
                 self._cooldown_until = None
                 self._cooldown_reason = ""
+                self._recent_outcomes.clear()
                 self.last_error = ""
                 self.seen.clear()
                 self.waiting.clear()
@@ -684,18 +773,26 @@ class LiveShadow:
             self._cooldown_until = now + timedelta(seconds=secs)
             self._cooldown_reason = f"{kind}，退避暂停 {secs}s" + (f"：{detail[:80]}" if detail else "")
             self.waiting.clear()
-        elif is_timeout:
-            # D-037：同一波并发超时（wave_sec 内）合并只计 1 波；前 2 波仅短退避重试不切备，连挂 3 独立波次才切备
-            wave_sec = float(self.cfg.get("live_ai_timeout_wave_sec", 20))
+            self._maybe_queue_degraded_locked(now, cur_model, reason, force_no_fb=True)
+        elif is_timeout or is_transient:
+            # D-037/D-045/D-051：同一波并发超时/5xx网络瞬断（wave_sec 内）及早于上波已发出的重叠在途请求
+            # 合并只计 1 波，防 502 ECONNRESET 或短时抖动瞬间把双通道切往备胎
+            wave_sec = float(self.cfg.get("live_ai_timeout_wave_sec", 60))
             max_waves = max(1, int(self.cfg.get("live_ai_failover_timeout_waves", 3)))
-            if self._last_timeout_wave_at is not None and (now - self._last_timeout_wave_at).total_seconds() < wave_sec:
-                return None
+            wave_label = "超时" if is_timeout else "网络/5xx瞬断"
+            asked_dt = self._parse_ts_opt(result.get("asked_at"))
+            if self._last_timeout_wave_at is not None:
+                in_same_inflight = (asked_dt is not None and asked_dt <= self._last_timeout_wave_at)
+                in_wave_window = (now - self._last_timeout_wave_at).total_seconds() < wave_sec
+                if in_same_inflight or in_wave_window:
+                    self._maybe_queue_degraded_locked(now, cur_model, err or f"持续{wave_label}")
+                    return None
             self._last_timeout_wave_at = now
             self._timeout_waves += 1
             self._consecutive_failures = max(self._consecutive_failures + 1, self._timeout_waves)
             detail = err or v_note
             if self._timeout_waves >= max_waves:
-                kind = f"连续{self._timeout_waves}波独立超时"
+                kind = f"连续{self._timeout_waves}波独立{wave_label}"
                 reason = f"{kind}：{detail[:80]}" if detail else kind
                 info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
                 if info:
@@ -705,6 +802,7 @@ class LiveShadow:
                     self._cooldown_level = 0
                     self._cooldown_until = None
                     self._cooldown_reason = ""
+                    self._recent_outcomes.clear()
                     self.last_error = ""
                     self.seen.clear()
                     self.waiting.clear()
@@ -716,17 +814,19 @@ class LiveShadow:
                 self._cooldown_reason = f"{kind}，退避暂停 {secs}s" + (f"：{detail[:80]}" if detail else "")
                 self.waiting.clear()
                 self.seen.clear()
+                self._maybe_queue_degraded_locked(now, cur_model, reason, force_no_fb=True)
             else:
                 secs = self._TIMEOUT_BACKOFF_STEPS[min(self._timeout_waves - 1, len(self._TIMEOUT_BACKOFF_STEPS) - 1)]
                 self._cooldown_until = now + timedelta(seconds=secs)
-                self._cooldown_reason = f"第{self._timeout_waves}/{max_waves}波偶发超时，短退避 {secs}s 后重试（暂不切备）"
+                self._cooldown_reason = f"第{self._timeout_waves}/{max_waves}波偶发{wave_label}，短退避 {secs}s 后重试（暂不切备）"
                 self.waiting.clear()
                 self.seen.clear()
+                self._maybe_queue_degraded_locked(now, cur_model, detail or f"持续{wave_label}")
         elif err or bad_json:
             self._consecutive_failures += 1
+            detail = err or v_note
             if self._consecutive_failures >= 3:
                 kind = f"连续{self._consecutive_failures}次异常或非JSON输出"
-                detail = err or v_note
                 reason = f"{kind}：{detail[:80]}" if detail else kind
                 info = llm.apply_failover_plan(self.cfg, reason, channel="live", now=now)
                 if info:
@@ -736,6 +836,7 @@ class LiveShadow:
                     self._cooldown_level = 0
                     self._cooldown_until = None
                     self._cooldown_reason = ""
+                    self._recent_outcomes.clear()
                     self.last_error = ""
                     self.seen.clear()
                     self.waiting.clear()
@@ -746,6 +847,9 @@ class LiveShadow:
                 self._cooldown_until = now + timedelta(seconds=secs)
                 self._cooldown_reason = f"{kind}，退避暂停 {secs}s" + (f"：{detail[:80]}" if detail else "")
                 self.waiting.clear()
+                self._maybe_queue_degraded_locked(now, cur_model, reason, force_no_fb=True)
+            else:
+                self._maybe_queue_degraded_locked(now, cur_model, detail or "持续异常")
         else:
             self._consecutive_failures = 0
             self._timeout_waves = 0
@@ -883,12 +987,20 @@ class LiveShadow:
                             self._count(code, "throttled")
                             if self.seen.get(code) == w_ver:
                                 self.seen.pop(code, None)
+            degraded = list(self._pending_degraded)
+            self._pending_degraded.clear()
         if self.on_failover:
             for fo in failovers:
                 try:
                     self.on_failover(fo)
                 except Exception as exc:
                     logger.warning("执行模型故障切换回调失败: %s", exc)
+        if self.on_degraded:
+            for deg in degraded:
+                try:
+                    self.on_degraded(deg)
+                except Exception as exc:
+                    logger.warning("执行影子持续异常告警回调失败: %s", exc)
         return done
 
     def pending_counts(self) -> dict[str, int]:

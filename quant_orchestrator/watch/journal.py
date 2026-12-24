@@ -1,13 +1,15 @@
 """记账（SQLite，data/ai_watch.db）：行情快照、每次唤醒 AI 的结果（批准和 PASS 都记）、推送日志。
 
-收盘后对账：每条 AI 批准的信号，不管你有没有下单，都按 PDF 的纪律虚拟成交一次
-（触发价成交，+1.1% 止盈 / -1.5% 止损 / 14:52 强平），统计「系统信号」的真实成功率；
-你在网页上点了「已成交」的，另外按你的成交价统计「实际操作」的成功率。
+收盘后对账：正式放行信号按触发价虚拟开仓并按日内和隔夜护栏估算出场。
+实际操作另按台账的开平仓价核算，含手动录单。
 """
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from . import costs, settings
 from .settings import ROOT
 
 DB_PATH = ROOT / "data" / "ai_watch.db"
+REGRADE_PATH = ROOT / "reports" / "watch-regrade-v1.json"
 
 # 引擎线程、推送 worker、/api/report 会同时碰同一个连接；SQLite 连接本身
 # 不是线程安全的，所有读写都走这把锁。
@@ -35,7 +38,7 @@ CREATE TABLE IF NOT EXISTS signals (
     v_result TEXT, v_net REAL, v_minutes REAL, graded INTEGER DEFAULT 0,
     cost_pct REAL, notional REAL, shares INTEGER,
     ai_state TEXT, asked_at TEXT, ai_ms INTEGER, model TEXT DEFAULT '',
-    exit_meta_json TEXT DEFAULT '');
+    exit_meta_json TEXT DEFAULT '', v_exit_json TEXT);
 CREATE INDEX IF NOT EXISTS idx_sig ON signals(date, code);
 CREATE INDEX IF NOT EXISTS idx_sig_graded ON signals(approved, graded, date);
 CREATE TABLE IF NOT EXISTS push_log (
@@ -54,7 +57,7 @@ CREATE TABLE IF NOT EXISTS auction_points (
 _MIGRATIONS = {
     "cost_pct": "REAL", "notional": "REAL", "shares": "INTEGER",
     "ai_state": "TEXT", "asked_at": "TEXT", "ai_ms": "INTEGER", "model": "TEXT",
-    "exit_meta_json": "TEXT",
+    "exit_meta_json": "TEXT", "v_exit_json": "TEXT",
 }
 
 
@@ -64,6 +67,15 @@ def _migrate(c: sqlite3.Connection) -> None:
         if name not in cols:
             c.execute(f"ALTER TABLE signals ADD COLUMN {name} {typ}")
     c.commit()
+
+
+@contextmanager
+def readonly():
+    """离线复算只读已有台账，读取 WAL，不创建表或自动迁移。"""
+    with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        yield db
 
 
 def conn(path: Path | None = None) -> sqlite3.Connection:
@@ -89,6 +101,17 @@ def add_snapshots(c: sqlite3.Connection, ts: str, rows: list[tuple]) -> None:
         c.executemany("INSERT INTO snapshots(ts, code, price, chg, volume, amount) VALUES (?,?,?,?,?,?)",
                       [(ts, *r) for r in rows])
         c.commit()
+
+
+def overnight_snapshots(c: sqlite3.Connection, code: str, date: str) -> list[tuple[str, float]]:
+    """按 idx_snap 只读单票单日。忽略零成交占位，兼容旧快照缺失成交量。"""
+    with LOCK:
+        rows = c.execute(
+            "SELECT ts, price FROM snapshots WHERE code=? AND ts BETWEEN ? AND ? "
+            "AND price>0 AND (volume IS NULL OR volume>0) ORDER BY ts, rowid",
+            (code, date + " 09:30:00", date + " 15:00:00"),
+        ).fetchall()
+    return [(r[0], r[1]) for r in rows]
 
 
 def upsert_auction_point(c: sqlite3.Connection, date: str, code: str, hm_val: int,
@@ -190,9 +213,13 @@ def signals_history(c: sqlite3.Connection, date: str, code: str | None = None,
         return [dict(r) for r in c.execute(q, args)]
 
 
+_UNGRADED = ("approved=1 AND graded=0 AND COALESCE(ai_state,'')<>'MANUAL' "
+             "AND COALESCE(op,'')<>'手动录单'")
+
+
 def ungraded(c: sqlite3.Connection, before: str | None = None, limit: int = 200) -> list[dict]:
     """已批准但还没对账的信号；启动时补对账用。"""
-    q, args = "SELECT * FROM signals WHERE approved=1 AND graded=0", []
+    q, args = f"SELECT * FROM signals WHERE {_UNGRADED}", []
     if before:
         q += " AND date<?"
         args.append(before)
@@ -203,7 +230,7 @@ def ungraded(c: sqlite3.Connection, before: str | None = None, limit: int = 200)
 
 
 def ungraded_dates(c: sqlite3.Connection, before: str | None = None, limit: int = 10) -> list[str]:
-    q, args = "SELECT DISTINCT date FROM signals WHERE approved=1 AND graded=0", []
+    q, args = f"SELECT DISTINCT date FROM signals WHERE {_UNGRADED}", []
     if before:
         q += " AND date<?"
         args.append(before)
@@ -372,38 +399,67 @@ def _line(rows: list[dict], key: str = "v_net", res: str = "v_result") -> str:
     return _line_from_stats(_stats(rows))
 
 
+def is_manual_signal(row: dict | sqlite3.Row) -> bool:
+    """兼容旧记录，按自主录单的来源标记识别，跟单仍保留原信号。"""
+    keys = row.keys()
+    return (("ai_state" in keys and row["ai_state"] == "MANUAL")
+            or ("op" in keys and row["op"] == "手动录单"))
+
+
+def grade_baseline(s: dict) -> list:
+    """复算仅关联完全匹配的原记录。补录改价、改仓、重新结算之后不套用旧对照。"""
+    return [s[k] for k in ("ts", "code", "side", "price", "target", "stop", "shares", "notional",
+                           "cost_pct", "v_result", "v_net", "v_minutes")]
+
+
+def _report_grades(rows: list[dict]) -> list[dict]:
+    try:
+        changes = json.loads(REGRADE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return rows
+    if not isinstance(changes, dict):
+        return rows
+    out = []
+    for r in rows:
+        item = changes.get(str(r["id"]))
+        if (isinstance(item, dict) and item.get("original") == grade_baseline(r)
+                and item.get("result") in ("止损", "止盈", "尾盘了结")
+                and isinstance(item.get("net"), (int, float)) and math.isfinite(item["net"])
+                and (item.get("minutes") is None or isinstance(item.get("minutes"), (int, float)))):
+            r = dict(r, original_net=r["v_net"], v_result=item["result"], v_net=item["net"],
+                     v_minutes=item.get("minutes"), v_exit_json=json.dumps(item.get("v_exit")))
+        out.append(r)
+    return out
+
+
 def report_data(c: sqlite3.Connection, since: str | None = None) -> dict:
     """返回结构化对账数据；前端用它渲染卡片，report() 仍保留文本版兜底。"""
-    cond, args = ("AND date>=?", [since]) if since else ("", [])
+    cond, args = ("WHERE date>=?", [since]) if since else ("", [])
     with LOCK:
-        wakes = c.execute(f"SELECT COUNT(*), SUM(approved) FROM signals WHERE 1=1 {cond}", args).fetchone()
-        rows = [dict(r) for r in c.execute(
-            f"SELECT * FROM signals WHERE approved=1 AND graded=1 {cond} ORDER BY ts", args).fetchall()]
-        ungraded_n = c.execute(
-            f"SELECT COUNT(*) FROM signals WHERE approved=1 AND graded=0 {cond}", args).fetchone()[0]
-    days = sorted({r["date"] for r in rows})
+        # 兼容尚未迁移的历史只读库。
+        has_exit = any(col[1] == "v_exit_json" for col in c.execute("PRAGMA table_info(signals)"))
+        extra = ", v_exit_json" if has_exit else ""
+        records = [dict(r) for r in c.execute(
+            "SELECT id, ts, date, code, name, op, side, price, target, stop, state, approved, graded, "
+            "ai_state, ai_score, v_result, v_net, v_minutes, shares, notional, cost_pct, "
+            f"fill_price, close_price{extra} FROM signals {cond} ORDER BY ts, id", args)]
+    # 自主录单沿用 approved=1 的持仓流程，旧记录甚至有虚拟结算结果。
+    formal = [r for r in records if not is_manual_signal(r)]
+    approved = [r for r in formal if r["approved"] == 1]
+    original_rows = [r for r in approved if r["graded"] == 1]
+    rows = _report_grades(original_rows)
     summary = {
-        "wakes": int(wakes[0] or 0),
-        "approved": int(wakes[1] or 0),
+        "wakes": len(formal),
+        "approved": len(approved),
         "graded": len(rows),
-        "ungraded": int(ungraded_n or 0),
+        "ungraded": sum(r["graded"] == 0 for r in approved),
     }
-    if not rows:
-        return {
-            "empty": True,
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "range": {"start": since, "end": since, "days": 0},
-            "summary": summary,
-            "system": _stats([]),
-            "real": {"n": 0, "wins": 0, "win_rate": None, "avg_net": None,
-                     "avg_gross": None, "total_pnl": None},
-            "today": {"date": datetime.now().strftime("%Y-%m-%d"), "stats": _stats([]), "signals": []},
-            "by_op": [], "by_stock": [], "ai_buckets": [], "recent": [],
-            "warning": None,
-        }
+    if len(formal) != len(records):
+        summary["manual"] = len(records) - len(formal)
 
+    # 台账平仓与虚拟信号的跨日结算独立，跟单和手动录单都只按登记的开平仓价核算。
     real = []
-    for r in rows:
+    for r in records:
         if r.get("fill_price") and r.get("close_price"):
             gross = (r["close_price"] / r["fill_price"] - 1) if r["side"] == "BUY_T" else (
                 1 - r["close_price"] / r["fill_price"])
@@ -445,13 +501,11 @@ def report_data(c: sqlite3.Connection, since: str | None = None) -> dict:
             s = _stats(group)
             if s["n"]:
                 ai_buckets.append({"label": f"{lo}~{min(hi, 100)} 分", "lo": lo, "hi": min(hi, 100), **s})
-    recent = []
-    for r in sorted(rows, key=lambda x: x.get("ts") or "", reverse=True)[:12]:
-        recent.append({
+
+    def signal_detail(r: dict) -> dict:
+        item = {
             "id": r.get("id"),
-            "ts": r.get("ts"),
             "time": (r.get("ts") or "")[11:16],
-            "date": r.get("date"),
             "name": r.get("name") or r.get("code") or "未知",
             "code": r.get("code"),
             "op": r.get("op"),
@@ -467,49 +521,44 @@ def report_data(c: sqlite3.Connection, since: str | None = None) -> dict:
                 if r.get("v_net") is not None else None
             ),
             "minutes": r.get("v_minutes"),
-            "state": r.get("state"),
-        })
+        }
+        if r.get("v_exit_json"):
+            try:
+                detail = json.loads(r["v_exit_json"])
+            except (TypeError, ValueError):
+                detail = None
+            if isinstance(detail, dict) and detail:
+                item["v_exit"] = detail
+        if "original_net" in r:
+            item["original_net"] = r["original_net"]
+        return item
+
+    recent = [
+        {**signal_detail(r), "ts": r["ts"], "date": r["date"], "state": r["state"]}
+        for r in reversed(rows[-12:])
+    ]
     today = datetime.now().strftime("%Y-%m-%d")
     today_rows = [r for r in rows if r.get("date") == today]
     today_data = {
         "date": today,
         "stats": _stats(today_rows),
-        "signals": [
-            {
-                "id": r.get("id"),
-                "time": (r.get("ts") or "")[11:16],
-                "name": r.get("name") or r.get("code") or "未知",
-                "code": r.get("code"),
-                "op": r.get("op"),
-                "side": r.get("side"),
-                "score": r.get("ai_score"),
-                "result": r.get("v_result"),
-                "net": r.get("v_net"),
-                "est_pnl": (
-                    float(r["v_net"]) * (
-                        float(r.get("notional") or 0)
-                        or costs.notional(settings.DEFAULT, r.get("price"), r.get("shares"))
-                    )
-                    if r.get("v_net") is not None else None
-                ),
-                "minutes": r.get("v_minutes"),
-            }
-            for r in sorted(today_rows, key=lambda x: x.get("ts") or "", reverse=True)
-        ],
+        "signals": [signal_detail(r) for r in reversed(today_rows)],
     }
     warning = None
-    if len(rows) < 30:
+    if 0 < len(rows) < 30:
         uncertainty = (0.25 / len(rows)) ** 0.5 * 2
         warning = {
             "level": "amber",
             "text": f"只有 {len(rows)} 次，误差还很大（约 ±{uncertainty:.0%}），先别当真。",
         }
+    days = sorted({r["date"] for r in rows} | {r["date"] for r in real})
     return {
-        "empty": False,
+        "empty": not rows and not real,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "range": {"start": days[0], "end": days[-1], "days": len(days)},
+        "range": {"start": days[0] if days else since, "end": days[-1] if days else since, "days": len(days)},
         "summary": summary,
         "system": _stats(rows),
+        "original_system": _stats(original_rows) if any("original_net" in r for r in rows) else None,
         "real": real_data,
         "today": today_data,
         "by_op": by_op,
@@ -523,34 +572,43 @@ def report_data(c: sqlite3.Connection, since: str | None = None) -> dict:
 def report(c: sqlite3.Connection, since: str | None = None, data: dict | None = None) -> str:
     data = data or report_data(c, since)
     summary = data["summary"]
+    manual = (f"手动录单 {summary['manual']} 条，已平仓记录计入实际操作。"
+              if summary.get("manual") else "")
     if data["empty"]:
         return (f"还没有对过账的信号（规则共唤醒 AI {summary['wakes']} 次，批准 {summary['approved']} 次，"
-                f"未对账 {summary['ungraded']} 条）。")
+                f"未对账 {summary['ungraded']} 条）。{manual}")
     rng = data["range"]
     out = [
-        f"{rng['start']} ~ {rng['end']}，{rng['days']} 个交易日；规则唤醒 AI {summary['wakes']} 次，"
+        f"{rng['start']} ~ {rng['end']}，共 {rng['days']} 个交易日。规则唤醒 AI {summary['wakes']} 次，"
         f"AI 批准 {summary['approved']} 次，已对账 {summary['graded']} 条，未对账 {summary['ungraded']} 条",
-        (f"系统信号（按触发价虚拟成交）：{_line_from_stats(data['system'])}"
-         + (f"；按记录仓位估算 {data['system']['est_pnl']:+,.0f} 元"
+        (f"系统信号按触发价虚拟成交 {_line_from_stats(data['system'])}"
+         + (f"，按记录仓位估算 {data['system']['est_pnl']:+,.0f} 元"
             if data['system'].get("est_pnl") is not None else "")),
     ]
+    if data.get("original_system"):
+        out.append(f"含历史复算，原账同批信号净额 {data['original_system']['est_pnl']:+,.2f} 元。")
     today = data["today"]["stats"]
     if today["n"]:
-        out.append(f"今天：{_line_from_stats(today)}")
+        out.append(f"今天虚拟结算 {_line_from_stats(today)}")
+    if manual:
+        out.append(manual)
     real = data["real"]
     if real["n"]:
         out.append(
-            f"你实际操作（按你填的成交价，已扣往返成本）：{real['n']} 次，"
+            f"实际操作 {real['n']} 次（按台账开平仓价，已扣往返成本），"
             f"净均益 {real['avg_net']:+.2%}（毛均益 {real['avg_gross']:+.2%}），"
             f"累计净盈亏 {real['total_pnl']:+,.1f} 元"
         )
     for label, items, key in (("分算子", data["by_op"], "op"), ("分股票", data["by_stock"], "name")):
-        out.append(f"\n{label}：")
+        if not items:
+            continue
+        out.append(f"\n{label}虚拟结算")
         for item in items:
-            out.append(f"  {item[key]}：{_line_from_stats(item['stats'])}")
-    out.append("\nAI 置信度准不准（AI 打分 vs 实际止盈比例）：")
-    for b in data["ai_buckets"]:
-        out.append(f"  {b['label']}：{b['n']} 次，实际止盈 {b['win_rate']:.0%}")
+            out.append(f"  {item[key]}  {_line_from_stats(item['stats'])}")
+    if data["ai_buckets"]:
+        out.append("\n按 AI 评分统计虚拟止盈率")
+        for b in data["ai_buckets"]:
+            out.append(f"  {b['label']}  {b['n']} 次，虚拟止盈率 {b['win_rate']:.0%}")
     if data["warning"]:
         out.append(f"\n⚠️ {data['warning']['text']}")
     return "\n".join(out)

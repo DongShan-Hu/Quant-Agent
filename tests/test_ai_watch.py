@@ -127,7 +127,7 @@ def test_daily_digest_end_of_day_sends_once_across_two_engines(tmp_path, monkeyp
 
     sent = []
     monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
-    monkeypatch.setattr(history, "calibrate", lambda cfg, fetch=True: {})
+    monkeypatch.setattr(history, "calibrate", lambda cfg, fetch=True, snapshot_loader=None: {})
     monkeypatch.setattr(replay, "grade_forwards", lambda *a, **k: None)
     db = journal.conn(tmp_path / "digest_two_engines.db")
     journal.add_signal(
@@ -707,7 +707,7 @@ def test_journal_migrates_old_db_and_reports_ungraded(tmp_path):
     c.close()
     c = journal.conn(p)
     cols = {r[1] for r in c.execute("PRAGMA table_info(signals)")}
-    assert {"cost_pct", "notional", "shares", "ai_state", "asked_at", "ai_ms"} <= cols
+    assert {"cost_pct", "notional", "shares", "ai_state", "asked_at", "ai_ms", "v_exit_json"} <= cols
     journal.add_signal(c, ts="2026-11-11 10:00:00", date="2026-11-11", code="002555",
                        name="三七互娱", approved=1, graded=0)
     assert "未对账 1 条" in journal.report(c)
@@ -741,7 +741,7 @@ def test_grade_ungraded_catches_up_after_a_crash(engine, monkeypatch):
 def test_eod_only_finishes_when_all_signals_graded(engine, monkeypatch):
     _approve(engine)
     monkeypatch.setattr(history, "calibrate",
-                        lambda cfg, fetch=True: (_ for _ in ()).throw(RuntimeError("校准接口挂了")))
+                        lambda cfg, fetch=True, snapshot_loader=None: (_ for _ in ()).throw(RuntimeError("校准接口挂了")))
     engine.grade_date = lambda date: (0, 1)
     engine.end_of_day(datetime(2026, 11, 11, 15, 6))
     assert engine.eod_done != "2026-11-11"            # 校准失败不影响重试，也不假装完成
@@ -1176,8 +1176,8 @@ def test_hud_chart_and_anchor_payload_enrichment(engine):
     assert s0["chart_preview"] is False
     client = TestClient(server.create_app(engine.cfg, engine=engine, start_engine=False))
     html = client.get("/").text
-    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=69" in html and "style.css?v=42" in html
-    assert client.get("/static/app.js?v=69").status_code == 200
+    assert "QUANT·T0" in html and "chart-dock" in html and "chart-zones" in html and "app.js?v=71" in html and "style.css?v=42" in html
+    assert client.get("/static/app.js?v=71").status_code == 200
     assert client.get("/static/style.css?v=42").status_code == 200
     state_resp = client.get("/api/state")
     assert state_resp.status_code == 200
@@ -1681,7 +1681,7 @@ def test_static_assets_and_ui_semantics_bundle(engine):
 
     motion_url = "/static/chart-motion.js?v=45"
     scripts = [script.get("src") for script in page.find_all("script")]
-    assert scripts == ["/static/vendor/lightweight-charts.standalone.production.js", motion_url, "/static/app.js?v=69"]
+    assert scripts == ["/static/vendor/lightweight-charts.standalone.production.js", motion_url, "/static/app.js?v=71"]
     motion = client.get(motion_url)
     assert motion.status_code == 200 and "javascript" in motion.headers["content-type"]
     assert page.select_one("#chart-reveal") is None
@@ -2067,7 +2067,7 @@ def test_static_edge_padding_and_zones_contract():
     js = (static_dir / "app.js").read_text(encoding="utf-8")
     css = (static_dir / "style.css").read_text(encoding="utf-8")
     assert 'id="chart-zones"' in html
-    assert "style.css?v=42" in html and "app.js?v=69" in html
+    assert "style.css?v=42" in html and "app.js?v=71" in html
     assert "fixLeftEdge: false" in js
     assert "minimumHeight: 30" in js
     assert "_edgePad" in js and "_buildTimelineSlots" in js and "_renderZones" in js
@@ -2514,7 +2514,7 @@ def test_settings_ui_separation_and_push_tabs_contract():
     assert "enhanceAppleSelects" in js and "ap-sel-popover" in js and "vendorQuickPillsHtml" in js and "isSettingsDirty" in js
     assert "positionPopover" in js and "onWheel" in js and "overscroll-behavior: contain" in css
     assert "color-scheme: dark" in css and ".ap-sel-popover" in css and ".vendor-pill" in css
-    assert "Number(livePxRaw) > 0" in js and "app.js?v=69" in html
+    assert "Number(livePxRaw) > 0" in js and "app.js?v=71" in html
     assert 'id="btn-report-digest"' in html and 'id="report-digest-state"' in html
     assert "/api/digest/resend" in js and "renderDigestState" in js and "btn-report-digest" in js
 
@@ -2678,7 +2678,7 @@ def test_mobile_stream_notify_cache_and_live_max_tokens_3200(engine):
     app = server.create_app(engine.cfg, engine=engine, start_engine=False)
     client = TestClient(app, client=("127.0.0.1", 50000))
 
-    static_resp = client.get("/static/app.js?v=69")
+    static_resp = client.get("/static/app.js?v=71")
     assert static_resp.status_code == 200
     assert "max-age=86400" in static_resp.headers.get("cache-control", "")
     fav_resp = client.get("/favicon.ico")
@@ -2728,12 +2728,12 @@ def test_three_stage_guarded_overnight_outcome_and_engine_lifecycle(tmp_path, mo
     assert o_spike_tp["result"] == "止盈" and o_spike_tp["overnight"] is True and o_spike_tp["days_held"] == 1
     assert o_spike_tp["gross"] == pytest.approx(0.011)
 
-    # 1c. Day 1 09:40 之后跌破 -2.0% 宽止损 → 触发隔夜保护止损（亏损封在 -2.0%）
-    d1_real_sl = _day([9.85, 9.78], start="2026-11-12 09:39")  # 09:39 忽略，09:40 触发 -2.0%
+    # 1c. Day 1 09:40 之后跌破 -2.0% 宽止损 → 无开盘价时按越线收盘价估算
+    d1_real_sl = _day([9.85, 9.78], start="2026-11-12 09:40")  # 09:41 为生效后第一根结束的分钟线
     o_ov_sl = history.outcome(d0_surv, 0, "BUY_T", 0.011, 0.015, 1452, 0.001,
                               future_days=[d1_real_sl], overnight_sl=0.020, overnight_sl_hm=940, max_hold_days=2)
     assert o_ov_sl["result"] == "止损" and o_ov_sl["overnight"] is True
-    assert o_ov_sl["gross"] == pytest.approx(-0.020)
+    assert o_ov_sl["gross"] == pytest.approx(-0.022)
 
     # 1d. 跨满 2 个交易日到 Day 2 14:52 仍未到止盈/宽止损 → 尾盘限时了结
     d1_flat = _day([9.95, 10.02], start="2026-11-12 10:00")
@@ -3223,7 +3223,7 @@ def test_grade_date_defers_overnight_until_future_days_or_timeout(tmp_path, monk
     """D-021：开启隔夜护栏时，当日 14:52 幸存虚拟信号延后至后续交易日补足后再定论，超期兜底。"""
     sent = []
     monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
-    monkeypatch.setattr(history, "calibrate", lambda cfg, fetch=True: {})
+    monkeypatch.setattr(history, "calibrate", lambda cfg, fetch=True, snapshot_loader=None: {})
     db = journal.conn(tmp_path / "defer.db")
     cfg = _cfg()
     cfg["trade_cal_path"] = None
@@ -3352,11 +3352,11 @@ def test_dynamic_exit_prehang_breakeven_stall_trail_and_degrade(tmp_path, monkey
     assert r.position["breakeven_price"] == pytest.approx(10.03)
     assert r.position["breakeven_armed"] is False
 
-    # D-036：正T保本门槛提升至 80%×TP（+0.88%）：涨至 10.08 (+0.80%) 尚不急于锁死；涨至 10.09 (+0.90% >= 0.88%) 才锁定保本位 10.03，且连续两轮不重复推送
-    e.quotes["002555"] = {"最新价": 10.08, "时间": "20261119100400"}
+    # D-045：正T保本门槛提升至 85%×TP（+0.935%）：涨至 10.09 (+0.90%) 尚不急于锁死；涨至 10.10 (+1.00% >= 0.935%) 才锁定保本位 10.03，且连续两轮不重复推送
+    e.quotes["002555"] = {"最新价": 10.09, "时间": "20261119100400"}
     e.manage(datetime(2026, 11, 19, 10, 4, 0))
     assert r.position["breakeven_armed"] is False
-    e.quotes["002555"] = {"最新价": 10.09, "时间": "20261119100500"}
+    e.quotes["002555"] = {"最新价": 10.10, "时间": "20261119100500"}
     e.manage(datetime(2026, 11, 19, 10, 5, 0))
     assert r.position["breakeven_armed"] is True
     assert r.position["active_stop"] == pytest.approx(10.03)
@@ -3598,8 +3598,8 @@ def test_d032_lots_follow_signal_ref_track_and_2a_exit_lifecycle(tmp_path, monke
     e.manage(datetime(2026, 11, 20, 10, 3, 5))
     assert e.rt["002555"].state == "IDLE"
     assert journal.get_signal(db, sid1)["state"] == "未确认"
-    # 涨至 10.09 (+0.90% >= D-036 正T 0.88% 门槛) → 参考跟踪自动锁定保本位并推送 [参考跟踪] 邮件，但不改 signals.state/fill_price
-    e.quotes["002555"] = {"最新价": 10.09, "时间": "20261120100600"}
+    # 涨至 10.10 (+1.00% >= D-045 正T 0.935% 门槛) → 参考跟踪自动锁定保本位并推送 [参考跟踪] 邮件，但不改 signals.state/fill_price
+    e.quotes["002555"] = {"最新价": 10.10, "时间": "20261120100600"}
     e.manage(datetime(2026, 11, 20, 10, 6, 0))
     assert "[参考跟踪]" in sent[-1]["title"] and "保本" in sent[-1]["title"]
     assert journal.get_signal(db, sid1)["fill_price"] is None
@@ -3935,15 +3935,17 @@ def test_d036_directional_drift_op_guards_dedup_and_asym_exit(tmp_path, monkeypa
     assert bool(rules.evaluate(df_am_ok, th_d, cfg, bid_support=True, require_bid=True).iloc[0]["op_急跌错杀"]) is True
     assert all(c["ok"] for c in rules.checks(df_am_ok.iloc[0], th_d, cfg, bid_support=True)["急跌错杀"]) is True
 
-    # 5. 正/倒T差异化动态出场 + 改挂让幅收窄 + EXIT_PENDING 重破原预挂止盈价去重提醒
+    # 5. 正/倒T差异化动态出场（验证自定义差异配置覆写 + 改挂让幅收窄 + EXIT_PENDING 重破原预挂止盈价去重提醒）
     t0 = datetime(2026, 11, 20, 9, 53, 0)
+    cfg_asym = {**cfg, "exit_arm_tp_ratio_buy": 0.80, "exit_arm_min_pct_buy": 0.0060,
+                "exit_arm_tp_ratio_sell": 0.70, "exit_arm_min_pct_sell": 0.0050}
     pos_b = exit_rules.init_position_state(
         sid=501, code="002555", side="BUY_T", op="急跌错杀", fill=13.90, shares=700,
-        target=14.05, stop=13.69, cost_pct=0.00155, cfg=cfg, now=t0,
+        target=14.05, stop=13.69, cost_pct=0.00155, cfg=cfg_asym, now=t0,
     )
     pos_s = exit_rules.init_position_state(
         sid=502, code="002714", side="SELL_T", op="脉冲衰竭", fill=44.77, shares=400,
-        target=44.46, stop=45.26, cost_pct=0.00152, cfg=cfg, now=t0, tp_sl_tier="low_amp",
+        target=44.46, stop=45.26, cost_pct=0.00152, cfg=cfg_asym, now=t0, tp_sl_tier="low_amp",
     )
     assert pos_b["arm_pct"] > 0.0085  # BUY_T 80%×1.08% = +0.86%
     assert pos_s["arm_pct"] == pytest.approx(0.0050, abs=1e-4)  # SELL_T low_amp min 0.50%
@@ -4202,20 +4204,401 @@ def test_d039_op1_etf_floor_red_block_sl_floor_and_http_fallback(tmp_path, monke
         tspot._http_fallback_until.clear()
 
 
+def test_d040_pair_corr_per_day_op2_linked_and_tp_sl_bounds(tmp_path, monkeypatch):
+    """D-040：_pair_corr 按日重置防跨夜失真、OP2 龙头/ETF 联动校验及 on_verdict 止盈止损双边夹紧。"""
+    cfg = _cfg()
+    th_d = dict(TH, leader_vol_ratio=1.6, leader_burst_speed=0.008, leader_burst_chg=0.03, leader_spread_trigger=0.012)
+
+    # 1. _pair_corr 跨日不串味：Day1 与 Day2 存在隔夜跳空，但 Day2 日内完全同步 -> 多日 align 与单日 align 逐行一致
+    t1 = pd.date_range("2026-11-25 14:00:00", periods=40, freq="1min")
+    t2 = pd.date_range("2026-11-26 09:35:00", periods=40, freq="1min")
+    dt_all = t1.append(t2)
+
+    def _mk_series(d1_vals, d2_vals):
+        vals = list(d1_vals) + list(d2_vals)
+        df = pd.DataFrame({
+            "datetime": dt_all,
+            "open": vals, "high": [v * 1.001 for v in vals],
+            "low": [v * 0.999 for v in vals], "close": vals,
+            "volume": [1000.0] * len(vals), "amount": [v * 1000.0 for v in vals],
+        })
+        return indicators.add(df, is_index=False)
+
+    # Day1 相反走势，Day2 完全同向正相关
+    s_d1 = [10.0 - 0.02 * i for i in range(40)]
+    l_d1 = [20.0 + 0.04 * i for i in range(40)]
+    s_d2 = [9.5 + 0.01 * i + (0.02 if i % 4 == 0 else 0.0) for i in range(40)]
+    l_d2 = [21.0 + 0.02 * i + (0.04 if i % 4 == 0 else 0.0) for i in range(40)]
+    idx_d = [3000.0 + 0.5 * i for i in range(40)]
+    stock_df = _mk_series(s_d1, s_d2)
+    leader_df = _mk_series(l_d1, l_d2)
+    etf_df = _mk_series(l_d1, l_d2)
+    index_df = _mk_series(idx_d, idx_d)
+
+    a_multi = rules.align(stock_df, leader_df, etf_df, index_df)
+    d2 = pd.to_datetime("2026-11-26").date()
+    a_single = rules.align(
+        stock_df[stock_df["day"] == d2].reset_index(drop=True),
+        leader_df[leader_df["day"] == d2].reset_index(drop=True),
+        etf_df[etf_df["day"] == d2].reset_index(drop=True),
+        index_df[index_df["day"] == d2].reset_index(drop=True),
+    )
+    a_multi_d2 = a_multi[a_multi["day"] == d2].reset_index(drop=True)
+    assert a_multi_d2["l_corr"].iloc[-1] == pytest.approx(a_single["l_corr"].iloc[-1], abs=1e-9)
+    assert a_multi_d2["e_corr"].iloc[-1] == pytest.approx(a_single["e_corr"].iloc[-1], abs=1e-9)
+    assert a_multi_d2["l_corr"].iloc[-1] > 0.7
+
+    # 2. OP2 龙头补涨联动度护栏：强联动放行，任一锚点脱钩 (<0.25) 拦截且 evaluate/checks 一致
+    base_op2 = dict(
+        BASE_ROW, hm=1012, chg=-0.010, dev=0.002, speed3=0.003,
+        cross_up_vwap=True, cross_up_ma=False,
+        l_vol_ratio3=2.2, l_speed3=0.010, l_chg=0.015,
+        e_speed3=0.004, e_speed5=0.005, e_close=10.1, e_vwap=10.0,
+        l_corr=0.65, e_corr=0.60,
+    )
+    df_ok = pd.DataFrame([base_op2])
+    assert bool(rules.evaluate(df_ok, th_d, cfg).iloc[0]["op_龙头补涨"]) is True
+    assert all(c["ok"] for c in rules.checks(df_ok.iloc[0], th_d, cfg)["龙头补涨"]) is True
+
+    df_decoupled_l = pd.DataFrame([dict(base_op2, l_corr=-0.27, e_corr=-0.14)])
+    assert bool(rules.evaluate(df_decoupled_l, th_d, cfg).iloc[0]["op_龙头补涨"]) is False
+    chks_dl = rules.checks(df_decoupled_l.iloc[0], th_d, cfg)["龙头补涨"]
+    assert all(c["ok"] for c in chks_dl) is False
+    corr_chk = next(c for c in chks_dl if "联动度" in c["label"])
+    assert corr_chk["ok"] is False and "脱钩禁补涨" in corr_chk["shown"]
+
+    df_decoupled_e = pd.DataFrame([dict(base_op2, l_corr=0.60, e_corr=0.10)])
+    assert bool(rules.evaluate(df_decoupled_e, th_d, cfg).iloc[0]["op_龙头补涨"]) is False
+    assert all(c["ok"] for c in rules.checks(df_decoupled_e.iloc[0], th_d, cfg)["龙头补涨"]) is False
+
+    # 3. on_verdict() TP/SL 双边夹紧（standard TP<=1.10%、两档 TP 下限 >= 0.55%，不绕过真实成本拦截）
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "d040.db")
+    cfg_e = {**cfg, "trade_cal_path": None}
+    e = eng.Engine(cfg_e, db=db)
+    e.new_day("2026-11-26")
+    e.trading_day = True
+    r = e.rt["002555"]
+    now = datetime(2026, 11, 26, 10, 12, 0)
+    r.p["calib"] = {"tp_sl_tier": "standard"}
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.011
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.015
+    e.quotes["002555"] = {"最新价": 30.0, "时间": "20261126101200", "涨停价": 33.0, "跌停价": 27.0}
+    r.fired = ["龙头补涨"]
+
+    # standard 档：AI 擅自抬高 TP 至 1.19%、SL 至 2.2% -> 夹紧到 1.10% / 1.725%
+    v_hi = brain.Verdict(action="BUY_T", confidence=72, target_pct=0.0119, stop_pct=0.022, reason="test")
+    sid_hi = e.on_verdict(r, {
+        "op": "龙头补涨", "side": "BUY_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_hi,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 30.0}), "asked_at": now - timedelta(seconds=3),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_hi > 0
+    assert v_hi.target_pct == pytest.approx(0.011, abs=1e-4)
+    assert v_hi.stop_pct == pytest.approx(0.0172, abs=2e-4)
+
+    # low_amp 档：AI 压低 TP 至 0.40%（仍高于往返成本+0.10%）-> 抬升至 0.55% 下限
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    r.p["calib"] = {"tp_sl_tier": "low_amp"}
+    r.p["historical_thresholds"]["target_profit_rate"] = 0.007
+    r.p["historical_thresholds"]["hard_stop_loss"] = 0.010
+    r.fired = ["脉冲衰竭"]
+    v_lo = brain.Verdict(action="SELL_T", confidence=64, target_pct=0.004, stop_pct=0.010, reason="test")
+    sid_lo = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_lo,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 30.0}), "asked_at": now - timedelta(seconds=3),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_lo > 0
+    assert v_lo.target_pct == pytest.approx(0.0055, abs=1e-4)
+
+    # 真正盖不住往返成本的极端低目标（0.20% <= cost+0.10%）：绝不被 tp_floor 误抬而绕过成本拦截
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    v_tiny = brain.Verdict(action="SELL_T", confidence=70, target_pct=0.002, stop_pct=0.010, reason="test")
+    sid_tiny = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_tiny,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 30.0}), "asked_at": now - timedelta(seconds=3),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_tiny > 0
+    assert r.state == "IDLE"
+    assert "不足以覆盖往返成本" in journal.get_signal(db, sid_tiny)["ai_note"]
+
+    # 4. op_lost_grace_drift：开启 0.10% 容错时，跨分钟微抖但价差 <= 0.10% 且耗时 <= 35s 放行；超 0.10% 或超 35s 仍拦截
+    e.cfg["op_lost_grace_drift"] = 0.001
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    r.fired = []
+    e.quotes["002555"] = {"最新价": 29.99, "时间": "20261126101200", "涨停价": 33.0, "跌停价": 27.0}  # SELL_T 不利漂移 +0.033% <= 0.10%
+    v_gr = brain.Verdict(action="SELL_T", confidence=66, target_pct=0.007, stop_pct=0.010, reason="ok")
+    sid_gr = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_gr,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 29.99}), "asked_at": now - timedelta(seconds=27),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_gr > 0 and r.state == "PENDING"
+
+    r.state = "IDLE"
+    r.pending = None
+    r.ref_tracks.clear()
+    e.quotes["002555"] = {"最新价": 29.95, "时间": "20261126101200", "涨停价": 33.0, "跌停价": 27.0}  # SELL_T 不利漂移 +0.167% > 0.10% -> 仍拦截
+    v_gr2 = brain.Verdict(action="SELL_T", confidence=66, target_pct=0.007, stop_pct=0.010, reason="ok")
+    sid_gr2 = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_gr2,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 29.95}), "asked_at": now - timedelta(seconds=20),
+        "trigger_price": 30.0, "day": "2026-11-26",
+    }, now)
+    assert sid_gr2 > 0 and r.state == "IDLE"
+    assert "不再成立" in journal.get_signal(db, sid_gr2)["ai_note"]
+    e.close()
 
 
+def test_d045_explicit_pass_copy_formal_403_failover_and_b85s85_exit(tmp_path, monkeypatch):
+    """D-045：PASS高分文案与低分拆分、正式裁判403/404自动切备不连坐影子、以及B85/S85保本激活门槛升级。"""
+    from concurrent.futures import Future
+    from pathlib import Path
+    from quant_orchestrator.watch import exit_rules
+
+    monkeypatch.setenv("MAGPIE_API_KEY", "local")
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
+
+    # 1. brain 提示词明确 PASS 应给低于门槛的低执行分
+    assert "PASS 时给 < {min_score}" in brain.SYSTEM_PROMPT
+
+    # 2. Engine.on_verdict + notify.rule_warn_message：action=PASS 且 score=72>=60 时标为「AI主动否决(PASS)」，不再误标低分
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    cfg["ai_min_score"] = 60
+    cfg["notify_on_rule_pass"] = True
+    cfg["ai_base_url"] = "http://127.0.0.1:3425/v1"
+    cfg["ai_api_key_env"] = "MAGPIE_API_KEY"
+    cfg["model"] = "trae-cn/deepseek-v4.1-flash-max"
+    cfg["live_ai_model"] = "codex/gpt-6-luna"
+    cfg["ai_fallback_enabled"] = True
+    cfg["ai_fallback_base_url"] = "http://127.0.0.1:3425/v1"
+    cfg["ai_fallback_api_key_env"] = "MAGPIE_API_KEY"
+    cfg["ai_fallback_model"] = "workbuddy-ai/deepseek-v4.1-flash"
+    db = journal.conn(tmp_path / "d045.db")
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-12-10")
+    r = e.rt["002555"]
+    now = datetime(2026, 12, 10, 10, 6, 0)
+    e.quotes["002555"] = {"最新价": 14.10, "时间": "20261210100600", "涨停价": 15.50, "跌停价": 12.70}
+    r.fired = ["脉冲衰竭"]
+
+    v_pass_hi = brain.Verdict(action="PASS", confidence=72, reason="板块龙头仍强且本股补涨，脉冲衰竭不充分")
+    sid1 = e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_pass_hi,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}), "asked_at": now - timedelta(seconds=5),
+        "trigger_price": 14.10, "day": "2026-12-10",
+    }, now)
+    assert sid1 > 0 and r.state == "IDLE"
+    assert r.verdict["ai_min_score"] == 60
+    assert any("AI 主动否决（PASS，参考分 72" in str(x) for x in r.timeline)
+    assert not any("AI 低分预警（72分" in str(x) for x in r.timeline)
+    assert len(sent) == 1
+    msg_hi = sent[0]
+    assert "AI主动否决(PASS)" in msg_hi["title"]
+    assert "AI 主动否决(72)" in msg_hi["email_subject"]
+    assert "AI 主动否决（PASS）" in msg_hi["email_html"] and "否决参考" in msg_hi["email_html"]
+    assert "评分低于阈值" not in msg_hi["text"] and "评分低于阈值" not in msg_hi["email_html"]
+
+    # 对照：score=55 < 60 仍维持「低分预警」口径
+    sent.clear()
+    v_pass_lo = brain.Verdict(action="PASS", confidence=55, reason="信号较弱")
+    e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "{}", "err": "", "verdict": v_pass_lo,
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}), "asked_at": now - timedelta(seconds=5),
+        "trigger_price": 14.10, "day": "2026-12-10",
+    }, now)
+    assert len(sent) == 1
+    assert "AI预警 55分" in sent[0]["title"] and "评分不足" in sent[0]["email_html"]
+
+    # 3. 正式裁判遇到 403 model unticked 时自动切备至 workbuddy-ai，且影子模型纹丝不动
+    fut = Future()
+    fut.set_result({
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "",
+        "err": "PermissionDeniedError: Error code: 403 - model unticked",
+        "verdict": brain.Verdict(action="PASS", confidence=0, note="AI调用失败"),
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}),
+        "asked_at": now, "trigger_price": 14.10, "day": "2026-12-10", "elapsed_ms": 120,
+    })
+    e.futures.append(("002555", fut))
+    e.collect(now + timedelta(seconds=1))
+    assert e.cfg["model"] == "workbuddy-ai/deepseek-v4.1-flash"
+    assert e.cfg["live_ai_model"] == "codex/gpt-6-luna"  # 正式切备绝不连坐影子
+    assert e.cfg["ai_failover_last"]["channel"] == "formal"
+
+    # 4. B85/S85 默认保本激活门槛：standard +0.935% / low_amp +0.60%，减少早期毛刺震飞
+    t0 = datetime(2026, 12, 10, 10, 16, 0)
+    pos_std = exit_rules.init_position_state(
+        sid=601, code="002555", side="SELL_T", op="脉冲衰竭", fill=14.42, shares=1300,
+        target=14.26, stop=14.64, cost_pct=0.00152, cfg=settings.DEFAULT, now=t0, tp_sl_tier="standard",
+    )
+    pos_low = exit_rules.init_position_state(
+        sid=602, code="002714", side="SELL_T", op="脉冲衰竭", fill=43.89, shares=400,
+        target=43.58, stop=44.39, cost_pct=0.00152, cfg=settings.DEFAULT, now=t0, tp_sl_tier="low_amp",
+    )
+    assert pos_std["arm_pct"] == pytest.approx(pos_std["base_tp"] * 0.85, abs=1e-4)
+    assert pos_low["arm_pct"] == pytest.approx(0.0060, abs=1e-4)
+    # 复现 12-04 #101：三七 14.42 -> 14.30 (+0.83%) 不再过早锁保本；冲至 14.28 (+0.97%) 才锁保本
+    exit_rules.evaluate_position(pos_std, 14.30, None, {}, settings.DEFAULT, t0 + timedelta(seconds=90), name="三七互娱")
+    assert pos_std["breakeven_armed"] is False
+    exit_rules.evaluate_position(pos_std, 14.28, None, {}, settings.DEFAULT, t0 + timedelta(seconds=120), name="三七互娱")
+    assert pos_std["breakeven_armed"] is True
+    # 复现 12-10 牧原：43.89 -> 43.66 (+0.52%) 不锁；43.62 (+0.62%) 才锁保本
+    exit_rules.evaluate_position(pos_low, 43.66, None, {}, settings.DEFAULT, t0 + timedelta(minutes=17), name="牧原股份")
+    assert pos_low["breakeven_armed"] is False
+    exit_rules.evaluate_position(pos_low, 43.62, None, {}, settings.DEFAULT, t0 + timedelta(minutes=25), name="牧原股份")
+    assert pos_low["breakeven_armed"] is True
+
+    # 5. 前端静态资源包含 AI主动否决(PASS) 拆分逻辑
+    js_txt = (Path(__file__).resolve().parents[1] / "quant_orchestrator" / "watch" / "static" / "app.js").read_text("utf-8")
+    assert "isExplicitPass" in js_txt and "AI主动否决(PASS)" in js_txt
+    e.close()
 
 
+def test_d051_formal_hard_error_cooldown_and_degraded_rule_warn(tmp_path, monkeypatch):
+    """D-051：正式通道 429/401/403 无备胎硬故障切入 10 分钟长冷却并发送单次规则降级预警，切回新模型立即清零冷却。"""
+    from concurrent.futures import Future
 
+    monkeypatch.setenv("MAGPIE_API_KEY", "local")
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, msg, only=None: sent.append(msg) or [])
 
+    cfg = _cfg()
+    cfg["trade_cal_path"] = None
+    cfg["ai_min_score"] = 60
+    cfg["ai_cooldown_min"] = 10
+    cfg["ai_error_cooldown_min"] = 1
+    cfg["ai_hard_error_cooldown_min"] = 10
+    cfg["notify_on_rule_pass"] = True
+    cfg["ai_base_url"] = "http://127.0.0.1:3425/v1"
+    cfg["ai_api_key_env"] = "MAGPIE_API_KEY"
+    # 模拟 12-16 场景：主备相同（无可用备胎）且 429 额度已用尽
+    cfg["model"] = "workbuddy/minimax-m4"
+    cfg["live_ai_model"] = "workbuddy/minimax-m4"
+    cfg["ai_fallback_enabled"] = True
+    cfg["ai_fallback_base_url"] = "http://127.0.0.1:3425/v1"
+    cfg["ai_fallback_api_key_env"] = "MAGPIE_API_KEY"
+    cfg["ai_fallback_model"] = "workbuddy/minimax-m4"
 
+    db = journal.conn(tmp_path / "d051_formal.db")
+    e = eng.Engine(cfg, db=db)
+    e.new_day("2026-12-16")
+    e.trading_day = True
+    r = e.rt["002555"]
+    now = datetime(2026, 12, 16, 13, 14, 15)
+    e.quotes["002555"] = {"最新价": 14.10, "时间": "20261216131415", "涨停价": 15.50, "跌停价": 12.70}
+    r.fired = ["脉冲衰竭"]
 
+    # 1) 首次 429 且无可用备胎：记录 last_hard_error=True，并发送唯一一条「AI不可用降级预警」邮件
+    fut = Future()
+    fut.set_result({
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "",
+        "err": "RateLimitError: Error code: 429 - WorkBuddy: 额度已用尽",
+        "verdict": brain.Verdict(action="PASS", confidence=0, note="RateLimitError: 429"),
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}),
+        "asked_at": now, "trigger_price": 14.10, "day": "2026-12-16", "elapsed_ms": 1100,
+    })
+    e.futures.append(("002555", fut))
+    e.collect(now + timedelta(seconds=1))
+    assert r.last_hard_error.get("脉冲衰竭") is True
+    assert r.last_error.get("脉冲衰竭") is True
+    assert len(sent) == 1
+    assert "AI不可用降级预警" in sent[0]["title"]
+    assert "规则降级" in sent[0]["email_subject"] and "AI 不可用" in sent[0]["email_subject"]
+    assert "正式 AI 不可用" in sent[0]["email_html"]
+    assert any("正式 AI 不可用（降级预警" in str(x) for x in r.timeline)
 
+    # 2) 冷却验证：实跑 evaluate()，2 分钟后（> 1m 短冷却，但 < 10m 硬故障冷却）不重复唤醒 AI，满 11 分钟才重新唤醒
+    t_2m = now + timedelta(minutes=2)
+    f_eval = pd.DataFrame({
+        "datetime": pd.date_range(end=t_2m, periods=25, freq="1min"),
+        "open": 14.0, "high": 14.2, "low": 13.9, "close": 14.10, "volume": 1000.0, "amount": 14100.0,
+    })
+    for s in r.syms.values():
+        e.frames[s] = indicators.add(f_eval.copy())
+        e.quotes[s] = {"最新价": 14.10, "昨收": 14.0, "涨跌幅": 0.71,
+                       "时间": t_2m.strftime("%Y%m%d%H%M%S"), "涨停价": 15.50, "跌停价": 12.70}
+    woke = []
+    monkeypatch.setattr(e, "wake_ai", lambda rt_obj, op, last, t: woke.append((rt_obj.code, op, t)))
+    monkeypatch.setattr(rules, "fired", lambda row: ["脉冲衰竭"])
+    e.evaluate(t_2m, allow_ai=True)
+    assert woke == []  # 仍在 10 分钟硬故障冷却内，绝不每分钟撞墙
 
+    t_11m = now + timedelta(minutes=11)
+    f_eval_11 = pd.DataFrame({
+        "datetime": pd.date_range(end=t_11m, periods=25, freq="1min"),
+        "open": 14.0, "high": 14.2, "low": 13.9, "close": 14.10, "volume": 1000.0, "amount": 14100.0,
+    })
+    for s in r.syms.values():
+        e.frames[s] = indicators.add(f_eval_11.copy())
+        e.quotes[s] = {"最新价": 14.10, "昨收": 14.0, "涨跌幅": 0.71,
+                       "时间": t_11m.strftime("%Y%m%d%H%M%S"), "涨停价": 15.50, "跌停价": 12.70}
+    e.evaluate(t_11m, allow_ai=True)
+    assert len(woke) == 1 and woke[0][:2] == ("002555", "脉冲衰竭")
+    # 恢复 t_2m 报价并验证同冷却窗口内再次 AI_UNAVAILABLE 不重复发邮件
+    e.quotes["002555"] = {"最新价": 14.10, "时间": t_2m.strftime("%Y%m%d%H%M%S"), "涨停价": 15.50, "跌停价": 12.70}
+    e.on_verdict(r, {
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "",
+        "err": "RateLimitError: Error code: 429 - WorkBuddy: 额度已用尽",
+        "verdict": brain.Verdict(action="PASS", confidence=0, note="RateLimitError: 429"),
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}),
+        "asked_at": t_2m, "trigger_price": 14.10, "day": "2026-12-16", "elapsed_ms": 900,
+    }, t_2m)
+    assert len(sent) == 1  # 未刷屏
 
+    # 3) 人工热切健康模型后，硬故障冷却与降级告警记录立即清零
+    e.apply_ai_settings({
+        "model": "trae-cn/deepseek-v4.1-flash-max",
+        "live_ai_model": "workbuddy-ai/deepseek-v4.1-flash",
+        "ai_fallback_model": "mobileclaw/deepseek-v4.1-flash",
+    })
+    assert r.last_hard_error == {} and r.last_error == {} and r.last_ai_err_warn == {}
 
+    # 4) 切备成功场景：429 触发自动切备至 mobileclaw -> last_hard_error 为 False（保留 1 分钟短冷却），不额外补发降级预警
+    sent.clear()
+    t_4 = t_2m + timedelta(minutes=1, seconds=1)
+    e.quotes["002555"] = {"最新价": 14.10, "时间": t_4.strftime("%Y%m%d%H%M%S"), "涨停价": 15.50, "跌停价": 12.70}
+    fut2 = Future()
+    fut2.set_result({
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "",
+        "err": "RateLimitError: Error code: 429 - quota exceeded",
+        "verdict": brain.Verdict(action="PASS", confidence=0, note="429"),
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}),
+        "asked_at": t_4 - timedelta(seconds=1), "trigger_price": 14.10, "day": "2026-12-16", "elapsed_ms": 400,
+    })
+    e.futures.append(("002555", fut2))
+    e.collect(t_4)
+    assert e.cfg["model"] == "mobileclaw/deepseek-v4.1-flash"
+    assert e.cfg["live_ai_model"] == "workbuddy-ai/deepseek-v4.1-flash"  # 正式切备不连坐影子
+    assert r.last_hard_error.get("脉冲衰竭") is False
+    assert all("AI不可用降级预警" not in m["title"] for m in sent)
 
-
-
-
-
+    # 5) 瞬时超时场景（非硬故障）：保留短冷却（last_hard_error=False），且发出唯一一次降级预警
+    sent.clear()
+    r.last_ai_err_warn.clear()
+    t_5 = t_2m + timedelta(minutes=3, seconds=30)
+    e.quotes["002555"] = {"最新价": 14.10, "时间": t_5.strftime("%Y%m%d%H%M%S"), "涨停价": 15.50, "跌停价": 12.70}
+    fut3 = Future()
+    fut3.set_result({
+        "op": "脉冲衰竭", "side": "SELL_T", "ctx": "", "raw": "",
+        "err": "APITimeoutError: Request timed out.",
+        "verdict": brain.Verdict(action="PASS", confidence=0, note="timeout"),
+        "stat": {}, "row": pd.Series({**BASE_ROW, "close": 14.10}),
+        "asked_at": t_5 - timedelta(seconds=30), "trigger_price": 14.10, "day": "2026-12-16", "elapsed_ms": 30000,
+    })
+    e.futures.append(("002555", fut3))
+    e.collect(t_5)
+    assert r.last_hard_error.get("脉冲衰竭") is False and r.last_error.get("脉冲衰竭") is True
+    assert len(sent) == 1 and "AI不可用降级预警" in sent[0]["title"]
+    e.close()

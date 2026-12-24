@@ -1,9 +1,10 @@
-"""py -3.12 -m quant_orchestrator.watch {serve|run|calibrate|report|grade|test-push|export-bundle|import-bundle}
+"""py -3.12 -m quant_orchestrator.watch {serve|run|calibrate|report|regrade|grade|test-push|export-bundle|import-bundle}
 
     serve          打开网页驾驶舱（后台同时盯盘），浏览器访问 http://127.0.0.1:8765
     run            只盯盘不开网页（推送照常）
     calibrate      收盘后跑：更新分时库、重算阈值和历史胜率（serve/run 收盘后会自动跑）
     report         成功率统计
+    regrade        只读复算历史信号，另存新旧对照表
     grade          补对账：把之前进程没对完的已批准信号按纪律虚拟成交
     test-push      发一条测试推送
     export-bundle  导出加密的工作台配置与一致热备份数据包（用于跨机迁移）
@@ -38,6 +39,9 @@ def main() -> int:
     c.add_argument("--no-fetch", action="store_true", help="不抓新数据，只用本地库重算")
     r = sub.add_parser("report", help="成功率统计")
     r.add_argument("--since")
+    rg = sub.add_parser("regrade", help="只读复算系统信号并导出新旧对照")
+    rg.add_argument("--out", type=Path, required=True, help="新的 CSV 文件路径")
+    rg.add_argument("--for-report", action="store_true", help="另存本机报表复算结果，保留原账")
     g = sub.add_parser("grade", help="补对账之前没对完的已批准信号")
     g.add_argument("--before", help="只补这个日期之前的（YYYY-MM-DD）")
     sub.add_parser("test-push", help="发一条测试推送")
@@ -68,6 +72,10 @@ def main() -> int:
         return 0
 
     cfg = settings.load()
+    if args.cmd == "regrade":
+        from . import regrade
+        regrade.export(cfg, args.out, for_report=args.for_report)
+        return 0
     if args.cmd in ("serve", "run"):
         try:
             days = history.refresh_trade_calendar()
@@ -98,7 +106,12 @@ def main() -> int:
         print(live_report.text(journal.conn()))
         return 0
     if args.cmd == "calibrate":
-        calib = history.calibrate(cfg, fetch=not args.no_fetch)
+        if journal.DB_PATH.exists():
+            with journal.readonly() as db:
+                calib = history.calibrate(cfg, fetch=not args.no_fetch,
+                                          snapshot_loader=lambda c, d: journal.overnight_snapshots(db, c, d))
+        else:
+            calib = history.calibrate(cfg, fetch=not args.no_fetch)
         print(history.describe(calib, cfg))
         return 0
     if args.cmd == "report":

@@ -5,7 +5,7 @@
     校准：  用最近 calib_days 天的分钟偏离分布，取 85% 极值分位作为这只票自己的
             vwap_bias_buy / vwap_bias_sell。
     胜率：  把三个算子在最近 stats_days 天的历史上原样重放（同一份 rules 代码），每天每个算子取第一次触发，
-            按 PDF 的纪律对账：之后先到 +1.1% = 成功；先到 -1.5% = 止损；都没到 = 14:52 按市价了结。
+            按配置的日内与隔夜护栏对账，缺少快照时用分钟线估价。
             结果写进 data/ai_watch_calib.json，盘中触发时直接查。
     样本少于 10 次时，胜率只作参考（网页和推送里都会标出样本数）。
 """
@@ -14,19 +14,20 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
+from datetime import date as Date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
 from ..log import get_logger
-from . import costs, indicators, rules
+from . import costs, indicators, overnight, rules
 from .feed import tsym
 from .settings import CALIB_PATH, DEFAULT_THRESHOLDS, ROOT, hm, symbols_of
 
 logger = get_logger(__name__)
 STORE = ROOT / "data" / "ai_watch_minutes"
 TRADE_CAL_PATH = ROOT / "data" / "a_share_trade_days.json"
+GRADE_DEFER_MAX_CALENDAR_DAYS = 10
 
 
 def is_index(symbol: str) -> bool:
@@ -87,11 +88,13 @@ def outcome(
     force_hm: int,
     cost: float,
     entry: float | None = None,
-    future_days: list[pd.DataFrame] | None = None,
+    future_days: list[pd.DataFrame | Date] | None = None,
     overnight_sl: float | None = None,
     overnight_sl_hm: int = 940,
     max_hold_days: int = 2,
     day0_tail_hm: int | None = None,
+    code: str | None = None,
+    snapshot_loader: overnight.SnapshotLoader | None = None,
 ) -> dict:
     """day = 一天的分钟表（含 high/low/close/hm），i = 触发的那一分钟。
 
@@ -124,33 +127,33 @@ def outcome(
                     "overnight": False, "days_held": 0}
 
     span_days = (
-        [d for d in (future_days or [])[:int(max_hold_days)] if d is not None and not d.empty]
+        [d for d in (future_days or [])[:int(max_hold_days)] if isinstance(d, Date) or (d is not None and not d.empty)]
         if int(day["hm"].iloc[i]) <= force_hm and int(max_hold_days) > 0
         else []
     )
     if span_days:
         eff_ov_sl = max(float(sl), float(overnight_sl if overnight_sl is not None else 0.020))
-        ov_stop = entry * (1 - eff_ov_sl) if buy else entry * (1 + eff_ov_sl)
+        ov_stop = overnight.stop_price(entry, side, eff_ov_sl, code)
         cum_mins = float(max(0, len(day) - 1 - i))
         for d_idx, nxt_day in enumerate(span_days, start=1):
-            for k in range(len(nxt_day)):
-                bar_hm = int(nxt_day["hm"].iloc[k])
-                if d_idx >= int(max_hold_days) and bar_hm > force_hm:
-                    break
-                h, low = float(nxt_day["high"].iloc[k]), float(nxt_day["low"].iloc[k])
-                hit_t = h >= target if buy else low <= target
-                hit_s = (bar_hm >= int(overnight_sl_hm)) and ((low <= ov_stop) if buy else (h >= ov_stop))
-                mins = cum_mins + k + 1
-                if hit_s:
-                    return {"result": "止损", "gross": -eff_ov_sl, "net": -eff_ov_sl - cost,
-                            "minutes": mins, "overnight": True, "days_held": d_idx}
-                if hit_t:
-                    return {"result": "止盈", "gross": tp, "net": tp - cost,
-                            "minutes": mins, "overnight": True, "days_held": d_idx}
-            cum_mins += float(len(nxt_day))
-        last_day = span_days[-1]
-        capped = last_day[last_day["hm"] <= force_hm] if len(span_days) >= int(max_hold_days) else last_day
-        px = float((capped if len(capped) else last_day)["close"].iloc[-1])
+            scan = overnight.scan_day(
+                nxt_day, code=code, loader=snapshot_loader, buy=buy, entry=entry,
+                target=target, stop=ov_stop, arm_hm=int(overnight_sl_hm),
+                end_hm=force_hm if d_idx == int(max_hold_days) else 1500, cost=cost,
+            )
+            if scan.get("result"):
+                gross = tp
+                if "v_exit" in scan:
+                    gross = (1 if buy else -1) * (scan["v_exit"]["price"] / entry - 1)
+                minutes = (cum_mins + scan["minutes"]
+                           if cum_mins is not None and scan["minutes"] is not None else None)
+                return {**scan, "gross": gross, "net": gross - cost,
+                        "minutes": minutes, "overnight": True, "days_held": d_idx}
+            if not scan["observed"] or (d_idx == len(span_days) and scan["close"] is None):
+                return {"result": "行情不足", "gross": None, "net": None, "minutes": None,
+                        "overnight": True, "days_held": d_idx}
+            cum_mins = None if isinstance(nxt_day, Date) or cum_mins is None else cum_mins + len(nxt_day)
+        px = scan["close"]
         gross = (px / entry - 1) if buy else (1 - px / entry)
         return {"result": "尾盘了结", "gross": gross, "net": gross - cost, "minutes": None,
                 "overnight": True, "days_held": len(span_days)}
@@ -163,12 +166,87 @@ def outcome(
             "overnight": False, "days_held": 0}
 
 
+def grade_signal(s: dict, cfg: dict, full_df: pd.DataFrame | None, as_of: datetime,
+                 snapshot_loader: overnight.SnapshotLoader | None = None) -> dict | None:
+    """正式补对账与历史复算共用，仅读取外部提供的行情。None 表示无法可靠估价。"""
+    if full_df is None or full_df.empty or not all(s.get(k) for k in ("price", "target", "stop")):
+        return None
+    date = s["date"]
+    limit = int(cfg.get("overnight_max_days", 2)) if cfg.get("overnight_hold_enabled", True) else 0
+    force = hm(cfg["force_close_at"])
+    if pd.Timestamp(s["ts"]) > as_of:
+        return None
+    selected = full_df[full_df["datetime"].between(pd.Timestamp(date), as_of)].sort_values("datetime").copy()
+    selected["hm"] = selected["datetime"].dt.hour * 100 + selected["datetime"].dt.minute
+    frames = []
+    for _, frame in selected.groupby(selected["datetime"].dt.date):
+        frames.append(frame.reset_index(drop=True))
+        if len(frames) >= limit + 1:
+            break
+    if not frames or str(frames[0]["datetime"].iloc[0].date()) != date:
+        return None
+    day = frames[0]
+    day_date = day["datetime"].iloc[0].date()
+    age = (as_of.date() - day_date).days
+    future = {f["datetime"].iloc[0].date(): f for f in frames[1:]}
+    later = []
+    for offset in range(1, age + 1):
+        if len(later) >= limit:
+            break
+        candidate = day_date + timedelta(days=offset)
+        if candidate in future:
+            later.append(future[candidate])
+        elif is_calendar_open_day(str(candidate)) is True:
+            # 整天缺分钟时只看当日快照，不能跳过缺失日把后一天提前。
+            later.append(candidate)
+
+    def available_quotes(code: str, day_str: str):
+        if snapshot_loader is None:
+            return []
+        quotes = snapshot_loader(code, day_str)
+        if day_str == str(as_of.date()):
+            return [(ts, px) for ts, px in quotes if datetime.fromisoformat(ts) <= as_of]
+        return quotes
+
+    i = int(day["datetime"].searchsorted(pd.Timestamp(s["ts"]), side="right")) - 1
+    if i < 0:
+        return None
+    entry = float(s["price"])
+    cost = s.get("cost_pct")
+    if cost is None:
+        cost = costs.round_trip_pct(cfg, entry, s.get("shares"), code=s["code"])
+
+    def replay(days):
+        return outcome(
+            day, i, s["side"], abs(s["target"] / entry - 1), abs(s["stop"] / entry - 1), force,
+            cost, entry=entry, future_days=days, overnight_sl=float(cfg.get("overnight_stop_loss", 0.020)),
+            overnight_sl_hm=hm(str(cfg.get("overnight_sl_start_at") or "09:40")), max_hold_days=limit,
+            day0_tail_hm=1457 if limit > 0 else None, code=s["code"],
+            snapshot_loader=available_quotes if snapshot_loader else None,
+        )
+
+    o = replay(later)
+    # D-021：仅幸存单等后续行情。缺少到期价时即使超时也不能虚构平仓。
+    if o["result"] == "行情不足" and age > GRADE_DEFER_MAX_CALENDAR_DAYS:
+        # 仅去掉末端没有任何行情的日历占位，延用 D-021 超时兜底。
+        # 中间断档、已到期但只有部分行情时保持待核，不能改用更早的价格。
+        while later and isinstance(later[-1], Date) and not available_quotes(s["code"], str(later[-1])):
+            later.pop()
+        o = replay(later)
+    deferred = (int(day["hm"].iloc[i]) <= force and age <= GRADE_DEFER_MAX_CALENDAR_DAYS
+                and (o["result"] == "行情不足" or (o["result"] == "尾盘了结" and len(later) < limit)))
+    if not deferred and o["net"] is None:
+        return None
+    return {**o, "cost_pct": cost, "deferred": deferred}
+
+
 def replay_events(
     a: pd.DataFrame,
     th: dict,
     cfg: dict,
     future_a: pd.DataFrame | None = None,
     code: str | None = None,
+    snapshot_loader: overnight.SnapshotLoader | None = None,
 ) -> list[dict]:
     """在已对齐的历史分钟表上重放三个算子；每天每个算子只取第一次触发。
 
@@ -204,8 +282,13 @@ def replay_events(
                 d, i, side, th["target_profit_rate"], th["hard_stop_loss"],
                 hm(cfg["force_close_at"]), cost,
                 future_days=later, overnight_sl=ov_sl, overnight_sl_hm=ov_sl_hm,
-                max_hold_days=max_hold_days, day0_tail_hm=day0_tail_hm,
+                max_hold_days=max_hold_days, day0_tail_hm=day0_tail_hm, code=code,
+                snapshot_loader=snapshot_loader,
             )
+            # 最新交易日还有隔夜机会的单子尚未定论，不能算进校准胜负。
+            if r["net"] is None or (r["result"] == "尾盘了结" and len(later or []) < max_hold_days
+                                    and int(d["hm"][i]) <= hm(cfg["force_close_at"])):
+                continue
             out.append({"op": op, "side": side, "date": str(day), "time": f"{int(d['hm'][i]):04d}",
                         "dev": float(d["dev"][i]), "spread": float(d["l_chg"][i] - d["chg"][i]),
                         "cost": cost, "cost_limit": cost_limit,
@@ -326,7 +409,7 @@ def _effective_thresholds(
     return th, amp_med, tier
 
 
-def calibrate(cfg: dict, fetch: bool = True) -> dict:
+def calibrate(cfg: dict, fetch: bool = True, snapshot_loader: overnight.SnapshotLoader | None = None) -> dict:
     """收盘后跑：更新分时库 → 重算每只票的阈值 → 重放算历史胜率 → 写 ai_watch_calib.json。
 
     阈值窗口和回放窗口必须错开：
@@ -361,7 +444,8 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
         th, amp_med, tp_sl_tier = _effective_thresholds(s, cal_days, p, cfg, q)
         if out_of_sample or len(all_days) < 4:
             eval_days = stat_days
-            events = replay_events(a[a["day"].isin(stat_days)], th, cfg, code=code)
+            events = replay_events(a[a["day"].isin(stat_days)], th, cfg, code=code,
+                                   snapshot_loader=snapshot_loader)
         else:
             # 逐日滚动前推：评估第 d 天时只允许使用严格早于 d 的历史日算阈值，消除当天偷看偏差。
             min_prior = 3
@@ -373,7 +457,8 @@ def calibrate(cfg: dict, fetch: bool = True) -> dict:
                     continue
                 day_th, _, _ = _effective_thresholds(s, prior, p, cfg, q)
                 eval_days.append(d)
-                events.extend(replay_events(a[a["day"] == d], day_th, cfg, future_a=a[a["day"] > d], code=code))
+                events.extend(replay_events(a[a["day"] == d], day_th, cfg, future_a=a[a["day"] > d],
+                                            code=code, snapshot_loader=snapshot_loader))
         if not out_of_sample:
             print(f"{p['stock_name']}：只有 {len(all_days)} 个完整交易日，"
                   f"不够 {calib_n}+{stats_n} 天，采用逐日滚动样本外回放（仍标注 out_of_sample=False）", flush=True)

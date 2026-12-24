@@ -213,10 +213,34 @@ def _signal_email_html(sig: dict, title: str) -> str:
     return _email_shell(title, accent, body, preheader=f"{side_label} {sig['name']} {sig['code']} 触发价 {_fmt_price(price, code)}")
 
 
+def _is_explicit_pass_warn(sig: dict) -> bool:
+    """判断是否为 AI 主动否决（action=PASS 且给出 >= 门槛的高参考分，而非低于门槛的低分）。"""
+    if bool(sig.get("ai_approved")):
+        return False
+    action = str(sig.get("ai_action") or "").strip().upper()
+    if action != "PASS":
+        return False
+    try:
+        score = int(sig.get("score") or 0)
+        min_score = int(sig.get("ai_min_score") if sig.get("ai_min_score") is not None else 60)
+    except (TypeError, ValueError):
+        return False
+    return score >= min_score
+
+
 def _warn_email_html(sig: dict, title: str) -> str:
     ai_ok = bool(sig.get("ai_approved"))
+    ai_unavail = bool(sig.get("ai_unavailable"))
+    explicit_pass = (not ai_unavail) and _is_explicit_pass_warn(sig)
     accent = _EMAIL_COLORS["orange"]
-    eyebrow = "规则已触发 · AI 已认可，等待复核" if ai_ok else "规则已触发 · AI 评分不足，需人工判断"
+    if ai_unavail:
+        eyebrow = "规则已触发 · 正式 AI 不可用，已降级为规则预警"
+    elif ai_ok:
+        eyebrow = "规则已触发 · AI 已认可，等待复核"
+    elif explicit_pass:
+        eyebrow = "规则已触发 · AI 主动否决（PASS），需人工判断"
+    else:
+        eyebrow = "规则已触发 · AI 评分不足，需人工判断"
     code = sig.get("code")
     price = float(sig["price"])
     target = float(sig["target"]) if sig.get("target") is not None else None
@@ -236,7 +260,17 @@ def _warn_email_html(sig: dict, title: str) -> str:
     if sig.get("shares"):
         amt = float(sig.get("notional") or (price * int(sig["shares"])))
         items.append(("建议做T仓位", f"{_qty_text(sig['shares'])} · 约 ¥{amt:,.0f}"))
-    if ai_ok:
+    if ai_unavail:
+        err_s = str(sig.get("ai_error") or sig.get("reason") or "正式模型异常或无可用备用线路")[:140]
+        note = (
+            f"故障原因：{err_s}\n"
+            "量化硬规则已全部达标，但正式 AI 审核当前不可用，系统已按规则分档算出默认预挂/保本/止损价供人工复核（同算子冷却期内仅提醒一次）。"
+        )
+        action = (
+            "1）请先到工作台检查盘口与板块，若确认执行，可在【忽略AI · 我已成交】或「06 今日信号」点【我跟了这笔】开启陪跑；\n"
+            "2）同时请到【系统设置 → 模型路由】检查额度或切换健康模型。"
+        )
+    elif ai_ok:
         note = (
             f"复核原因：{sig.get('soft_reason') or '价格小幅漂移或跨分钟波动'}\n"
             f"AI 判词：{sig.get('reason') or '--'}\n"
@@ -244,6 +278,15 @@ def _warn_email_html(sig: dict, title: str) -> str:
         )
         action = (
             "回到工作台，在【仍按规则确认】或「06 今日信号」点【我跟了这笔】填成交价与手数即可开启陪跑。\n"
+            f"参考有效截止：{sig.get('valid_until') or '--'}；不要直接按邮件价格追单。"
+        )
+    elif explicit_pass:
+        note = (
+            f"AI 否决理由：{sig.get('reason') or 'AI 判断盘面风险偏大并主动否决'}\n"
+            f"量化硬规则已全部达标，但 AI 主动给出 PASS（否决参考分 {int(sig.get('score') or 0)}），未自动放行。"
+        )
+        action = (
+            "回到工作台核对盘口与板块，若确认仍要执行，可在【忽略AI · 我已成交】或「06 今日信号」点【我跟了这笔】开启陪跑。\n"
             f"参考有效截止：{sig.get('valid_until') or '--'}；不要直接按邮件价格追单。"
         )
     else:
@@ -255,9 +298,11 @@ def _warn_email_html(sig: dict, title: str) -> str:
             "回到工作台，在【忽略AI · 我已成交】或「06 今日信号」点【我跟了这笔】填成交价与手数即可开启陪跑。\n"
             f"参考有效截止：{sig.get('valid_until') or '--'}；不要直接按邮件价格追单。"
         )
+    score_label = "AI 状态" if ai_unavail else ("否决参考" if explicit_pass else "AI 评分")
+    score_text = "不可用" if ai_unavail else str(int(sig.get("score") or 0))
     body = (
         _email_hero(accent, "#FFFAEB", "#FEDF89", eyebrow, _fmt_price(price, code),
-                    str(int(sig.get("score") or 0)), score_label="AI 评分")
+                    score_text, score_label=score_label)
         + _email_grid(items)
         + _email_quote("为什么需要你看一眼", note, accent)
         + _email_action("这不是自动放行信号", action)
@@ -443,35 +488,67 @@ def plain_message(title: str, text: str, color: str = "blue") -> dict:
 
 
 def rule_warn_message(sig: dict) -> dict:
-    """方案 A+B 双轨：量化硬规则已命中，AI 低分或发生微幅漂移/跨分钟复核时的预警卡片（保留人工确认权）。"""
+    """方案 A+B 双轨：量化硬规则已命中，AI 低分/主动否决/不可用或发生微幅漂移/跨分钟复核时的预警卡片（保留人工确认权）。"""
     buy = sig["side"] == "BUY_T"
     ai_ok = bool(sig.get("ai_approved"))
-    if ai_ok:
-        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI {sig['score']}分待复核] {sig['name']} ({sig['code']}) ¥{sig['price']:.2f}"
+    ai_unavail = bool(sig.get("ai_unavailable"))
+    explicit_pass = (not ai_unavail) and _is_explicit_pass_warn(sig)
+    code = sig.get("code")
+    px_s = _fmt_price(sig["price"], code)
+    if ai_unavail:
+        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI不可用降级预警] {sig['name']} ({sig['code']}) {px_s}"
+    elif ai_ok:
+        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI {sig['score']}分待复核] {sig['name']} ({sig['code']}) {px_s}"
+    elif explicit_pass:
+        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI主动否决(PASS)] {sig['name']} ({sig['code']}) {px_s}"
     else:
-        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI预警 {sig['score']}分] {sig['name']} ({sig['code']}) ¥{sig['price']:.2f}"
-    warn_label = "规则复核" if ai_ok else "规则预警"
+        title = f"⚠️ [{'正T低吸' if buy else '倒T高抛'}规则触发 · AI预警 {sig['score']}分] {sig['name']} ({sig['code']}) {px_s}"
+    warn_label = "规则降级" if ai_unavail else ("规则复核" if ai_ok else "规则预警")
     email_title = f"{warn_label} · {sig['name']} {sig['code']}"
-    email_subject = f"【{warn_label}】{sig['name']} {sig['code']} · ¥{sig['price']:.2f} · AI {sig['score']}"
+    if ai_unavail:
+        email_subject = f"【{warn_label}】{sig['name']} {sig['code']} · {px_s} · AI 不可用"
+    elif explicit_pass:
+        email_subject = f"【{warn_label}】{sig['name']} {sig['code']} · {px_s} · AI 主动否决({sig['score']})"
+    else:
+        email_subject = f"【{warn_label}】{sig['name']} {sig['code']} · {px_s} · AI {sig['score']}"
+    if ai_unavail:
+        ai_field = ("AI 审核状态", "不可用（规则降级预警）")
+    elif explicit_pass:
+        ai_field = ("AI 裁决", f"主动否决 PASS（参考分 {sig['score']} / 100）")
+    else:
+        ai_field = ("AI 预警评分", f"{sig['score']} / 100")
     fields = [
         ("触发算子", sig["op"]),
-        ("当前触发价", f"¥{sig['price']:.2f}"),
-        ("默认止盈价", f"¥{sig['target']:.2f}"),
-        ("默认止损价", f"¥{sig['stop']:.2f}"),
-        ("AI 预警评分", f"{sig['score']} / 100"),
+        ("当前触发价", px_s),
+        ("默认止盈价", _fmt_price(sig["target"], code)),
+        ("默认止损价", _fmt_price(sig["stop"], code)),
+        ai_field,
         ("分时均线偏离", f"{sig['dev']:+.2%}"),
     ]
     if sig.get("shares"):
         amt = float(sig.get("notional") or (float(sig["price"]) * int(sig["shares"])))
         fields.append(("建议做T仓位", f"{_qty_text(sig['shares'])}（约 ¥{amt:,.0f}）"))
     if sig.get("breakeven_price") is not None:
-        fields.append(("真实保本微盈位", _fmt_price(sig.get("breakeven_price"), sig.get("code"))))
-    if ai_ok:
+        fields.append(("真实保本微盈位", _fmt_price(sig.get("breakeven_price"), code)))
+    if ai_unavail:
+        err_s = str(sig.get("ai_error") or sig.get("reason") or "正式模型异常或无可用备用线路")[:140]
+        note_txt = (
+            f"AI 故障：{err_s}\n"
+            f"量化硬规则已全部达标，但正式 AI 审核当前不可用；系统已按规则算出默认三价供人工复核，"
+            f"如确认执行可在工作台点击【忽略AI · 我已成交】建仓（参考有效截止 {sig['valid_until']}），并请及时检查模型设置。"
+        )
+    elif ai_ok:
         note_txt = (
             f"复核原因：{sig.get('soft_reason') or '价格小幅漂移或跨分钟波动'}\n"
             f"AI 判词：{sig.get('reason') or '--'}\n"
             f"规则与 AI 均认可方向，但触发了追价/时效复核拦截；如仍认可当前价位，可在工作台点击【仍按规则确认】建仓"
             f"（参考有效截止 {sig['valid_until']}）。"
+        )
+    elif explicit_pass:
+        note_txt = (
+            f"AI 否决理由：{sig.get('reason') or 'AI 判断盘面存在逆势/补涨风险并主动否决'}\n"
+            f"量化硬规则已全部达标，但 AI 主动给出 PASS（否决参考分 {sig['score']}）未自动放行；"
+            f"如人工核对后仍决定执行，可在工作台点击【忽略AI · 我已成交】建仓（参考有效截止 {sig['valid_until']}）。"
         )
     else:
         note_txt = (

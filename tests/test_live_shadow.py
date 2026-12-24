@@ -945,4 +945,175 @@ def test_d038_urgent_rising_edge_and_cooldown_prevents_throttle_bypass(tmp_path,
     e.close()
 
 
+def test_d045_shadow_inflight_timeout_merge_and_degraded_alert(tmp_path, monkeypatch):
+    """D-045：早于上波超时已发出的重叠在途超时合并为同波不误切备、403/404立刻切备、无备胎高错率单次告警。"""
+    from quant_orchestrator.watch import engine as eng, history, notify
+
+    monkeypatch.setenv("MAGPIE_API_KEY", "local")
+    monkeypatch.setattr(history, "load_store", lambda s: None)
+    db = journal.conn(tmp_path / "d045_shadow.db")
+
+    # 1) 复现 2026-12-04 09:33~09:34 63秒三连超时：Req2 在 Req1 超时前已发出，必须合并入第1波，绝不 63 秒误切备！
+    cfg = {
+        **_cfg(),
+        "ai_base_url": "http://127.0.0.1:3425/v1",
+        "ai_api_key_env": "MAGPIE_API_KEY",
+        "model": "workbuddy/minimax-m4",
+        "live_ai_model": "codex/gpt-6-luna",
+        "ai_fallback_enabled": True,
+        "ai_fallback_base_url": "http://127.0.0.1:3425/v1",
+        "ai_fallback_api_key_env": "MAGPIE_API_KEY",
+        "ai_fallback_model": "workbuddy-ai/deepseek-v4.1-flash",
+        "live_ai_timeout_wave_sec": 60,
+        "live_ai_failover_timeout_waves": 3,
+    }
+    shadow = live_brain.LiveShadow(cfg, db, news_provider=lambda: {"002555": []})
+    shadow.reset_day("2026-12-04")
+    base_res = {
+        "model": "codex/gpt-6-luna",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "error": "APITimeoutError: Request timed out.",
+    }
+    tv = {"action": "PASS", "note": "APITimeoutError: Request timed out."}
+    with shadow._lock:
+        # Req1: asked 09:32:31, timed out 09:33:16 -> Wave 1
+        r1 = {**base_res, "asked_at": "2026-12-04 09:32:31"}
+        assert shadow._update_breaker_locked(datetime(2026, 12, 4, 9, 33, 16), r1, tv) is None
+        assert shadow._timeout_waves == 1
+        # Req2: asked 09:33:11 (<= 09:33:16, already in flight!), timed out 09:33:56 -> merged into Wave 1!
+        r2 = {**base_res, "asked_at": "2026-12-04 09:33:11"}
+        assert shadow._update_breaker_locked(datetime(2026, 12, 4, 9, 33, 56), r2, tv) is None
+        assert shadow._timeout_waves == 1
+        # Req3: asked 09:33:34, timed out 09:34:19 (+63s >= 60s) -> Wave 2 (NOT Wave 3!)
+        r3 = {**base_res, "asked_at": "2026-12-04 09:33:34"}
+        assert shadow._update_breaker_locked(datetime(2026, 12, 4, 9, 34, 19), r3, tv) is None
+        assert shadow._timeout_waves == 2
+        assert shadow.cfg["live_ai_model"] == "codex/gpt-6-luna"  # 未误切备！
+        # Req4: 真正独立的第3波（asked 09:34:50 > 09:34:19, timed out 09:35:35 +76s >= 60s）才切备
+        r4 = {**base_res, "asked_at": "2026-12-04 09:34:50"}
+        fo = shadow._update_breaker_locked(datetime(2026, 12, 4, 9, 35, 35), r4, tv)
+        assert fo is not None and fo["to_model"] == "workbuddy-ai/deepseek-v4.1-flash"
+        assert shadow.cfg["model"] == "workbuddy/minimax-m4"  # 正式裁判不受影响
+
+    # 2) 403 model unticked 立即切备
+    shadow.cfg["live_ai_model"] = "trae-cn/deepseek-v4.1-flash-max"
+    shadow.cfg["ai_fallback_model"] = "workbuddy-ai/deepseek-v4.1-flash"
+    with shadow._lock:
+        r403 = {
+            "model": "trae-cn/deepseek-v4.1-flash-max",
+            "base_url": "http://127.0.0.1:3425/v1",
+            "error": "PermissionDeniedError: Error code: 403 - model unticked",
+        }
+        fo403 = shadow._update_breaker_locked(datetime(2026, 12, 9, 10, 0, 0), r403, {"action": "PASS", "note": ""})
+        assert fo403 is not None and fo403["to_model"] == "workbuddy-ai/deepseek-v4.1-flash"
+    shadow.close()
+
+    # 3) 复现 2026-12-09 codearts 46.6% 高错率且无备胎可切（live_ai_model == ai_fallback_model）：
+    #    错误与成功交替出现导致连续波次不断清零，但近 20 次错误率 >= 40% 时仍须精准触发且仅触发 1 次降级告警！
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda c, msg, only=None: sent.append(msg) or [])
+    cfg_deg = {
+        **cfg,
+        "trade_cal_path": None,
+        "live_ai_model": "codearts/deepseek-v4.1-flash-1017",
+        "ai_fallback_model": "codearts/deepseek-v4.1-flash-1017",
+    }
+    e = eng.Engine(cfg_deg, db=journal.conn(tmp_path / "d045_deg.db"))
+    e.new_day("2026-12-09")
+    t_base = datetime(2026, 12, 9, 10, 0, 0)
+    with e.live_shadow._lock:
+        for i in range(24):
+            t_i = t_base + timedelta(seconds=i * 30)
+            is_err = (i % 2 == 1)  # 50% 交替超时，连续波次始终 <= 1
+            res_i = {
+                "model": "codearts/deepseek-v4.1-flash-1017",
+                "base_url": "http://127.0.0.1:3425/v1",
+                "asked_at": (t_i - timedelta(seconds=25)).strftime("%Y-%m-%d %H:%M:%S"),
+                "error": "APITimeoutError: Request timed out." if is_err else "",
+            }
+            v_i = {"action": "PASS", "note": "timeout"} if is_err else {"action": "WATCH", "note": ""}
+            assert e.live_shadow._update_breaker_locked(t_i, res_i, v_i) is None
+        pending_deg = list(e.live_shadow._pending_degraded)
+        e.live_shadow._pending_degraded.clear()
+    assert len(pending_deg) == 1  # 同日同模型严格只报警 1 次
+    assert pending_deg[0]["error_rate"] >= 0.40 and pending_deg[0]["window_n"] == 20
+    e._handle_live_degraded(pending_deg[0])
+    assert len(sent) == 1
+    assert "实时影子模型持续异常" in sent[0]["title"]
+    assert any("实时影子持续异常" in str(x) for x in e.rt["002555"].timeline)
+    e.close()
+
+
+def test_d051_shadow_502_econnreset_wave_debounce(tmp_path, monkeypatch):
+    """D-051：502 ECONNRESET 等瞬时网络/5xx错误按时间波次防抖，短阵3连瞬断不误切备；3波独立故障才切且不连坐正式。"""
+    monkeypatch.setenv("MAGPIE_API_KEY", "local")
+    db = journal.conn(tmp_path / "d051_502.db")
+    cfg = {
+        **_cfg(),
+        "ai_base_url": "http://127.0.0.1:3425/v1",
+        "ai_api_key_env": "MAGPIE_API_KEY",
+        "model": "trae-cn/deepseek-v4.1-flash-max",
+        "live_ai_model": "workbuddy-ai/deepseek-v4.1-flash",
+        "ai_fallback_enabled": True,
+        "ai_fallback_base_url": "http://127.0.0.1:3425/v1",
+        "ai_fallback_api_key_env": "MAGPIE_API_KEY",
+        "ai_fallback_model": "mobileclaw/deepseek-v4.1-flash",
+        "live_ai_timeout_wave_sec": 60,
+        "live_ai_failover_timeout_waves": 3,
+    }
+    shadow = live_brain.LiveShadow(cfg, db, news_provider=lambda: {"002555": []})
+    shadow.reset_day("2026-12-23")
+    err_502 = "InternalServerError: Error code: 502 - WorkBuddy AI: ECONNRESET: The socket connection was closed unexpectedly"
+    base_res = {
+        "model": "workbuddy-ai/deepseek-v4.1-flash",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "error": err_502,
+    }
+    tv = {"action": "PASS", "note": err_502}
+
+    with shadow._lock:
+        # 复现 2026-12-23 15:00:02：10秒内连续 3 次 502 ECONNRESET 合并为第 1 波，短退避不切备
+        t0 = datetime(2026, 12, 23, 14, 59, 55)
+        assert shadow._update_breaker_locked(t0, {**base_res, "asked_at": "2026-12-23 14:59:50"}, tv) is None
+        assert shadow._update_breaker_locked(t0 + timedelta(seconds=3), {**base_res, "asked_at": "2026-12-23 14:59:52"}, tv) is None
+        assert shadow._update_breaker_locked(t0 + timedelta(seconds=7), {**base_res, "asked_at": "2026-12-23 14:59:58"}, tv) is None
+        assert shadow._timeout_waves == 1
+        assert shadow.cfg["live_ai_model"] == "workbuddy-ai/deepseek-v4.1-flash"
+        assert "网络/5xx瞬断" in shadow._cooldown_reason
+
+        # 70 秒后第 2 波独立 502：升至第 2 波，仍不切备
+        t1 = t0 + timedelta(seconds=70)
+        assert shadow._update_breaker_locked(t1, {**base_res, "asked_at": "2026-12-23 15:00:55"}, tv) is None
+        assert shadow._timeout_waves == 2
+        assert shadow.cfg["live_ai_model"] == "workbuddy-ai/deepseek-v4.1-flash"
+
+        # 任一次成功立即清零波次
+        ok_res = {"model": "workbuddy-ai/deepseek-v4.1-flash", "base_url": "http://127.0.0.1:3425/v1", "error": ""}
+        assert shadow._update_breaker_locked(t1 + timedelta(seconds=35), ok_res, {"action": "WATCH", "note": ""}) is None
+        assert shadow._timeout_waves == 0 and shadow._consecutive_failures == 0
+
+        # 真正连续 3 个独立 502 波次（间隔 >= 60s）才切备至 mobileclaw，且正式裁判 trae-cn 纹丝不动
+        b0 = datetime(2026, 12, 23, 14, 10, 0)
+        assert shadow._update_breaker_locked(b0, {**base_res, "asked_at": "2026-12-23 14:09:50"}, tv) is None
+        assert shadow._update_breaker_locked(b0 + timedelta(seconds=70), {**base_res, "asked_at": "2026-12-23 14:11:00"}, tv) is None
+        fo = shadow._update_breaker_locked(b0 + timedelta(seconds=140), {**base_res, "asked_at": "2026-12-23 14:12:10"}, tv)
+        assert fo is not None and fo["to_model"] == "mobileclaw/deepseek-v4.1-flash"
+        assert "网络/5xx瞬断" in fo["reason"]
+        assert shadow.cfg["live_ai_model"] == "mobileclaw/deepseek-v4.1-flash"
+        assert shadow.cfg["model"] == "trae-cn/deepseek-v4.1-flash-max"
+
+        # 原始 401 字符串仍触发立即切备
+        shadow.cfg["live_ai_model"] = "codearts/deepseek-v4.1-flash-1017"
+        shadow.cfg["ai_fallback_model"] = "mobileclaw/deepseek-v4.1-flash"
+        fo401 = shadow._update_breaker_locked(
+            b0 + timedelta(seconds=200),
+            {"model": "codearts/deepseek-v4.1-flash-1017", "base_url": "http://127.0.0.1:3425/v1",
+             "error": "Error code: 401 - unauthorized"},
+            {"action": "PASS", "note": ""},
+        )
+        assert fo401 is not None and fo401["to_model"] == "mobileclaw/deepseek-v4.1-flash"
+    shadow.close()
+
+
+
 

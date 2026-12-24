@@ -3356,9 +3356,13 @@
     if (!isReplay && !stock.pending && !activeFollowSig && stock.state === "IDLE" && v && v.can_force_confirm && v.id) {
       const f = resolveOrderFields(`confirm_${stock.code}_${v.id}`, v.side, qpx || v.price, defaultLotsFor(stock, v.shares), v.tp, v.sl, false);
       const isSoftReject = v.ai_state === "REJECTED";
+      const minScore = Number(v.ai_min_score ?? 60);
+      const isExplicitPass = !isSoftReject && String(v.action || "").toUpperCase() === "PASS" && vScore != null && Number(vScore) >= minScore;
       const boxTitle = isSoftReject
         ? `规则+AI达标 · 漂移/时效复核 (${esc(v.op || "--")} · ${v.side === "BUY_T" ? "正T买入" : "倒T卖出"})`
-        : `规则已命中 · AI低分预警 (${esc(v.op || "--")} · ${v.side === "BUY_T" ? "正T买入" : "倒T卖出"})`;
+        : (isExplicitPass
+            ? `规则已命中 · AI主动否决(PASS) (${esc(v.op || "--")} · ${v.side === "BUY_T" ? "正T买入" : "倒T卖出"})`
+            : `规则已命中 · AI低分预警 (${esc(v.op || "--")} · ${v.side === "BUY_T" ? "正T买入" : "倒T卖出"})`);
       const btnText = isSoftReject ? "仍按规则确认 · 我已成交" : "忽略AI · 我已成交";
       forceHtml = `
         <div class="action-box" data-order-form="force" data-of-side="${esc(v.side)}" data-of-tp="${v.tp ?? ""}" data-of-sl="${v.sl ?? ""}" style="margin-top:8px;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.08);">
@@ -5350,6 +5354,25 @@
     return "flat";
   }
 
+  function reportOvernightExit(s) {
+    const exit = s.v_exit;
+    if (!finite(exit?.price)) return "";
+    const source = {
+      snapshot: "行情快照", minute_open: "分钟开盘价", minute_stop: "分钟线触及止损线", minute_close: "分钟收盘价",
+    }[exit.source] || "行情回放";
+    const delays = [10, 30].map(seconds => {
+      const d = exit.delays?.[seconds];
+      if (!finite(d?.price)) return "";
+      return `<span>延迟 ${seconds} 秒模拟价 ¥${fpxCode(d.price, s.code)}${d.ts ? `（${esc(String(d.ts).slice(11, 19))}）` : ""}
+        ${finite(d.net) ? `<b class="${cls(d.net)}">净 ${fpct(d.net, true)}</b>` : ""}</span>`;
+    }).join("");
+    return `<div class="report-signal-tags">
+        <span>隔夜止损模拟价 ¥${fpxCode(exit.price, s.code)}</span>
+        ${finite(exit.stop) ? `<span>止损线 ¥${fpxCode(exit.stop, s.code)}</span>` : ""}
+        <span>${esc(source)} ${esc(exit.ts)}</span>
+      </div>${delays ? `<div class="report-signal-tags">${delays}</div>` : ""}`;
+  }
+
   function reportSignalRow(s, showDate = false) {
     const score = finite(s.score) ? Math.round(s.score) : null;
     const scoreCls = score === null ? "soft" : score >= 80 ? "good" : score >= 60 ? "mid" : "low";
@@ -5372,6 +5395,9 @@
             <span class="report-score-pill ${scoreCls}">${score === null ? "AI --" : `AI ${score}`}</span>
             <span>${esc(minutes)}</span>
           </div>
+          ${reportOvernightExit(s)}
+          ${finite(s.original_net) && Math.abs(s.original_net - s.net) > 1e-10
+            ? `<div class="report-signal-tags"><span>原账净收益 ${fpct(s.original_net, true)} · 现按复算展示</span></div>` : ""}
         </div>
         <div class="report-signal-result">
           <span class="report-result-pill ${tone}">${esc(result)}</span>
@@ -5442,7 +5468,7 @@
           ${metric("实际胜率", fmtRate(real.win_rate), "", `${real.wins || 0} 笔净盈利`)}
           ${metric("平均净收益", fpct(real.avg_net, true), cls(real.avg_net), `平均毛收益 ${fpct(real.avg_gross, true)}`)}
         </dl>`
-      : '<p class="report-empty-line">所选期间暂无已完成对账的人工成交。登记开仓和平仓后，可在这里核对实际净盈亏。</p>';
+      : '<p class="report-empty-line">所选期间暂无已登记开仓价和平仓价的成交。</p>';
 
     const systemHtml = hasSamples
       ? `<div class="report-sim-body">
@@ -5463,19 +5489,20 @@
 
     const parts = [`
       <section class="report-account report-actual">
-        <div class="report-section-head"><h4>实际成交</h4><span class="report-section-meta">${real.n || 0} 笔已平仓并对账</span></div>
+        <div class="report-section-head"><h4>实际成交</h4><span class="report-section-meta">${real.n || 0} 笔已平仓</span></div>
         ${actualHtml}
-        <p class="report-reference"><b>参考跟踪</b> 未确认信号按触发价跟踪，实际成交后可在信号台账补录。</p>
+        <p class="report-reference"><b>手动录单${summary.manual ? ` ${esc(summary.manual)} 条，` : ""}不计入 AI 统计。</b>跟单和手动录单登记开平仓价后即计入实际盈亏，无需等待虚拟结算。</p>
       </section>
       <section class="report-account report-hero">
         <div class="report-section-head"><div><h4>系统信号 · 虚拟结算</h4>
           <p class="report-desc">按触发价推演，净收益已扣除往返成本。</p></div>
           <span class="report-section-meta">${system.n || 0} 笔已结算</span>
         </div>${systemHtml}
+        ${finite(data.original_system?.est_pnl) ? `<p class="report-reference">含隔夜历史复算。同批信号原账 ${fmtCny(data.original_system.est_pnl)}，复算差额 ${fmtCny(system.est_pnl - data.original_system.est_pnl)}。实际成交独立核算。</p>` : ""}
         ${data.warning?.text ? `<p class="report-sample"><b>样本提示</b> ${esc(data.warning.text)}</p>` : ""}
       </section>
       <section class="report-section report-register">
-        <div class="report-section-head"><h4>信号对账进度</h4>${sampleDate ? `<span class="report-section-meta">已对账信号日期 ${esc(sampleDate)} · ${range.days || 0} 日</span>` : ""}</div>
+        <div class="report-section-head"><h4>AI 信号对账进度</h4>${sampleDate ? `<span class="report-section-meta">统计日期 ${esc(sampleDate)} · ${range.days || 0} 日</span>` : ""}</div>
         <dl class="report-metrics report-counts">
           ${metric("规则唤醒", summary.wakes || 0)}${metric("AI 批准", summary.approved || 0)}
           ${metric("已对账", summary.graded || 0)}${metric("待对账", summary.ungraded || 0, summary.ungraded ? "report-pending" : "")}
@@ -5510,11 +5537,11 @@
     parts.push(disclosure("method", "统计与成本口径", "实际成交 / 虚拟结算", `
       <dl class="report-method">
         ${hasSamples ? `<div><dt>本期虚拟样本</dt><dd>${system.n} 笔已结算${finite(system.avg_minutes) ? `，平均持有 ${system.avg_minutes.toFixed(1)} 分钟` : ""}${finite(system.est_notional) ? `，累计名义金额 ${fmtCny(system.est_notional, false)}` : ""}。</dd></div>` : ""}
-        <div><dt>实际成交</dt><dd>工作台不自动下单。实际成交仅统计已对账且有开仓价、平仓价的记录。净收益按买卖方向计算并扣除交易成本，净收益大于零计为盈利。</dd></div>
+        <div><dt>实际成交</dt><dd>工作台不自动下单。按台账登记的开仓价、平仓价和买卖方向计算，扣除往返成本后净收益大于零计为盈利。未确认信号按触发价参考跟踪，成交后可在信号台账补录。</dd></div>
         <div><dt>往返成本</dt><dd>优先使用每笔记录的成本率，缺失时按标的、成交价和股数计算。毛收益为扣费前收益。</dd></div>
-        <div><dt>虚拟结算</dt><dd>规则触发、AI 审核后按触发价推演，依照止盈、止损和跨日纪律，以后续行情结算。止盈率包含保护止盈和移动止盈。</dd></div>
+        <div><dt>虚拟结算</dt><dd>仅统计 AI 批准的系统信号，按触发价和后续行情推演跨日与日内结果。止盈率包含保护止盈和移动止盈。隔夜止损明细中的延迟模拟价仅供对比，不计入汇总。</dd></div>
         <div><dt>金额与收益率</dt><dd>金额按记录的名义仓位计算，缺失时按价格与股数换算，两者均缺失时按默认 2 万元名义本金估算。逐笔净收益率合计为各笔相加。</dd></div>
-        <div><dt>统计期间</dt><dd>近 5 日、近 30 日按自然日筛选信号日期。范围显示已对账记录中最早和最晚的信号日期，日数为去重后的信号日期数。跨日单可以在后续交易日完成结算。</dd></div>
+        <div><dt>统计期间</dt><dd>近 5 日、近 30 日按自然日筛选。统计日期取已平仓成交和已结算信号的原始记录日期，同一天只计一次。跨日单可以在后续交易日完成结算。</dd></div>
       </dl>`));
     return parts.join("");
   }
@@ -5656,7 +5683,7 @@
         pre.classList.remove("hidden");
       }
       const text = body.text || content.innerText || pre.textContent;
-      app.report.text = `${text}\n\n说明：系统信号按触发价虚拟成交，金额按记录仓位估算。实际成交按已登记的开仓与平仓价计算。`;
+      app.report.text = `${text}\n\n系统信号按触发价虚拟成交，金额按记录仓位估算。手动录单不计入 AI 统计，实际成交按台账开平仓价计算，无需等待虚拟结算。`;
       content.dataset.loadedRange = selectedRange;
       copy.disabled = false;
       if (updated) updated.textContent = `更新于 ${String(body.data?.generated_at || "").slice(5, 19) || "刚刚"}`;
