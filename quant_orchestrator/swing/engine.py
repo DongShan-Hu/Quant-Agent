@@ -492,6 +492,13 @@ class SwingEngine:
             cur = settings.load(self.config_path) if self.config_path.exists() else dict(self.cfg)
             patch_copy = json.loads(json.dumps(patch))
             clear_fields = set(patch_copy.pop("clear_push_fields", None) or [])
+            patch_copy.pop("lan_access_token_set", None)
+            if "lan_access_token" in patch_copy:
+                raw_tok = patch_copy.get("lan_access_token")
+                if raw_tok is None or str(raw_tok).startswith("***") or str(raw_tok).strip() == "":
+                    patch_copy.pop("lan_access_token", None)
+                else:
+                    patch_copy["lan_access_token"] = str(raw_tok).strip()
             if isinstance(patch_copy.get("push"), dict):
                 p_in = patch_copy["push"]
                 for sk in ("email_auth_code", "feishu_webhook", "wecom_webhook", "serverchan_key"):

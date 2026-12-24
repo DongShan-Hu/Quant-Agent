@@ -123,19 +123,37 @@ def fetch_indices_and_banks() -> tuple[dict[str, dict], float]:
     return idx_out, bank_avg
 
 
-def fetch_daily_kline(code: str, bars: int = 90, timeout: float = 8.0) -> pd.DataFrame | None:
-    """直连拉取腾讯前复权日线（最新至当日），列: date, open, high, low, close, volume(股)。"""
-    tsym = settings.tc_symbol(code)
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={tsym},day,,,{bars},qfq"
-    req = urllib.request.Request(url, headers=_UA)
-    try:
-        with tencent_spot._DIRECT_OPENER.open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        node = (data.get("data") or {}).get(tsym) or {}
-        rows = node.get("qfqday") or node.get("day") or []
-        parsed = []
-        for r in rows:
-            if len(r) >= 6:
+def _open_json_with_retry(urls: list[str], timeout: float = 8.0) -> tuple[dict | list | None, str]:
+    """顺序尝试多组直连 URL（每条最多 2 次），防御腾讯旧节点 501 / TLS ConnectionResetError。"""
+    last_err = ""
+    for url in urls:
+        for attempt in range(2):
+            req = urllib.request.Request(url, headers=_UA)
+            try:
+                with tencent_spot._DIRECT_OPENER.open(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="ignore")
+                if raw.strip():
+                    return json.loads(raw), ""
+                last_err = "empty response"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                # HTTP 501/403/404 立刻换下一个备源，不浪费重试时间
+                if getattr(exc, "code", None) in (403, 404, 501):
+                    break
+                if attempt == 0:
+                    time.sleep(0.15)
+    return None, last_err
+
+
+def _parse_tencent_kline_rows(data: Any, tsym: str, period: str) -> pd.DataFrame | None:
+    if not isinstance(data, dict):
+        return None
+    node = (data.get("data") or {}).get(tsym) or {}
+    rows = node.get(f"qfq{period}") or node.get(period) or []
+    parsed = []
+    for r in rows:
+        if isinstance(r, (list, tuple)) and len(r) >= 6:
+            try:
                 parsed.append({
                     "date": str(r[0]),
                     "open": float(r[1]),
@@ -144,12 +162,74 @@ def fetch_daily_kline(code: str, bars: int = 90, timeout: float = 8.0) -> pd.Dat
                     "low": float(r[4]),
                     "volume": float(r[5]) * 100.0,
                 })
-        if not parsed:
-            return None
-        return pd.DataFrame(parsed)
-    except Exception as exc:
-        logger.debug("日线拉取失败 %s: %s", code, exc)
+            except (TypeError, ValueError):
+                continue
+    if not parsed:
         return None
+    return pd.DataFrame(parsed)
+
+
+def _fetch_sina_kline(tsym: str, period: str, bars: int, timeout: float = 6.0) -> pd.DataFrame | None:
+    """新浪 K 线最后兜底（仅用于图表展示，腾讯双源全失败时触发）。"""
+    scale_map = {"day": 240, "week": 1200, "month": 7200}
+    scale = scale_map.get(period)
+    if not scale:
+        return None
+    url = (
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+        f"CN_MarketData.getKLineData?symbol={tsym}&scale={scale}&ma=no&datalen={bars}"
+    )
+    data, _ = _open_json_with_retry([url], timeout=timeout)
+    if not isinstance(data, list) or not data:
+        return None
+    parsed = []
+    for r in data:
+        if not isinstance(r, dict):
+            continue
+        try:
+            parsed.append({
+                "date": str(r["day"])[:10],
+                "open": float(r["open"]),
+                "close": float(r["close"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "volume": float(r["volume"]),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return pd.DataFrame(parsed) if parsed else None
+
+
+def fetch_kline(
+    code: str,
+    period: str = "day",
+    bars: int = 90,
+    timeout: float = 8.0,
+    allow_sina_fallback: bool = False,
+) -> pd.DataFrame | None:
+    """直连拉取前复权 K 线（day/week/month），优先腾讯 proxy 新节点并自动切换旧节点/新浪兜底。"""
+    tsym = _normalize_chart_symbol(code)
+    per = period if period in ("day", "week", "month") else "day"
+    urls = [
+        f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={tsym},{per},,,{bars},qfq",
+        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={tsym},{per},,,{bars},qfq",
+    ]
+    data, err = _open_json_with_retry(urls, timeout=timeout)
+    df = _parse_tencent_kline_rows(data, tsym, per)
+    if df is not None and not df.empty:
+        return df
+    if allow_sina_fallback:
+        df_sina = _fetch_sina_kline(tsym, per, bars, timeout=min(timeout, 6.0))
+        if df_sina is not None and not df_sina.empty:
+            logger.warning("K线腾讯双源失败，已降级新浪 %s(%s): %s", tsym, per, err)
+            return df_sina
+    logger.warning("K线拉取失败 %s(%s): %s", tsym, per, err or "empty")
+    return None
+
+
+def fetch_daily_kline(code: str, bars: int = 90, timeout: float = 8.0) -> pd.DataFrame | None:
+    """直连拉取腾讯前复权日线（最新至当日），列: date, open, high, low, close, volume(股)。"""
+    return fetch_kline(code, period="day", bars=bars, timeout=timeout, allow_sina_fallback=False)
 
 
 def load_or_fetch_benchmark_kline(bsym: str, bars: int = 520) -> pd.DataFrame | None:
@@ -303,12 +383,16 @@ def _normalize_chart_symbol(symbol: str) -> str:
 
 
 def _fetch_minute_bars_raw(tsym: str, timeout: float = 6.0) -> tuple[float, list[dict[str, Any]]]:
-    """直连腾讯拉取个股或指数当日 1 分钟分时（含昨收与分时均价），不依赖 watch 内部实现。"""
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={tsym}"
-    req = urllib.request.Request(url, headers=_UA)
+    """直连腾讯拉取个股或指数当日 1 分钟分时（含昨收与分时均价），主备双节点自动切换。"""
+    urls = [
+        f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code={tsym}",
+        f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={tsym}",
+    ]
     try:
-        with tencent_spot._DIRECT_OPENER.open(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        payload, err = _open_json_with_retry(urls, timeout=timeout)
+        if not isinstance(payload, dict):
+            logger.warning("分时拉取失败 %s: %s", tsym, err or "empty")
+            return 0.0, []
         node = (payload.get("data") or {}).get(tsym) or {}
         qt_arr = (node.get("qt") or {}).get(tsym) or []
         prev_close = float(qt_arr[4]) if len(qt_arr) > 4 and qt_arr[4] else 0.0
@@ -377,38 +461,16 @@ def fetch_chart_series(symbol: str, period: str = "day", ttl: float = 30.0) -> d
             "bars": bars,
         }
     else:
-        need = 140 if per == "day" else 360
-        df = fetch_daily_kline(tsym, bars=need)
+        need = 260 if per == "day" else (180 if per == "week" else 120)
+        df = fetch_kline(tsym, period=per, bars=need, timeout=8.0, allow_sina_fallback=True)
         if df is None or df.empty:
             res = {"ok": False, "symbol": tsym, "period": per, "prev_close": 0.0, "bars": []}
         else:
             work = df.copy()
-            if per == "week":
-                dt_idx = pd.to_datetime(work["date"])
-                iso = dt_idx.dt.isocalendar()
-                work["_grp"] = iso["year"].astype(str) + "-W" + iso["week"].astype(str).str.zfill(2)
-                work = work.groupby("_grp", sort=True, as_index=False).agg(
-                    date=("date", "last"),
-                    open=("open", "first"),
-                    high=("high", "max"),
-                    low=("low", "min"),
-                    close=("close", "last"),
-                    volume=("volume", "sum"),
-                )
-            elif per == "month":
-                work["_grp"] = work["date"].astype(str).str.slice(0, 7)
-                work = work.groupby("_grp", sort=True, as_index=False).agg(
-                    date=("date", "last"),
-                    open=("open", "first"),
-                    high=("high", "max"),
-                    low=("low", "min"),
-                    close=("close", "last"),
-                    volume=("volume", "sum"),
-                )
             work["ma5"] = work["close"].rolling(5, min_periods=1).mean()
             work["ma10"] = work["close"].rolling(10, min_periods=1).mean()
             work["ma20"] = work["close"].rolling(20, min_periods=1).mean()
-            tail = work.tail(65).reset_index(drop=True)
+            tail = work.tail(220).reset_index(drop=True)
             prev_close = float(tail["close"].iloc[-2]) if len(tail) >= 2 else float(tail["open"].iloc[0])
             bars = [
                 {
@@ -435,6 +497,10 @@ def fetch_chart_series(symbol: str, period: str = "day", ttl: float = 30.0) -> d
     if res.get("ok"):
         with _CHART_LOCK:
             _CHART_CACHE[key] = (now_ts, res)
+        return res
+    # 上游偶发抖动失败时，若有过期成功缓存则兜底返回，避免图表瞬间变空
+    if hit and hit[1].get("ok"):
+        return hit[1]
     return res
 
 

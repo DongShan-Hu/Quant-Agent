@@ -31,6 +31,9 @@ const ICONS = {
   ListChecks: '<path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/>',
   Maximize2: '<path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/>',
   Minimize2: '<path d="m14 10 7-7"/><path d="M20 10h-6V4"/><path d="m3 21 7-7"/><path d="M4 14h6v6"/>',
+  ZoomIn: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/>',
+  ZoomOut: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M8 11h6"/>',
+  RotateCcw: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
   RefreshCw: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   LockKeyhole: '<circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/>',
   BriefcaseBusiness: '<path d="M12 12h.01"/><path d="M16 6V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/><path d="M22 13a18.15 18.15 0 0 1-20 0"/><rect width="20" height="14" x="2" y="6" rx="2"/>',
@@ -111,10 +114,12 @@ const ui = {
 let S = null;               // live /api/state payload
 let backtestReport = null;
 let blindtestData = null;
+let llmOverviewCache = null; // cached /api/llm/overview
 const chartCache = new Map(); // `${symbol}:${period}` -> { ts, data }
+const chartView = new Map();  // `${symbol}:${period}` -> { count, end }
 const sparkCache = new Map(); // symbol -> { prev_close, pts }
 let sparkReqKey = '';
-let chartFetchingKey = '';
+const chartFetching = new Set();
 let sse = null;
 
 /* ---------------- API Helpers ---------------- */
@@ -203,20 +208,26 @@ async function ensureMainChart(code, period) {
   const sym = tcSym(code);
   const key = `${sym}:${period}`;
   const hit = chartCache.get(key);
-  if (hit && Date.now() - hit.ts < 30000) {
+  if (hit && hit.data?.ok && hit.data.bars?.length && Date.now() - hit.ts < 30000) {
     renderLegendAndPlot();
     return;
   }
-  if (chartFetchingKey === key) return;
-  chartFetchingKey = key;
+  if (chartFetching.has(key)) return;
+  chartFetching.add(key);
+  renderLegendAndPlot();
   try {
     const res = await api(`/api/chart/${encodeURIComponent(sym)}?period=${encodeURIComponent(period)}`);
-    chartCache.set(key, { ts: Date.now(), data: res });
+    if (res && res.ok && Array.isArray(res.bars) && res.bars.length) {
+      chartCache.set(key, { ts: Date.now(), data: res });
+    }
   } catch (_) {
-    chartCache.set(key, { ts: Date.now(), data: { ok: false, bars: [] } });
+    // 失败不写入 30s 缓存，允许切换周期或再次触发时立即重试
   } finally {
-    if (chartFetchingKey === key) chartFetchingKey = '';
-    renderLegendAndPlot();
+    chartFetching.delete(key);
+    const cur = currentStock();
+    if (cur && `${tcSym(cur.code)}:${ui.period}` === key) {
+      renderLegendAndPlot();
+    }
   }
 }
 
@@ -274,9 +285,73 @@ function drawSpark(canvas) {
   c.fill();
 }
 
-function chartLegendHtml(bars, period) {
+const DEFAULT_KLINE_BARS = 65;
+const MIN_VIEW_BARS = 12;
+
+function getChartBars(sym, period) {
+  return chartCache.get(`${sym}:${period}`)?.data?.bars || [];
+}
+
+function resolveView(sym, period, allBars) {
+  const total = allBars.length;
+  const isMin = period === 'minute';
+  const defCount = isMin ? total : Math.min(total, DEFAULT_KLINE_BARS);
+  if (!total) return { start: 0, end: 0, count: 0, total: 0, isDefault: true };
+  const key = `${sym}:${period}`;
+  const saved = chartView.get(key);
+  let count = saved ? saved.count : defCount;
+  count = Math.max(Math.min(MIN_VIEW_BARS, total), Math.min(total, Math.round(count)));
+  let end = saved ? saved.end : total;
+  end = Math.max(count, Math.min(total, Math.round(end)));
+  const start = Math.max(0, end - count);
+  const isDefault = (count === defCount && end === total);
+  return { start, end, count, total, isDefault };
+}
+
+function zoomCurrentChart(factor, anchorRatio = 0.85) {
+  const s = currentStock();
+  if (!s) return;
+  const sym = tcSym(s.code);
+  const allBars = getChartBars(sym, ui.period);
+  if (allBars.length <= MIN_VIEW_BARS) return;
+  const v = resolveView(sym, ui.period, allBars);
+  const total = v.total;
+  const ratio = Math.max(0, Math.min(1, anchorRatio));
+  const anchorIdx = v.start + v.count * ratio;
+  let nextCount = Math.round(v.count * factor);
+  if (nextCount === v.count) nextCount = factor < 1 ? v.count - 2 : v.count + 2;
+  nextCount = Math.max(Math.min(MIN_VIEW_BARS, total), Math.min(total, nextCount));
+  let nextStart = Math.round(anchorIdx - nextCount * ratio);
+  let nextEnd = nextStart + nextCount;
+  if (nextEnd > total) { nextEnd = total; nextStart = total - nextCount; }
+  if (nextStart < 0) { nextStart = 0; nextEnd = nextCount; }
+  chartView.set(`${sym}:${ui.period}`, { count: nextCount, end: nextEnd });
+  renderLegendAndPlot();
+}
+
+function panCurrentChart(deltaBars) {
+  const s = currentStock();
+  if (!s || !deltaBars) return;
+  const sym = tcSym(s.code);
+  const allBars = getChartBars(sym, ui.period);
+  if (!allBars.length) return;
+  const v = resolveView(sym, ui.period, allBars);
+  const nextEnd = Math.max(v.count, Math.min(v.total, Math.round(v.end + deltaBars)));
+  if (nextEnd === v.end) return;
+  chartView.set(`${sym}:${ui.period}`, { count: v.count, end: nextEnd });
+  renderLegendAndPlot();
+}
+
+function resetCurrentChartView() {
+  const s = currentStock();
+  if (!s) return;
+  chartView.delete(`${tcSym(s.code)}:${ui.period}`);
+  renderLegendAndPlot();
+}
+
+function chartLegendHtml(bars, period, barOverride = null) {
   if (!bars || !bars.length) return '<span class="muted">加载真实行情中…</span>';
-  const d = bars[bars.length - 1];
+  const d = barOverride || bars[bars.length - 1];
   if (period === 'minute') {
     return `<span class="ma5">均价 &nbsp;${fixed(d.avg)}</span><span class="blue">分时 &nbsp;${fixed(d.v)}</span>`;
   }
@@ -290,23 +365,29 @@ function drawMainPlot(cv, pointer) {
   if (!s) return;
   const sym = tcSym(s.code);
   const hit = chartCache.get(`${sym}:${ui.period}`);
-  const bars = hit?.data?.bars || [];
+  const allBars = hit?.data?.bars || [];
   const tip = $('#tooltip');
 
-  if (!bars.length) {
+  if (!allBars.length) {
     c.fillStyle = css('muted');
     c.font = '13px ' + css('font');
     c.textAlign = 'center';
     c.textBaseline = 'middle';
-    c.fillText(chartFetchingKey ? '正在拉取真实行情…' : '暂无该周期 K 线数据', w / 2, h / 2);
+    const curKey = `${sym}:${ui.period}`;
+    c.fillText(chartFetching.has(curKey) ? '正在拉取真实行情…' : '暂无该周期 K 线数据（切换周期可重试）', w / 2, h / 2);
     if (tip) tip.hidden = true;
     return;
   }
 
   const isMin = ui.period === 'minute';
+  const view = resolveView(sym, ui.period, allBars);
+  const bars = allBars.slice(view.start, view.end);
   const n = bars.length;
+  const resetBtn = $('[data-action="zoom-reset"]');
+  if (resetBtn) resetBtn.hidden = view.isDefault;
+
   const ink = css('muted'), grid = css('grid'), up = css('up'), down = css('down'), blue = css('blue');
-  const curPx = stockPrice(s) || bars[n - 1].v;
+  const curPx = stockPrice(s) || allBars[allBars.length - 1].v;
   const curChg = stockChg(s);
   const priceColor = css(color(curChg) || 'blue');
   const end = w - 52;
@@ -317,6 +398,8 @@ function drawMainPlot(cv, pointer) {
   const volMax = Math.max(1, ...bars.map(d => Number(d.vol || 0)));
   if (ui.showMA && !isMin) {
     bars.forEach(d => {
+      if (d.ma5) { max = Math.max(max, d.ma5); min = Math.min(min, d.ma5); }
+      if (d.ma10) { max = Math.max(max, d.ma10); min = Math.min(min, d.ma10); }
       if (d.ma20) { max = Math.max(max, d.ma20); min = Math.min(min, d.ma20); }
     });
   }
@@ -348,7 +431,7 @@ function drawMainPlot(cv, pointer) {
     const val = max - (max - min) * i / 4;
     const yy = y(val);
     drawLine(0, Math.round(yy) + 0.5, end, Math.round(yy) + 0.5, grid, [4, 4]);
-    if (Math.abs(yy - y(curPx)) > 17) drawTxt(fixed(val), w - 3, yy, ink, 'right');
+    if (Math.abs(yy - y(curPx)) > 17 || view.end < view.total) drawTxt(fixed(val), w - 3, yy, ink, 'right');
   }
   const tickCount = Math.min(n, w < 460 ? 4 : w < 800 ? 5 : 7);
   for (let i = 0; i < tickCount; i++) {
@@ -360,7 +443,7 @@ function drawMainPlot(cv, pointer) {
   }
   drawLine(0, bottom + 0.5, end, bottom + 0.5, grid);
 
-  const bw = Math.max(1, Math.floor(step * 0.68));
+  const bw = Math.min(28, Math.max(1, Math.floor(step * 0.68)));
   bars.forEach((d, i) => {
     const xx = x(i);
     const prevV = i > 0 ? bars[i - 1].v : d.o;
@@ -394,16 +477,25 @@ function drawMainPlot(cv, pointer) {
     }
   }
 
-  const py = Math.min(base, Math.max(top, y(curPx)));
-  drawLine(0, py, end, py, priceColor + 'bb', [4, 4]);
-  drawTag(fixed(curPx), w - 49, py, priceColor, document.documentElement.dataset.theme === 'dark' ? '#10151d' : '#fff');
+  if (view.end === view.total || (curPx >= min && curPx <= max)) {
+    const py = Math.min(base, Math.max(top, y(curPx)));
+    drawLine(0, py, end, py, priceColor + 'bb', [4, 4]);
+    drawTag(fixed(curPx), w - 49, py, priceColor, document.documentElement.dataset.theme === 'dark' ? '#10151d' : '#fff');
+  }
   drawTxt('VOL', w - 2, base + 14, ink, 'right', 11);
 
+  if (!view.isDefault) {
+    const rangeTxt = `显示 ${n}/${view.total} 根 · 滚轮缩放 / 拖拽看历史 / 双击复原`;
+    drawTxt(rangeTxt, 6, top + 6, ink, 'left', 11);
+  }
+
+  const leg = $('.legend');
   if (!tip) return;
   tip.hidden = !pointer;
   if (pointer) {
     const i = Math.max(0, Math.min(n - 1, Math.floor((pointer.x - 4) / step)));
     const d = bars[i];
+    if (leg && ui.showMA) leg.innerHTML = chartLegendHtml(bars, ui.period, d);
     drawLine(x(i), top, x(i), bottom, ink, [3, 3]);
     const yy = Math.min(base, Math.max(top, pointer.y));
     drawLine(0, yy, end, yy, ink, [3, 3]);
@@ -414,6 +506,8 @@ function drawMainPlot(cv, pointer) {
       : [['开盘', fixed(d.o)], ['最高', fixed(d.high)], ['最低', fixed(d.low)], ['收盘', fixed(d.v)], ['成交量', volStr]];
     tip.innerHTML = `<b>${esc(d.date)}</b>` + rows.map(([k, v]) => `<div class="spread"><span class="muted">${k}</span><b>${v}</b></div>`).join('');
     tip.style.left = (x(i) > w * 0.49 ? 6 : w - tip.offsetWidth - 56) + 'px';
+  } else if (leg && ui.showMA) {
+    leg.innerHTML = chartLegendHtml(bars, ui.period);
   }
 }
 
@@ -427,10 +521,133 @@ function bindCanvases() {
   resizeObs.disconnect();
   $$('canvas').forEach(el => resizeObs.observe(el));
   const chart = $('#plot');
-  if (!chart) return;
-  chart.onpointermove = e => drawMainPlot(chart, { x: e.offsetX, y: e.offsetY });
-  chart.onpointerleave = () => drawMainPlot(chart);
-  chart.onpointerup = e => { if (e.pointerType === 'touch') drawMainPlot(chart); };
+  if (!chart || chart.dataset.bound === '1') return;
+  chart.dataset.bound = '1';
+
+  let dragState = null; // { startX, startEnd, pxPerBar, moved }
+  let pinchDist = 0;
+
+  chart.addEventListener('wheel', e => {
+    const s = currentStock();
+    if (!s) return;
+    const allBars = getChartBars(tcSym(s.code), ui.period);
+    if (allBars.length <= MIN_VIEW_BARS) return;
+    e.preventDefault();
+    const w = Math.max(1, chart.clientWidth - 52);
+    const ratio = Math.max(0, Math.min(1, (e.offsetX - 4) / w));
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.3 && !e.ctrlKey) {
+      const v = resolveView(tcSym(s.code), ui.period, allBars);
+      const step = Math.max(1, Math.round(v.count * 0.08));
+      panCurrentChart(e.deltaX > 0 ? step : -step);
+      return;
+    }
+    const factor = e.deltaY < 0 ? 0.82 : 1.22;
+    zoomCurrentChart(factor, ratio);
+  }, { passive: false });
+
+  chart.ondblclick = () => resetCurrentChartView();
+
+  chart.onpointerdown = e => {
+    if (e.pointerType === 'touch' || e.button !== 0) return;
+    const s = currentStock();
+    if (!s) return;
+    const sym = tcSym(s.code);
+    const allBars = getChartBars(sym, ui.period);
+    if (!allBars.length) return;
+    const v = resolveView(sym, ui.period, allBars);
+    const pxPerBar = Math.max(1, (chart.clientWidth - 58) / Math.max(1, v.count));
+    dragState = { startX: e.clientX, startEnd: v.end, count: v.count, total: v.total, pxPerBar, moved: false };
+    chart.setPointerCapture?.(e.pointerId);
+  };
+
+  chart.onpointermove = e => {
+    if (dragState) {
+      const dx = e.clientX - dragState.startX;
+      if (!dragState.moved && Math.abs(dx) > 4) {
+        dragState.moved = true;
+        chart.classList.add('dragging');
+      }
+      if (dragState.moved) {
+        const s = currentStock();
+        if (!s) return;
+        const deltaBars = Math.round(-dx / dragState.pxPerBar);
+        const nextEnd = Math.max(dragState.count, Math.min(dragState.total, dragState.startEnd + deltaBars));
+        chartView.set(`${tcSym(s.code)}:${ui.period}`, { count: dragState.count, end: nextEnd });
+        drawMainPlot(chart);
+        return;
+      }
+    }
+    drawMainPlot(chart, { x: e.offsetX, y: e.offsetY });
+  };
+
+  const stopDrag = e => {
+    if (dragState) {
+      dragState = null;
+      chart.classList.remove('dragging');
+      if (e?.pointerId != null) chart.releasePointerCapture?.(e.pointerId);
+    }
+  };
+  chart.onpointerup = e => {
+    stopDrag(e);
+    if (e.pointerType === 'touch') drawMainPlot(chart);
+  };
+  chart.onpointercancel = stopDrag;
+  chart.onpointerleave = e => {
+    if (!dragState) drawMainPlot(chart);
+  };
+
+  // 手机端双指捏合缩放 + 单指横向拖拽历史（显式 passive: false 以允许拦截缩放手势）
+  let touchPan = null;
+  chart.addEventListener('touchstart', e => {
+    const s = currentStock();
+    if (!s) return;
+    const sym = tcSym(s.code);
+    const allBars = getChartBars(sym, ui.period);
+    if (!allBars.length) return;
+    if (e.touches.length === 2) {
+      touchPan = null;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchDist = Math.hypot(dx, dy);
+    } else if (e.touches.length === 1) {
+      const v = resolveView(sym, ui.period, allBars);
+      const pxPerBar = Math.max(1, (chart.clientWidth - 58) / Math.max(1, v.count));
+      touchPan = { startX: e.touches[0].clientX, startY: e.touches[0].clientY, startEnd: v.end, count: v.count, total: v.total, pxPerBar, horiz: false };
+    }
+  }, { passive: true });
+  chart.addEventListener('touchmove', e => {
+    if (e.touches.length === 2 && pinchDist > 0) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (Math.abs(dist - pinchDist) > 10) {
+        const rect = chart.getBoundingClientRect();
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left;
+        const ratio = Math.max(0, Math.min(1, (midX - 4) / Math.max(1, rect.width - 52)));
+        zoomCurrentChart(dist > pinchDist ? 0.88 : 1.14, ratio);
+        pinchDist = dist;
+      }
+      return;
+    }
+    if (e.touches.length === 1 && touchPan) {
+      const dx = e.touches[0].clientX - touchPan.startX;
+      const dy = e.touches[0].clientY - touchPan.startY;
+      if (!touchPan.horiz && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        touchPan.horiz = true;
+      }
+      if (touchPan.horiz) {
+        e.preventDefault();
+        const s = currentStock();
+        if (!s) return;
+        const deltaBars = Math.round(-dx / touchPan.pxPerBar);
+        const nextEnd = Math.max(touchPan.count, Math.min(touchPan.total, touchPan.startEnd + deltaBars));
+        chartView.set(`${tcSym(s.code)}:${ui.period}`, { count: touchPan.count, end: nextEnd });
+        drawMainPlot(chart);
+      }
+    }
+  }, { passive: false });
+  chart.addEventListener('touchend', () => { pinchDist = 0; touchPan = null; }, { passive: true });
 }
 
 function renderLegendAndPlot() {
@@ -438,8 +655,9 @@ function renderLegendAndPlot() {
   const leg = $('.legend');
   const cv = $('#plot');
   if (!s || !leg || !cv) return;
-  const hit = chartCache.get(`${tcSym(s.code)}:${ui.period}`);
-  const bars = hit?.data?.bars || [];
+  const allBars = getChartBars(tcSym(s.code), ui.period);
+  const view = resolveView(tcSym(s.code), ui.period, allBars);
+  const bars = allBars.slice(view.start, view.end);
   leg.innerHTML = ui.showMA ? chartLegendHtml(bars, ui.period) : '均线已隐藏';
   drawMainPlot(cv);
 }
@@ -710,9 +928,14 @@ function renderDetail() {
       </div>
       <div class="line">
         <span class="muted small chartlabel">实时行情</span>
+        <div class="zoomctl">
+          ${btn('zoom-out', 'ZoomOut', '缩小 K 线（看更长历史）', '', 15)}
+          ${btn('zoom-in', 'ZoomIn', '放大 K 线（看细节）', '', 15)}
+          <button type="button" class="iconbtn" data-action="zoom-reset" title="复原默认视野" aria-label="复原默认视野" hidden>${icon('RotateCcw', 14)}</button>
+        </div>
         <button class="matoggle ${ui.showMA ? 'on' : ''}" data-action="ma" title="显示或隐藏均线" aria-pressed="${ui.showMA}">MA</button>
         <i></i>
-        ${btn('large', ui.large ? 'Minimize2' : 'Maximize2', ui.large ? '退出大图' : '放大图表', '', 16)}
+        ${btn('large', ui.large ? 'Minimize2' : 'Maximize2', ui.large ? '退出全屏' : '全屏放大图表', '', 16)}
       </div>
     </div>
     <div class="legend"></div>
@@ -1330,12 +1553,122 @@ function openClosePositionModal(pid) {
   });
 }
 
+function vendorOfModel(mid) {
+  const s = String(mid || '').trim();
+  if (!s) return '';
+  return s.includes('/') ? s.split('/')[0] : '';
+}
+
+async function fetchLlmOverview(baseUrl = '', force = false) {
+  if (llmOverviewCache && !force && (!baseUrl || llmOverviewCache.base_url === baseUrl.replace(/\/+$/, ''))) {
+    return llmOverviewCache;
+  }
+  const qs = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : '';
+  const data = await api(`/api/llm/overview${qs}`);
+  llmOverviewCache = data;
+  return data;
+}
+
+function modelPickerRow(label, key, currentVal, allowEmpty = false) {
+  return `<div class="field">
+    <div class="spread"><span>${label}</span><button type="button" class="linkbtn small" data-action="test-llm" data-id="${key}">测速校验</button></div>
+    <div class="model-row">
+      <select id="${key}_vendor" class="model-vendor" data-key="${key}" aria-label="${label}厂商"></select>
+      <select id="${key}_model" class="model-select" data-key="${key}" data-allow-empty="${allowEmpty ? '1' : '0'}" aria-label="${label}模型"></select>
+    </div>
+    <input type="text" id="${key}" value="${esc(currentVal || '')}" placeholder="${allowEmpty ? '留空表示不启用备用模型，或手动输入 vendor/model' : '可从上方下拉选择，或手动输入 vendor/model'}" style="font-size:12.5px;height:33px">
+    <div id="${key}_test" class="muted small"></div>
+  </div>`;
+}
+
+function populateModelPickers(ov) {
+  const vendors = ov?.vendors || [];
+  const quotas = ov?.vendor_quotas || {};
+  const statusEl = $('#llmProbeStatus');
+  if (statusEl) {
+    const nModels = (ov?.models || []).length;
+    statusEl.className = ov?.ok ? 'down small' : 'warn small';
+    statusEl.textContent = ov?.ok
+      ? `已连接 ${ov.base_url} · 共 ${vendors.length} 个厂商 / ${nModels} 个可用模型`
+      : `模型列表探测异常：${ov?.error || '未连接'}（仍可手动输入）`;
+  }
+
+  const syncModels = (key, vendorId, preferredModel) => {
+    const mSel = $(`#${key}_model`);
+    const inp = $(`#${key}`);
+    if (!mSel || !inp) return;
+    const allowEmpty = mSel.dataset.allowEmpty === '1';
+    const curVal = preferredModel !== undefined ? preferredModel : inp.value.trim();
+    const list = vendorId
+      ? ((vendors.find(v => v.vendor === vendorId)?.models) || [])
+      : (ov?.models || []);
+    const opts = [];
+    if (allowEmpty) opts.push(`<option value="">（不启用备用模型）</option>`);
+    else opts.push(`<option value="">— 选择模型 —</option>`);
+    let hasCur = !curVal;
+    list.forEach(m => {
+      const sel = m.id === curVal ? ' selected' : '';
+      if (m.id === curVal) hasCur = true;
+      const tag = m.label && m.label !== m.id ? `${m.id} · ${m.label}` : m.id;
+      opts.push(`<option value="${esc(m.id)}"${sel}>${esc(tag)}</option>`);
+    });
+    if (curVal && !hasCur) {
+      opts.push(`<option value="${esc(curVal)}" selected>${esc(curVal)}（当前配置）</option>`);
+    }
+    mSel.innerHTML = opts.join('');
+    if (curVal) mSel.value = curVal;
+  };
+
+  ['aiScan', 'aiIntra', 'aiFall'].forEach(key => {
+    const vSel = $(`#${key}_vendor`);
+    const mSel = $(`#${key}_model`);
+    const inp = $(`#${key}`);
+    if (!vSel || !mSel || !inp) return;
+    const curVal = inp.value.trim();
+    const curV = vendorOfModel(curVal);
+    const vOpts = [`<option value="">全部厂商 (${(ov?.models || []).length})</option>`];
+    vendors.forEach(v => {
+      const q = quotas[v.vendor];
+      const remTxt = (q && q.remaining_pct != null) ? ` · 余${Math.round(q.remaining_pct)}%` : '';
+      const sel = v.vendor === curV ? ' selected' : '';
+      vOpts.push(`<option value="${esc(v.vendor)}"${sel}>${esc(v.label || v.vendor)} (${v.count}${remTxt})</option>`);
+    });
+    vSel.innerHTML = vOpts.join('');
+    if (curV && vendors.some(v => v.vendor === curV)) vSel.value = curV;
+    syncModels(key, vSel.value, curVal);
+
+    vSel.onchange = () => {
+      const chosenVendor = vSel.value;
+      const vObj = vendors.find(v => v.vendor === chosenVendor);
+      const keepCur = inp.value.trim();
+      const firstId = vObj?.models?.[0]?.id || '';
+      const nextModel = (chosenVendor && vendorOfModel(keepCur) !== chosenVendor) ? firstId : keepCur;
+      syncModels(key, chosenVendor, nextModel);
+      if (nextModel) inp.value = nextModel;
+    };
+    mSel.onchange = () => {
+      inp.value = mSel.value;
+      const mv = vendorOfModel(mSel.value);
+      if (mv && vendors.some(v => v.vendor === mv)) vSel.value = mv;
+    };
+    inp.oninput = () => {
+      const val = inp.value.trim();
+      const mv = vendorOfModel(val);
+      if (mv && vendors.some(v => v.vendor === mv) && vSel.value !== mv) {
+        vSel.value = mv;
+        syncModels(key, mv, val);
+      } else {
+        mSel.value = val;
+      }
+    };
+  });
+}
+
 function openSettingsModal(tabIdx = ui.settingsTab) {
   ui.settingsTab = tabIdx;
   const cfg = S?.config || {};
   const p = cfg.params || {};
   const st = cfg.strategies || {};
-  const ai = cfg.ai || {};
   const push = cfg.push || {};
   const pushes = S?.pushes || [];
 
@@ -1357,7 +1690,7 @@ function openSettingsModal(tabIdx = ui.settingsTab) {
         ${field('硬止损幅度 (%)', 'cSl', Math.abs(Number(p.hard_stop_loss || -0.055) * 100).toFixed(1), 'min="1" max="20" step="0.5"')}
         ${field('AI 最低放行分', 'cAiMin', cfg.ai_min_score ?? 65, 'min="0" max="100"')}
       </div>
-      ${field('禁止新开仓时间', 'cCut', p.no_new_entry_after || '14:35', '', 'time')}
+      ${field('禁止新开仓时间', 'cCut', p.no_new_buy_after || '14:35', '', 'time')}
       <div class="box stack">
         <b>启用策略开关</b>
         <div class="fields">
@@ -1370,21 +1703,25 @@ function openSettingsModal(tabIdx = ui.settingsTab) {
     </form>`;
   } else if (tabIdx === 1) {
     inner = `<form id="cfgForm" class="stack">
-      <label class="spread"><span>启用 AI 复核与盘中快核</span><input type="checkbox" id="aiEnabled" ${ai.enabled !== false ? 'checked' : ''}></label>
-      ${field('Magpie / OpenAI Base URL', 'aiBase', ai.base_url || 'http://127.0.0.1:3425/v1', '', 'text')}
-      ${field('盘前精选模型', 'aiPre', ai.premarket_model || '', '', 'text')}
-      ${field('盘中快核模型', 'aiIntra', ai.intraday_model || '', '', 'text')}
-      ${field('降级备用模型', 'aiFall', ai.fallback_model || '', '', 'text')}
+      <label class="spread"><span>启用 AI 复核与盘中快核</span><input type="checkbox" id="aiEnabled" ${cfg.ai_enabled !== false ? 'checked' : ''}></label>
+      <div class="field">
+        <div class="spread"><span>Magpie / OpenAI Base URL</span><button type="button" class="linkbtn small" data-action="refresh-llm">刷新模型列表</button></div>
+        <input type="text" id="aiBase" value="${esc(cfg.ai_base_url || 'http://127.0.0.1:3425/v1')}">
+        <div id="llmProbeStatus" class="muted small">正在探测本机 Magpie 厂商与模型列表…</div>
+      </div>
+      ${modelPickerRow('盘前精选模型', 'aiScan', cfg.ai_scanner_model || '')}
+      ${modelPickerRow('盘中快核模型', 'aiIntra', cfg.ai_intraday_model || '')}
+      ${modelPickerRow('降级备用模型', 'aiFall', cfg.ai_fallback_model || '', true)}
       <div id="error" class="up small" role="alert"></div>
     </form>`;
   } else {
     inner = `<form id="cfgForm" class="stack">
-      <label class="spread"><span>启用 QQ 邮箱推送</span><input type="checkbox" id="pEmailOn" ${push.email_enabled ? 'checked' : ''}></label>
+      <label class="spread"><span>启用消息推送（含 QQ 邮箱）</span><input type="checkbox" id="pEmailOn" ${cfg.push_enabled !== false ? 'checked' : ''}></label>
       <div class="fields">
-        ${field('发件邮箱 (QQ)', 'pSender', push.email_sender || '', '', 'email')}
-        ${field('收件邮箱', 'pRecv', push.email_receiver || '', '', 'email')}
+        ${field('发件邮箱 (QQ)', 'pSender', push.email_user || '', '', 'email')}
+        ${field('收件邮箱', 'pRecv', push.email_to || '', '', 'email')}
       </div>
-      ${field('SMTP 授权码（留空保持原配置）', 'pAuth', '', `placeholder="${push.email_auth_code ? '已配置（脱敏保护）' : '请输入授权码'}"`, 'password')}
+      ${field('SMTP 授权码（留空保持原配置）', 'pAuth', '', `placeholder="${push.email_auth_code_set ? '已配置（脱敏保护）' : '请输入授权码'}"`, 'password')}
       <div class="spread">
         <button type="button" class="btn mini" data-action="test-push">${icon('Bell', 14)}发送测试邮件</button>
         <span class="muted small">最近推送 ${pushes.length} 条</span>
@@ -1397,6 +1734,14 @@ function openSettingsModal(tabIdx = ui.settingsTab) {
   }
 
   openDialog('风控与系统设置', tabsHtml + inner, ' ');
+  if (tabIdx === 1) {
+    fetchLlmOverview($('#aiBase')?.value.trim() || '')
+      .then(ov => populateModelPickers(ov))
+      .catch(err => {
+        const el = $('#llmProbeStatus');
+        if (el) { el.className = 'warn small'; el.textContent = '探测失败：' + err.message; }
+      });
+  }
   setModalAction('保存设置', async () => {
     try {
       let patch = {};
@@ -1409,7 +1754,7 @@ function openSettingsModal(tabIdx = ui.settingsTab) {
           ai_min_score: Number($('#cAiMin').value),
           params: {
             hard_stop_loss: -Math.abs(Number($('#cSl').value)) / 100,
-            no_new_entry_after: $('#cCut').value,
+            no_new_buy_after: $('#cCut').value,
           },
           strategies: {
             A_deep_dip: $('#st_A_deep_dip').checked,
@@ -1420,25 +1765,24 @@ function openSettingsModal(tabIdx = ui.settingsTab) {
         };
       } else if (tabIdx === 1) {
         patch = {
-          ai: {
-            enabled: $('#aiEnabled').checked,
-            base_url: $('#aiBase').value.trim(),
-            premarket_model: $('#aiPre').value.trim(),
-            intraday_model: $('#aiIntra').value.trim(),
-            fallback_model: $('#aiFall').value.trim(),
-          },
+          ai_enabled: $('#aiEnabled').checked,
+          ai_base_url: $('#aiBase').value.trim(),
+          ai_scanner_model: $('#aiScan').value.trim(),
+          ai_intraday_model: $('#aiIntra').value.trim(),
+          ai_fallback_model: $('#aiFall').value.trim(),
         };
       } else {
         patch = {
+          push_enabled: $('#pEmailOn').checked,
           push: {
-            email_enabled: $('#pEmailOn').checked,
-            email_sender: $('#pSender').value.trim(),
-            email_receiver: $('#pRecv').value.trim(),
+            email_user: $('#pSender').value.trim(),
+            email_to: $('#pRecv').value.trim(),
             email_auth_code: $('#pAuth').value.trim(),
           },
         };
       }
       await api('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
+      llmOverviewCache = null;
       closeDialog();
       await refreshState();
       toast('设置已保存并热生效');
@@ -1504,6 +1848,40 @@ document.addEventListener('click', async e => {
   if (act === 'index') return openIndexModal(id);
   if (act === 'settings') return openSettingsModal(0);
   if (act === 'settab') return openSettingsModal(Number(id));
+  if (act === 'refresh-llm') {
+    const base = $('#aiBase')?.value.trim() || '';
+    const el = $('#llmProbeStatus');
+    if (el) { el.className = 'muted small'; el.textContent = '正在刷新本机 Magpie 模型列表…'; }
+    try {
+      const ov = await fetchLlmOverview(base, true);
+      populateModelPickers(ov);
+    } catch (err) {
+      if (el) { el.className = 'warn small'; el.textContent = '刷新失败：' + err.message; }
+    }
+    return;
+  }
+  if (act === 'test-llm') {
+    const model = $(`#${id}`)?.value.trim() || '';
+    const base = $('#aiBase')?.value.trim() || '';
+    const out = $(`#${id}_test`);
+    if (!model) {
+      if (out) { out.className = 'warn small'; out.textContent = '请先选择或填写模型 ID'; }
+      return;
+    }
+    if (out) { out.className = 'muted small'; out.textContent = `正在测速 ${model}…`; }
+    try {
+      const res = await api('/api/llm/test', { method: 'POST', body: JSON.stringify({ base_url: base, model }) });
+      if (out) {
+        out.className = res.ok ? 'down small' : 'up small';
+        out.textContent = res.ok
+          ? `✓ 连通 ${res.ms ?? '--'}ms${res.json_ok ? ' · JSON 校验通过' : ' · 返回非 JSON'}`
+          : `✕ 失败：${res.error || '未知错误'}`;
+      }
+    } catch (err) {
+      if (out) { out.className = 'up small'; out.textContent = '✕ 测速异常：' + err.message; }
+    }
+    return;
+  }
   if (act === 'manual') return openPositionModal('');
   if (act === 'follow') return openPositionModal(currentStock()?.code || '');
   if (act === 'follow-code') return openPositionModal(id);
@@ -1569,6 +1947,9 @@ document.addEventListener('click', async e => {
     bindCanvases();
     return;
   }
+  if (act === 'zoom-in') return zoomCurrentChart(0.74, 0.85);
+  if (act === 'zoom-out') return zoomCurrentChart(1.35, 0.85);
+  if (act === 'zoom-reset') return resetCurrentChartView();
   if (act === 'large') {
     ui.large = !ui.large;
     document.body.classList.toggle('large', ui.large);

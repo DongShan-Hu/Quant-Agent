@@ -23,7 +23,14 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-UPSTREAM = "http://127.0.0.1:8765"
+def configured_upstream() -> str:
+    raw = os.environ.get("QUANT_IPV6_UPSTREAM", "http://127.0.0.1:8765").strip().rstrip("/")
+    if not raw.startswith(("http://", "https://")):
+        raise SystemExit(f"invalid QUANT_IPV6_UPSTREAM: {raw}")
+    return raw
+
+
+UPSTREAM = configured_upstream()
 CERT_DIR = ROOT / "deploy" / "certs"
 CERT_FILE = CERT_DIR / "quant.yiyeying.com.pem"
 KEY_FILE = CERT_DIR / "quant.yiyeying.com.key"
@@ -130,7 +137,8 @@ async def proxy_ws(websocket: WebSocket) -> None:
         path += "?" + websocket.url.query
     await websocket.accept()
     headers = proxy_request_headers(websocket.headers)
-    async with httpx.AsyncClient(base_url=UPSTREAM, timeout=None, trust_env=False) as ws_client:
+    upstream_url = configured_upstream()
+    async with httpx.AsyncClient(base_url=upstream_url, timeout=None, trust_env=False) as ws_client:
         async with ws_client.stream("GET", path, headers=headers) as probe:
             if probe.status_code != 101:
                 await websocket.close(code=1011)
@@ -154,7 +162,7 @@ async def proxy_ws(websocket: WebSocket) -> None:
     async def upstream_to_client() -> None:
         import websockets
 
-        upstream_url = UPSTREAM.replace("http://", "ws://") + path
+        upstream_url = configured_upstream().replace("http://", "ws://").replace("https://", "wss://") + path
         try:
             async with websockets.connect(upstream_url, extra_headers=headers) as upstream:
                 while True:
@@ -185,7 +193,7 @@ async def lifespan(app: Starlette):
     # Create the upstream HTTP client inside the active event loop with trust_env=False
     # so macOS system proxies (e.g. 127.0.0.1:12451) never hijack 127.0.0.1:8765.
     app.state.client = httpx.AsyncClient(
-        base_url=UPSTREAM,
+        base_url=configured_upstream(),
         timeout=None,
         follow_redirects=False,
         trust_env=False,

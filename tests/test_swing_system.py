@@ -314,3 +314,177 @@ def test_p1_ai_code_parse_and_p2_ledger_guards_and_fastapi(tmp_path: Path):
     r_clr = cli.post("/api/settings", json={"clear_push_fields": ["email_auth_code"]})
     assert r_clr.status_code == 200
     assert r_clr.json()["config"]["push"]["email_auth_code_set"] is False
+
+
+def test_swing_remote_auth_and_ipv6_proxy_upstream(tmp_path: Path, monkeypatch):
+    import importlib.util
+
+    cfg = _make_cfg()
+    cfg["lan_access_token"] = "swing-secret-8444"
+    store = storage.SwingStore(path=tmp_path / "auth_swing.db")
+    cfg_path = tmp_path / "auth_swing.json"
+    settings.save(cfg, path=cfg_path)
+    eng = engine_mod.SwingEngine(cfg=cfg, store=store, config_path=cfg_path)
+    app = server.create_app(eng=eng, start_daemon=False)
+    cli = TestClient(app, base_url="https://quant.yiyeying.com:8444")
+
+    proxied = {"X-Forwarded-For": "2408:8256:7b7::1", "X-Forwarded-Proto": "https"}
+
+    # 未携带口令：页面与 API 均返回 401，静态资源放行
+    r_idx = cli.get("/", headers=proxied)
+    assert r_idx.status_code == 401
+    assert "QUANT·SWING" in r_idx.text
+    assert cli.get("/api/state", headers=proxied).status_code == 401
+    assert cli.post("/api/scan", headers=proxied, json={}).status_code == 401
+    assert cli.get("/static/style.css", headers=proxied).status_code == 200
+
+    # 错误口令登录拒绝
+    r_bad = cli.post("/_auth/login", headers=proxied, data={"token": "wrong"}, follow_redirects=False)
+    assert r_bad.status_code == 401
+    assert "口令错误" in r_bad.text
+    assert cli.get("/api/state", headers={**proxied, "X-Swing-Token": "wrong"}).status_code == 401
+
+    # 正确口令 POST 登录下发 HttpOnly + Secure Cookie，后续请求 200 且口令脱敏
+    r_ok = cli.post("/_auth/login", headers=proxied, data={"token": "swing-secret-8444"}, follow_redirects=False)
+    assert r_ok.status_code == 303
+    assert r_ok.headers["location"] == "/"
+    set_cookie = r_ok.headers.get("set-cookie", "")
+    assert "swing_token=" in set_cookie and "HttpOnly" in set_cookie and "Secure" in set_cookie
+
+    r_state = cli.get("/api/state", headers=proxied)
+    assert r_state.status_code == 200
+    cfg_view = r_state.json()["config"]
+    assert cfg_view["lan_access_token"] == ""
+    assert cfg_view["lan_access_token_set"] is True
+
+    # 保存设置时传入空串不覆盖既有口令
+    r_save = cli.post("/api/settings", headers=proxied, json={"lan_access_token": "", "max_positions": 3})
+    assert r_save.status_code == 200
+    assert settings.load(cfg_path)["lan_access_token"] == "swing-secret-8444"
+
+    # Bearer Header 与 ?token= 兼容方式校验
+    cli_fresh = TestClient(app)
+    assert cli_fresh.get(
+        "/api/health",
+        headers={**proxied, "Authorization": "Bearer swing-secret-8444"},
+    ).status_code == 200
+    r_q = cli_fresh.get("/?token=swing-secret-8444", headers=proxied, follow_redirects=False)
+    assert r_q.status_code == 302 and r_q.headers["location"] == "/"
+
+    # 验证 deploy/ipv6_proxy.py 默认上游保持 8765 且支持 QUANT_IPV6_UPSTREAM 切至 8766
+    proxy_path = Path(__file__).resolve().parent.parent / "deploy" / "ipv6_proxy.py"
+    spec = importlib.util.spec_from_file_location("test_ipv6_proxy_mod", proxy_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    monkeypatch.delenv("QUANT_IPV6_UPSTREAM", raising=False)
+    assert mod.configured_upstream() == "http://127.0.0.1:8765"
+    monkeypatch.setenv("QUANT_IPV6_UPSTREAM", "http://127.0.0.1:8766/")
+    assert mod.configured_upstream() == "http://127.0.0.1:8766"
+
+
+def test_swing_kline_multi_source_fallback_and_stale_cache(monkeypatch):
+    # 1. 验证主源返回 501 时自动切备源解析周K/月K，且原生月K不被截断成 18 根
+    calls: list[str] = []
+
+    def fake_open(urls, timeout=8.0):
+        calls.extend(urls)
+        if any("newfqkline" in u for u in urls):
+            # 模拟腾讯双源均失败，验证 allow_sina_fallback=True 切新浪成功
+            return None, "HTTPError: 501"
+        if any("money.finance.sina.com.cn" in u for u in urls):
+            rows = [
+                {"day": f"2024-{(i % 12) + 1:02d}-28", "open": "10.0", "high": "11.0", "low": "9.5", "close": f"{10.2 + i * 0.1:.2f}", "volume": "100000"}
+                for i in range(60)
+            ]
+            return rows, ""
+        return None, "unknown"
+
+    monkeypatch.setattr(market_data, "_open_json_with_retry", fake_open)
+    market_data._CHART_CACHE.clear()
+
+    res_m = market_data.fetch_chart_series("000888", period="month", ttl=1.0)
+    assert res_m["ok"] is True
+    assert res_m["period"] == "month"
+    assert len(res_m["bars"]) == 60
+    assert any("proxy.finance.qq.com" in u and ",month,,," in u for u in calls)
+
+    # 2. 验证扫描用的 fetch_daily_kline 不降级到未复权新浪源
+    assert market_data.fetch_daily_kline("000888", bars=90) is None
+
+    # 3. 验证上游后续瞬时全挂时，命中过期成功缓存兜底而不返回空图
+    monkeypatch.setattr(market_data, "_open_json_with_retry", lambda urls, timeout=8.0: (None, "ConnectionResetError"))
+    res_stale = market_data.fetch_chart_series("000888", period="month", ttl=-1.0)
+    assert res_stale["ok"] is True and len(res_stale["bars"]) == 60
+    market_data._CHART_CACHE.clear()
+
+
+def test_swing_llm_overview_and_settings_alignment(tmp_path: Path, monkeypatch):
+    from quant_orchestrator.watch import llm as watch_llm
+
+    cfg = _make_cfg()
+    cfg["lan_access_token"] = "tok-llm-test"
+    store = storage.SwingStore(path=tmp_path / "llm_swing.db")
+    cfg_path = tmp_path / "llm_swing.json"
+    settings.save(cfg, path=cfg_path)
+    eng = engine_mod.SwingEngine(cfg=cfg, store=store, config_path=cfg_path)
+    app = server.create_app(eng=eng, start_daemon=False)
+    cli = TestClient(app, base_url="https://quant.yiyeying.com:8444")
+
+    monkeypatch.setattr(
+        watch_llm,
+        "probe_models",
+        lambda base, env="": {
+            "ok": True,
+            "error": "",
+            "base_url": base,
+            "api_key_env": env,
+            "models": [
+                {"id": "trae-cn/deepseek-v4.1-flash-max", "vendor": "trae-cn", "label": "DeepSeek Max"},
+                {"id": "mobileclaw/deepseek-v4.1-flash", "vendor": "mobileclaw", "label": "DeepSeek Flash"},
+            ],
+            "vendors": [
+                {"vendor": "trae-cn", "label": "Trae CN", "count": 1, "models": [{"id": "trae-cn/deepseek-v4.1-flash-max", "label": "DeepSeek Max"}]},
+                {"vendor": "mobileclaw", "label": "MobileClaw", "count": 1, "models": [{"id": "mobileclaw/deepseek-v4.1-flash", "label": "DeepSeek Flash"}]},
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        watch_llm,
+        "probe_magpie_telemetry",
+        lambda base, period="today", timeout=1.5: {
+            "available": True,
+            "vendors": [{"provider": "trae-cn", "name": "Trae CN", "remaining_pct": 98.5, "active_accounts": 1, "total_accounts": 1}],
+        },
+    )
+    monkeypatch.setattr(
+        watch_llm,
+        "test_connection",
+        lambda base, env, model, timeout=15.0: {"ok": True, "ms": 321, "json_ok": True, "model": model},
+    )
+
+    proxied = {"X-Forwarded-For": "2408:8256::1", "X-Forwarded-Proto": "https"}
+    assert cli.get("/api/llm/overview", headers=proxied).status_code == 401
+
+    authed = {**proxied, "X-Swing-Token": "tok-llm-test"}
+    r_ov = cli.get("/api/llm/overview", headers=authed)
+    assert r_ov.status_code == 200
+    ov = r_ov.json()
+    assert ov["ok"] is True and len(ov["vendors"]) == 2
+    assert ov["vendor_quotas"]["trae-cn"]["remaining_pct"] == 98.5
+
+    r_test = cli.post("/api/llm/test", headers=authed, json={"model": "mobileclaw/deepseek-v4.1-flash"})
+    assert r_test.status_code == 200 and r_test.json()["ok"] is True
+
+    # 验证与后端一致的顶层 AI 路由、推送与禁买时间字段热更新落盘
+    r_save = cli.post("/api/settings", headers=authed, json={
+        "ai_scanner_model": "mobileclaw/deepseek-v4.1-flash",
+        "ai_intraday_model": "trae-cn/deepseek-v4.1-flash-max",
+        "ai_fallback_model": "mobileclaw/deepseek-v4.1-flash",
+        "push_enabled": True,
+        "params": {"no_new_buy_after": "14:25"},
+    })
+    assert r_save.status_code == 200
+    reloaded = settings.load(cfg_path)
+    assert reloaded["ai_scanner_model"] == "mobileclaw/deepseek-v4.1-flash"
+    assert reloaded["params"]["no_new_buy_after"] == "14:25"

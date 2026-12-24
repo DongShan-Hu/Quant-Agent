@@ -22,6 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="启动独立 :8766 Web 工作台与实时监控守护进程")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=None)
+    p_serve.add_argument("--token", default=None, help="远程/反代访问口令（不传则读 SWING_LAN_TOKEN 或 swing.json）")
 
     p_scan = sub.add_parser("scan", help="立即执行一次全 A 主板盘前/盘后扫描与 AI 复核")
     p_scan.add_argument("--no-ai", action="store_true", help="仅跑量化初筛，不调用 AI 复核")
@@ -38,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
         from .server import create_app
 
         port = int(args.port or cfg.get("server_port", 8766))
-        app = create_app(start_daemon=True)
+        app = create_app(start_daemon=True, lan_token=args.token)
         print(f"QUANT·SWING V2 工作台启动于 http://{args.host}:{port}/", flush=True)
         uvicorn.run(app, host=args.host, port=port, log_level="warning")
         return 0

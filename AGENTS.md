@@ -630,6 +630,17 @@
 - 用户原话：`"我需要一套自己的ai选股策略和操盘策略，通过蒸馏这个人的思路来搭建"` / `"开工"` / `"我给你参考这个你再重新设计一下前端？"` / `"合一下github的版本，然后合并上去"`
 - 替代关系：局部扩展 `D-014` 运行边界（允许 `watch/` `:8765` 与独立新系统 `swing/` `:8766` 各自独立运行；`ui/`、`paper/`、`pipeline.py`、`screener/` 等仍维持冷藏停用）；完整遵守 `D-004`、`D-008` 与全仓成本/样本外研究纪律。
 
+### D-053｜为波段选股平台 `swing/`（`:8766`）开通原域名 `:8444` IPv6 直连 HTTPS 远程访问与口令鉴权
+- 状态：有效
+- 日期：2026-12-24
+- 适用范围：`quant_orchestrator/swing/{settings.py,engine.py,server.py,__main__.py}`、`deploy/{ipv6_proxy.py,com.yiyeying.quant-ipv6-proxy-8444.plist,README-IPV6-DIRECT.md}`、`launchd/com.yiyeying.quant-swing.plist`、`tests/test_swing_system.py`
+- 决定：沿用 `D-041` 原域名 IPv6 灰云直连高端口方案（不走 Cloudflare Tunnel、不新增域名），复用现有 `quant.yiyeying.com` Let's Encrypt 正式证书与 DDNS，独立开通 **`https://quant.yiyeying.com:8444/` → `127.0.0.1:8766`**：
+  1. `deploy/ipv6_proxy.py` 支持 `QUANT_IPV6_UPSTREAM`（默认保持 `http://127.0.0.1:8765`，零影响现有 `:8443`），新增独立常驻服务 `com.yiyeying.quant-swing`（`:8766`）与 `com.yiyeying.quant-ipv6-proxy-8444`（`:8444`）；
+  2. `quant_orchestrator/swing/server.py` 补齐纯 ASGI 远程口令鉴权中间件（`POST /_auth/login`、`swing_token` HttpOnly/Secure Cookie、兼容 Bearer/`X-Swing-Token`/`?token=`），本机 `127.0.0.1`/`::1` 直连免密、外部反代强制口令；`settings.py` 首次只读继承 `data/ai_watch.json` 的 `lan_access_token` 并在 API 响应中严格脱敏。
+- 原因：让用户可在外网 IPv6 设备上安全低延迟远程访问新波段平台，同时保持与 `:8765` / `:8443` 做 T 工作台完全物理隔离。
+- 用户原话：`"帮我ipv6可以远程访问新的这个平台"`
+- 替代关系：扩展 `D-041` 与 `D-052`（新增 `:8444` 独立入口，不改动 `:8443`、`watch/` 与 `paper/`）。
+
 ## 二、待确认方案与待核实历史（未经确认不得直接当既定事实）
 
 > 详细反推数据与验证过程见 [`当前状态.md`](当前状态.md) 与 [`docs/决策记录.md`](docs/决策记录.md)。

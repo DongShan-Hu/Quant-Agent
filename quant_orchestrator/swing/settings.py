@@ -31,6 +31,7 @@ DEFAULT: dict = {
     "version": "2.0",
     "server_port": 8766,
     "poll_sec": 3.0,
+    "lan_access_token": "",
     # 账户与仓位档位（10万~30万级：2~3只核心持仓、单票30%~40%、硬止损-5.5%）
     "account_capital": 200_000.0,
     "max_positions": 3,
@@ -211,6 +212,8 @@ def _inherit_from_watch(cfg: dict) -> dict:
         out["ai_intraday_model"] = w["model"]
     if w.get("ai_fallback_model"):
         out["ai_fallback_model"] = w["ai_fallback_model"]
+    if w.get("lan_access_token"):
+        out["lan_access_token"] = str(w["lan_access_token"])
     wpush = w.get("push") or {}
     for pk in ("email_user", "email_auth_code", "email_to", "email_smtp_host", "email_smtp_port"):
         if wpush.get(pk):
@@ -241,6 +244,9 @@ def save(cfg: dict, path: Path | None = None) -> None:
 
 def redacted_view(cfg: dict) -> dict:
     out = copy.deepcopy(cfg)
+    tok = str(out.get("lan_access_token") or "")
+    out["lan_access_token_set"] = bool(tok)
+    out["lan_access_token"] = ""
     push = out.get("push") or {}
     for secret_k in ("email_auth_code", "feishu_webhook", "wecom_webhook", "serverchan_key"):
         val = str(push.get(secret_k) or "")
